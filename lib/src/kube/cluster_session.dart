@@ -107,23 +107,31 @@ class _Superseded implements Exception {}
 class ClusterSession extends ChangeNotifier {
   ClusterSession(
     this.context,
-    this.settings, {
+    ClusterSettings settings, {
+    this._currentSettings,
     required this.openSsh,
-    this.sshHostLabel,
+    this.hostLabel,
     KubeCredentialProvider? credentials,
     Future<Map<String, String>> Function()? environment,
     RawDialer Function(KubeCluster cluster, Map<String, String> env)? dialer,
     Future<RawDialer> Function(SshConnection conn)? tunnelDialer,
-  }) : credentials = credentials ?? KubeCredentialProvider(context.user),
+  }) : _settings = settings,
+       credentials = credentials ?? KubeCredentialProvider(context.user),
        _environment = environment ?? loginShellEnvironment,
        _dialer = dialer ?? dialerFor,
        _tunnelDialer = tunnelDialer ?? sshTunnelDialer;
 
   final KubeContext context;
-  final ClusterSettings settings;
 
-  /// Nama bastion untuk label langkah; default id host.
-  final String? sshHostLabel;
+  /// Pengaturan yang dipakai percobaan connect terakhir. Dibaca ulang lewat
+  /// `currentSettings` di setiap [connect], sehingga "Coba lagi" memakai
+  /// perubahan yang disimpan setelah tab dibuka.
+  ClusterSettings get settings => _settings;
+  ClusterSettings _settings;
+  final ClusterSettings Function()? _currentSettings;
+
+  /// Nama bastion (dari id host) untuk label langkah; null → id host.
+  final String? Function(String hostId)? hostLabel;
 
   /// Penyedia kredensial; dipakai bersama oleh semua permintaan sesi ini.
   final KubeCredentialProvider credentials;
@@ -196,6 +204,7 @@ class ClusterSession extends ChangeNotifier {
 
   Future<void> _connect(int attempt) async {
     _teardown();
+    _settings = _currentSettings?.call() ?? _settings;
     _failure = null;
     _discovery = null;
     _version = null;
@@ -236,7 +245,7 @@ class ClusterSession extends ChangeNotifier {
       RawDialer? tunnel;
       final hostId = settings.sshHostId;
       if (hostId != null && hostId.isNotEmpty) {
-        tunnel = await run(stepTunnel(sshHostLabel ?? hostId), () async {
+        tunnel = await run(stepTunnel(hostLabel?.call(hostId) ?? hostId), () async {
           final target = _bastionTarget();
           final SshConnection conn;
           try {

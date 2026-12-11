@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
+import 'package:nexus_term/src/features/hosts/hosts_home.dart';
+import 'package:nexus_term/src/features/kube/namespace_picker.dart';
 import 'package:nexus_term/src/features/kube/protection_banner.dart';
 import 'package:nexus_term/src/features/kube/resource_table.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
@@ -599,5 +601,288 @@ void main() {
     );
     await unmountWorkspace(tester);
     await tester.runAsync(api.close);
+  });
+
+  /// Workspace utuh dengan satu konteks fake; beranda Kubernetes terbuka.
+  Future<void> pumpKubeWorkspace(
+    WidgetTester tester,
+    KubeContext ctx, {
+    Map<String, Object> prefs = const {},
+  }) async {
+    await pumpWorkspace(
+      tester,
+      initialPrefs: prefs,
+      overrides: [
+        kubeconfigLoaderProvider.overrideWithValue(
+          (_) async => KubeconfigLoad(contexts: [ctx]),
+        ),
+        kubeconfigFilePickerProvider.overrideWithValue(() async => null),
+        kubeEnvironmentProvider.overrideWithValue(() async => const {}),
+      ],
+    );
+    await tester.tap(find.byKey(const Key('home.view.kube')));
+    await pumpUntil(
+      tester,
+      () => find.byKey(Key('kube-card.${ctx.key}')).evaluate().isNotEmpty,
+      reason: 'kartu konteks',
+    );
+  }
+
+  Future<void> closeWorkspace(WidgetTester tester) async {
+    await unmountWorkspace(tester);
+    await pumpUntil(
+      tester,
+      () => api.openConnections == 0,
+      reason: 'koneksi tertutup',
+    );
+    await tester.runAsync(api.close);
+  }
+
+  testWidgets('gagal lewat bastion → ubah pengaturan → "Coba lagi" memakai '
+      'rute baru', (tester) async {
+    await startApi(tester);
+    seedLab(api);
+    final ctx = fakeContext(api, namespace: 'default');
+    await pumpKubeWorkspace(
+      tester,
+      ctx,
+      prefs: {
+        'kube.cluster.${Uri.encodeComponent(ctx.key)}':
+            '{"protection":"careful","sshHostId":"sudah-dihapus"}',
+      },
+    );
+    await tester.tap(find.byKey(Key('kube-card.${ctx.key}')));
+    await pumpUntil(
+      tester,
+      () => find.textContaining('sudah tidak ada').evaluate().isNotEmpty,
+      reason: 'galat bastion terhapus',
+    );
+    expect(api.requestUris, isEmpty);
+
+    // Pengguna memilih "Langsung" di pengaturan cluster, lalu coba lagi.
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(ClusterView)),
+    );
+    await container
+        .read(clusterSettingsProvider.notifier)
+        .save(ClusterSettings(contextKey: ctx.key));
+    await tester.pump();
+    await tester.tap(find.text('Coba lagi'));
+    await pumpUntil(
+      tester,
+      () => find.text('worker-crash').evaluate().isNotEmpty,
+      reason: 'tersambung langsung',
+    );
+    await closeWorkspace(tester);
+  });
+
+  testWidgets('konteks yang sama dibuka dua kali → tab lama difokus', (
+    tester,
+  ) async {
+    await startApi(tester);
+    seedLab(api);
+    final ctx = fakeContext(api, namespace: 'default');
+    await pumpKubeWorkspace(tester, ctx);
+    // Beranda hilang begitu ada tab, jadi pakai callback workspace yang
+    // diberikan ke beranda (jalur yang sama dengan klik kartu).
+    final open = tester
+        .widget<HostsHome>(find.byType(HostsHome))
+        .onOpenCluster!;
+    open(ctx);
+    await pumpUntil(
+      tester,
+      () => find.text('worker-crash').evaluate().isNotEmpty,
+      reason: 'tab pertama',
+    );
+    final other = fakeContext(api, name: 'lain', namespace: 'team-a');
+    open(other);
+    await pumpUntil(
+      tester,
+      () => find.text('api-0').evaluate().isNotEmpty,
+      reason: 'tab kedua',
+    );
+    expect(find.text('worker-crash'), findsNothing);
+    expect(api.requestCount('/version'), 2);
+
+    open(ctx);
+    await pumpReal(tester);
+    expect(find.text('worker-crash'), findsOneWidget); // tab pertama aktif
+    expect(find.text('api-0'), findsNothing);
+    expect(find.byType(ClusterView, skipOffstage: false), findsNWidgets(2));
+    expect(api.requestCount('/version'), 2); // tidak ada sesi ketiga
+    await closeWorkspace(tester);
+  });
+
+  testWidgets('tab tersembunyi lama → watch dijeda; tampil lagi → lanjut', (
+    tester,
+  ) async {
+    expect(kHiddenPauseAfter, const Duration(minutes: 3));
+    await startApi(tester);
+    seedLab(api);
+    final s = session(namespace: 'default');
+    unawaited(s.connect());
+    Future<void> show(bool visible) => tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Scaffold(
+          body: IndexedStack(
+            index: visible ? 0 : 1,
+            children: [
+              ClusterView(
+                session: s,
+                settings: s.settings,
+                hiddenPauseAfter: const Duration(seconds: 5),
+              ),
+              const SizedBox(),
+            ],
+          ),
+        ),
+      ),
+    );
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.reset);
+    await show(true);
+    await pumpUntil(tester, () => api.activeWatches == 1, reason: 'watch');
+
+    // Sebentar tersembunyi: watch tetap hidup.
+    await show(false);
+    await tester.pump(const Duration(seconds: 4));
+    await pumpReal(tester);
+    expect(api.activeWatches, 1);
+    await show(true);
+    await tester.pump(const Duration(seconds: 6));
+    await pumpReal(tester);
+    expect(api.activeWatches, 1); // penghitung dibatalkan saat tampil
+
+    // Lama tersembunyi: dijeda, perubahan tidak dipantau.
+    await show(false);
+    await tester.pump(const Duration(seconds: 6));
+    await pumpUntil(tester, () => api.activeWatches == 0, reason: 'dijeda');
+    api.emit(FakeKubeApi.pods, pod('saat-jeda'));
+    await pumpReal(tester);
+    expect(api.activeWatches, 0);
+
+    await show(true);
+    await pumpUntil(
+      tester,
+      () => find.text('saat-jeda').evaluate().isNotEmpty,
+      reason: 'LIST ulang setelah tampil',
+    );
+    await pumpUntil(tester, () => api.activeWatches == 1, reason: 'lanjut');
+    await finish(tester);
+  });
+
+  testWidgets('"Terapkan" tanpa centang nonaktif bila tidak boleh semua', (
+    tester,
+  ) async {
+    Future<void> pump(bool canAll) => tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: NamespacePicker(
+              key: ValueKey(canAll),
+              namespaces: const ['team-a', 'team-b'],
+              selected: const {'team-a'},
+              canListAll: canAll,
+              onChanged: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    bool enabled() =>
+        tester
+            .widget<FilledButton>(find.byKey(const Key('kube.ns.apply')))
+            .onPressed !=
+        null;
+    for (final canAll in [false, true]) {
+      await pump(canAll);
+      await tester.tap(find.byKey(const Key('kube.ns-picker')));
+      await popoverSettle(tester);
+      expect(enabled(), isTrue);
+      await tester.tap(find.byKey(const Key('kube.ns.check.team-a')));
+      await tester.pump();
+      expect(enabled(), canAll, reason: 'canListAll=$canAll');
+      await tester.tap(find.byKey(const Key('kube.ns.check.team-b')));
+      await tester.pump();
+      expect(enabled(), isTrue);
+      await tester.tap(find.text('Batal'));
+      await popoverSettle(tester);
+    }
+  });
+
+  testWidgets('tabel 812 px: Umur terlihat; sempit: Status terlihat dan '
+      'scrollbar vertikal tetap di layar', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final items = [
+      for (var i = 0; i < 200; i++) pod('pod-${i.toString().padLeft(3, '0')}'),
+    ];
+    Future<void> pump(double width) async {
+      tester.view.physicalSize = Size(width, 500);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: Scaffold(
+            body: ResourceTable(type: FakeKubeApi.pods, items: items),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    // 1280 - sidebar host (256) - navigasi (212).
+    await pump(812);
+    expect(tester.getRect(find.text('Umur')).right, lessThanOrEqualTo(812));
+    // 800 - sidebar host (256) - navigasi sempit (152).
+    await pump(392);
+    expect(tester.getRect(find.text('Status')).right, lessThan(392));
+    final bar = find.byKey(const Key('kube.table.vbar'));
+    expect(tester.getRect(bar).right, lessThanOrEqualTo(392));
+    // Scrollbar berada DI LUAR isi yang bergulir mendatar.
+    expect(
+      find.ancestor(of: bar, matching: find.byKey(const Key('kube.table.h'))),
+      findsNothing,
+    );
+    expect(tester.widget<RawScrollbar>(bar).thumbVisibility, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('20.000 pod dengan urutan aktif: event watch langsung masuk ke '
+      'posisi terurut', (tester) async {
+    await startApi(tester);
+    api.addObjects(FakeKubeApi.pods, [
+      for (var i = 0; i < 20000; i++)
+        pod('pod-${i.toString().padLeft(5, '0')}', restarts: i % 50),
+    ]);
+    final s = session(namespace: 'default');
+    await pumpView(tester, s);
+    await pumpUntil(
+      tester,
+      () => find.text('20000 pods').evaluate().isNotEmpty,
+      timeout: const Duration(seconds: 60),
+      reason: '20000 baris',
+    );
+    await pumpUntil(tester, () => api.activeWatches == 1, reason: 'watch');
+    await tester.tap(find.text('Restart'));
+    await tester.pump();
+    await tester.tap(find.text('Restart'));
+    await tester.pump();
+    String first() =>
+        (find.byKey(const ValueKey('kube.cell.name')).evaluate().first.widget
+                as Text)
+            .data!;
+    expect(first(), 'pod-00049');
+    for (var i = 0; i < 20; i++) {
+      final name = 'pod-${(i * 7).toString().padLeft(5, '0')}';
+      api.emit(FakeKubeApi.pods, pod(name, restarts: 100 + i));
+      await pumpUntil(tester, () => first() == name, reason: 'urut $i');
+    }
+    expect(find.text('20000 pods'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await finish(tester);
   });
 }

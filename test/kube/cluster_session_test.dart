@@ -158,7 +158,7 @@ void main() {
       c,
       settings ?? ClusterSettings(contextKey: c.key),
       openSsh: fake.open,
-      sshHostLabel: 'bastion-prod',
+      hostLabel: (_) => 'bastion-prod',
       environment: () async => const {},
       credentials: credentials,
       dialer: counting,
@@ -470,6 +470,36 @@ void main() {
     sessions.remove(s);
     expect(a.disposed, isTrue);
     expect(c.disposed, isTrue);
+  });
+
+  test('connect() ulang memakai pengaturan & label bastion terkini', () async {
+    final ssh = _FakeSsh()..error = const SocketException('mati');
+    final c = ctx();
+    var settings = ClusterSettings(contextKey: c.key, sshHostId: 'lama');
+    final s = ClusterSession(
+      c,
+      settings,
+      currentSettings: () => settings,
+      hostLabel: (id) => 'label-$id',
+      openSsh: ssh.open,
+      environment: () async => const {},
+      dialer: counting,
+    );
+    sessions.add(s);
+    await s.connect();
+    expect(s.failure, isNotNull);
+    expect(s.progress.steps.first.label, stepTunnel('label-lama'));
+
+    settings = settings.copyWith(sshHostId: 'baru');
+    await s.connect();
+    expect(ssh.opened, ['lama', 'baru']);
+    expect(s.progress.steps.first.label, stepTunnel('label-baru'));
+
+    settings = settings.copyWith(sshHostId: null);
+    await s.connect();
+    expect(s.connected, isTrue);
+    expect(s.settings.sshHostId, isNull);
+    expect(ssh.opened, hasLength(2));
   });
 
   test('release() membuang store dan menghentikan watch-nya', () async {

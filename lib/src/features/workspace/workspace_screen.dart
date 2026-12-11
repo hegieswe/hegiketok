@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../data/host_credentials.dart';
 import '../../data/host_providers.dart';
 import '../../kube/cluster_session.dart';
+import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
@@ -332,17 +333,19 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       _select(existing);
       return;
     }
-    final settings = ref.read(clusterSettingsProvider.notifier).forContext(ctx);
+    ClusterSettings settings() =>
+        ref.read(clusterSettingsProvider.notifier).forContext(ctx);
     SshHost? findHost(String id) {
       final hosts = ref.read(hostsProvider).asData?.value ?? const <SshHost>[];
       return hosts.where((h) => h.id == id).firstOrNull;
     }
 
-    final bastionId = settings.sshHostId;
     final session = ClusterSession(
       ctx,
-      settings,
-      sshHostLabel: bastionId == null ? null : findHost(bastionId)?.label,
+      settings(),
+      // Dibaca ulang tiap connect: "Coba lagi" memakai rute terbaru.
+      currentSettings: settings,
+      hostLabel: (id) => findHost(id)?.label,
       environment: ref.read(kubeEnvironmentProvider),
       openSsh: (hostId) async {
         final host = findHost(hostId);

@@ -293,7 +293,10 @@ class _NamespacePopoverState extends State<_NamespacePopover> {
                   const SizedBox(width: 4),
                   FilledButton(
                     key: const Key('kube.ns.apply'),
-                    onPressed: () => _pop({..._draft}),
+                    // Tanpa centang = semua namespace; hanya bila boleh.
+                    onPressed: _draft.isEmpty && !widget.canListAll
+                        ? null
+                        : () => _pop({..._draft}),
                     style: FilledButton.styleFrom(
                       backgroundColor: AppTheme.accent,
                       foregroundColor: AppTheme.onAccent,

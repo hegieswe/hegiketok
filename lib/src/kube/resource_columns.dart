@@ -6,11 +6,15 @@ import 'kube_client.dart';
 enum RowSeverity { ok, warning, error, neutral }
 
 class ResourceColumn {
-  const ResourceColumn(this.title, this.width, this.cell);
+  const ResourceColumn(this.title, this.width, this.cell, {this.time});
 
   final String title;
   final double width;
   final String Function(Map<String, dynamic>) cell;
+
+  /// Waktu asli di balik kolom umur; dipakai untuk mengurutkan (teks umur
+  /// berubah seiring jam berjalan). null = urutkan dari [cell].
+  final DateTime? Function(Map<String, dynamic>)? time;
 }
 
 typedef Status = ({String text, RowSeverity severity});
@@ -309,9 +313,12 @@ String _ns(Map<String, dynamic> o) => _s(o, ['metadata', 'namespace']);
 String _age(Map<String, dynamic> o) =>
     _ageOf(_at(o, ['metadata', 'creationTimestamp']));
 
+DateTime? _created(Map<String, dynamic> o) =>
+    _time(_at(o, ['metadata', 'creationTimestamp']));
+
 const _cName = ResourceColumn('Nama', 280, _name);
 const _cNs = ResourceColumn('Namespace', 160, _ns);
-const _cAge = ResourceColumn('Umur', 70, _age);
+const _cAge = ResourceColumn('Umur', 70, _age, time: _created);
 
 ResourceColumn _statusCol(KubeResourceType t) =>
     ResourceColumn('Status', 150, (o) => statusOf(t, o).text);
@@ -328,6 +335,11 @@ String _objectRef(Map<String, dynamic> o) {
 }
 
 String _eventLast(Map<String, dynamic> o) {
+  final t = _eventLastTime(o);
+  return t == null ? '' : formatAge(t, columnsClock());
+}
+
+DateTime? _eventLastTime(Map<String, dynamic> o) {
   for (final p in const [
     ['series', 'lastObservedTime'],
     ['lastTimestamp'],
@@ -335,10 +347,10 @@ String _eventLast(Map<String, dynamic> o) {
     ['eventTime'],
     ['metadata', 'creationTimestamp'],
   ]) {
-    final v = _at(o, p);
-    if (_time(v) != null) return _ageOf(v);
+    final t = _time(_at(o, p));
+    if (t != null) return t;
   }
-  return '';
+  return null;
 }
 
 List<ResourceColumn> columnsFor(KubeResourceType t) {
@@ -463,7 +475,12 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
               ? _s(o, ['message'])
               : _s(o, ['note']),
         ),
-        ResourceColumn('Terakhir', 80, _eventLast),
+        const ResourceColumn(
+          'Terakhir',
+          80,
+          _eventLast,
+          time: _eventLastTime,
+        ),
       ];
     case 'persistentvolumeclaims' || 'persistentvolumes':
       return [_cName, ...nsCols, _statusCol(t), _cAge];
