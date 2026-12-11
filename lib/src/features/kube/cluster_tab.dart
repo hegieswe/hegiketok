@@ -1,0 +1,61 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../kube/cluster_session.dart';
+import '../../kube/kube_providers.dart';
+import '../../session/link_state.dart';
+import '../../session/workspace_tab.dart';
+import 'cluster_settings_dialog.dart';
+import 'cluster_view.dart';
+
+/// Tab workspace untuk satu konteks Kubernetes. Menyambung saat dibuat (yaitu
+/// saat pengguna membuka cluster), memutus semuanya saat ditutup.
+class ClusterTab implements WorkspaceTab {
+  ClusterTab(this.session) {
+    unawaited(session.connect());
+  }
+
+  final ClusterSession session;
+
+  @override
+  String get title => session.context.name;
+
+  @override
+  IconData get icon => Icons.hub_outlined;
+
+  // Status tab mengikuti progres koneksi sesi (menyambung/tersambung/gagal).
+  late final DerivedLink _link = DerivedLink(
+    () => linkOfProgress(session.progress),
+    [session.progress],
+  );
+
+  @override
+  ValueListenable<LinkState> get link => _link;
+
+  @override
+  Widget build(BuildContext context) => Consumer(
+    builder: (context, ref, _) {
+      // Ditonton agar pita/bingkai ikut berubah setelah pengaturan disimpan.
+      ref.watch(clusterSettingsProvider);
+      final settings = ref
+          .read(clusterSettingsProvider.notifier)
+          .forContext(session.context);
+      return ClusterView(
+        session: session,
+        settings: settings,
+        globalReadOnly: ref.watch(globalReadOnlyProvider),
+        onOpenSettings: () =>
+            showClusterSettingsDialog(context, session.context),
+      );
+    },
+  );
+
+  @override
+  void dispose() {
+    _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
+    session.dispose();
+  }
+}

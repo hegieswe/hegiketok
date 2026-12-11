@@ -272,6 +272,9 @@ class FakeKubeApi {
   /// Semua permintaan dengan path berawalan [pathPrefix] dijawab 403.
   void forbid(String pathPrefix) => _forbidden.add(pathPrefix);
 
+  /// Batalkan [forbid] untuk [pathPrefix].
+  void unforbid(String pathPrefix) => _forbidden.remove(pathPrefix);
+
   final _overrides =
       <
         String,
@@ -325,6 +328,11 @@ class FakeKubeApi {
   String get resourceVersion => '$_rv';
 
   int get activeWatches => _watches.length;
+
+  /// Koneksi klien yang masih terbuka: koneksi HTTP biasa (termasuk yang
+  /// menganggur keep-alive) + watch (socket yang sudah dilepas server).
+  int get openConnections =>
+      _server.connectionsInfo().total + _watches.length;
 
   /// Jumlah permintaan yang path-nya berawalan [pathPrefix] (tanpa query).
   int requestCount(String pathPrefix) =>

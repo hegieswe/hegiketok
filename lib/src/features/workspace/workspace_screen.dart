@@ -4,11 +4,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_credentials.dart';
 import '../../data/host_providers.dart';
+import '../../kube/cluster_session.dart';
+import '../../kube/kube_errors.dart';
+import '../../kube/kube_providers.dart';
+import '../../kube/kubeconfig.dart';
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
 import '../../session/link_state.dart';
 import '../../session/terminal_session.dart';
 import '../../session/workspace_tab.dart';
+import '../../ssh/ssh_connector.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/brand.dart';
 import '../command_palette/command_palette.dart';
@@ -18,6 +23,7 @@ import '../hosts/host_editor.dart';
 import '../hosts/host_sidebar.dart';
 import '../hosts/hosts_home.dart';
 import '../hosts/ssh_config_import.dart';
+import '../kube/cluster_tab.dart';
 import '../server_info/server_info_tab.dart';
 import '../snippets/snippets_dialog.dart';
 import '../services/service_tab.dart';
@@ -314,6 +320,43 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   Future<void> _openTmux(SshHost host) async {
     final creds = await _credentialsFor(host);
     _addHostTab(TmuxControlTab(creds, label: host.label), host.id);
+  }
+
+  /// Buka tab cluster untuk [ctx]. Konteks yang sudah terbuka di sebuah tab
+  /// cukup difokus (tanpa sesi & watch kedua).
+  void _openCluster(KubeContext ctx) {
+    final existing = _tabs.indexWhere(
+      (t) => t is ClusterTab && t.session.context.key == ctx.key,
+    );
+    if (existing >= 0) {
+      _select(existing);
+      return;
+    }
+    final settings = ref.read(clusterSettingsProvider.notifier).forContext(ctx);
+    SshHost? findHost(String id) {
+      final hosts = ref.read(hostsProvider).asData?.value ?? const <SshHost>[];
+      return hosts.where((h) => h.id == id).firstOrNull;
+    }
+
+    final bastionId = settings.sshHostId;
+    final session = ClusterSession(
+      ctx,
+      settings,
+      sshHostLabel: bastionId == null ? null : findHost(bastionId)?.label,
+      environment: ref.read(kubeEnvironmentProvider),
+      openSsh: (hostId) async {
+        final host = findHost(hostId);
+        if (host == null) {
+          throw KubeFailure(
+            KubeFailureKind.other,
+            'Host SSH bastion untuk cluster ini sudah tidak ada.',
+            hint: 'Pilih host lain atau "Langsung" di pengaturan cluster.',
+          );
+        }
+        return connectSsh(await _credentialsFor(host));
+      },
+    );
+    _addTab(ClusterTab(session));
   }
 
   void _close(int index) {
@@ -650,6 +693,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
                                 onOpenCron: _openCron,
                                 onOpenUsers: _openUsers,
                                 onOpenTmux: _openTmux,
+                                onOpenCluster: _openCluster,
                               )
                             : IndexedStack(
                                 index: _active,

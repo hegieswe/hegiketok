@@ -472,6 +472,33 @@ void main() {
     expect(c.disposed, isTrue);
   });
 
+  test('release() membuang store dan menghentikan watch-nya', () async {
+    final s = make(ctx());
+    await s.connect();
+    final a = s.store(FakeKubeApi.pods, {'default'});
+    await a.start();
+    for (var i = 0; i < 100 && api.activeWatches < 1; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(api.activeWatches, 1);
+    s.release(a);
+    expect(a.disposed, isTrue);
+    for (var i = 0; i < 100 && api.activeWatches > 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(api.activeWatches, 0);
+    // Kunci yang sama → instans baru yang berjalan.
+    final b = s.store(FakeKubeApi.pods, {'default'});
+    expect(identical(a, b), isFalse);
+    expect(b.disposed, isFalse);
+    // Store asing diabaikan (tidak dibuang).
+    final other = make(ctx());
+    await other.connect();
+    final foreign = other.store(FakeKubeApi.pods, const {});
+    s.release(foreign);
+    expect(foreign.disposed, isFalse);
+  });
+
   test('store() sebelum tersambung → StateError', () {
     final s = make(ctx());
     expect(() => s.store(FakeKubeApi.pods, const {}), throwsStateError);
