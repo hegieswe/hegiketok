@@ -1,0 +1,365 @@
+// Satu tempat untuk menerjemahkan galat Kubernetes (jaringan, TLS, autentikasi,
+// HTTP API) menjadi pesan yang bisa ditindaklanjuti pengguna — padanan
+// `ssh_errors.dart` untuk cluster. Murni (tanpa jaringan) agar bisa diuji unit.
+//
+// Pesan tidak pernah berisi token, sertifikat, atau kunci: yang dipakai hanya
+// nama cluster/host, verb/resource/namespace, dan pesan Status dari server.
+import 'dart:async';
+import 'dart:io';
+
+import 'kube_credentials.dart';
+import 'kube_transport.dart';
+import 'kubeconfig.dart';
+
+enum KubeFailureKind {
+  /// API server tidak bisa dihubungi (jaringan, DNS, timeout, koneksi putus).
+  unreachable,
+
+  /// Jabat tangan TLS gagal (sertifikat server/klien).
+  tls,
+
+  /// Kredensial ditolak (401) atau tidak bisa diperoleh.
+  auth,
+
+  /// RBAC menolak (403).
+  forbidden,
+
+  /// Objek tidak ada (404).
+  notFound,
+
+  /// Objek berubah / sudah ada (409).
+  conflict,
+
+  /// `resourceVersion` sudah kedaluwarsa (410) — daftar perlu dimuat ulang.
+  gone,
+
+  /// API/versi yang diminta tidak disediakan server ini.
+  tooOld,
+
+  /// Galat di sisi server (5xx, 429).
+  server,
+
+  other,
+}
+
+class KubeFailure implements Exception {
+  KubeFailure(this.kind, this.message, {this.hint, this.status});
+
+  final KubeFailureKind kind;
+
+  /// Satu kalimat: apa yang terjadi.
+  final String message;
+
+  /// Langkah perbaikan yang disarankan (opsional).
+  final String? hint;
+
+  /// Kode HTTP bila galat datang dari API server.
+  final int? status;
+
+  /// Pesan + saran dalam satu baris.
+  String get full => hint == null ? message : '$message $hint';
+
+  @override
+  String toString() => full;
+}
+
+/// Apa yang sedang diminta saat galat terjadi (untuk pesan 403/404).
+class KubeRequestInfo {
+  const KubeRequestInfo({
+    required this.verb,
+    this.group,
+    this.resource,
+    this.namespace,
+    this.name,
+  });
+
+  /// Verb RBAC: get, list, watch, create, update, patch, delete, ….
+  final String verb;
+  final String? group;
+  final String? resource;
+  final String? namespace;
+  final String? name;
+}
+
+/// Respons HTTP non-2xx dari API server.
+class KubeApiException implements Exception {
+  KubeApiException(this.statusCode, {this.status, this.text, this.request});
+
+  final int statusCode;
+
+  /// Body `Status` yang sudah di-decode, bila server mengirimkannya.
+  final Map<String, dynamic>? status;
+
+  /// Potongan body mentah bila bukan `Status` JSON.
+  final String? text;
+
+  final KubeRequestInfo? request;
+
+  String? get reason => status?['reason'] as String?;
+  String? get serverMessage => status?['message'] as String? ?? text;
+
+  @override
+  String toString() =>
+      'HTTP $statusCode${reason == null ? '' : ' $reason'}'
+      '${serverMessage == null ? '' : ': ${_short(serverMessage!)}'}';
+}
+
+String _short(String s, [int max = 160]) {
+  final t = s.trim();
+  return t.length > max ? '${t.substring(0, max)}…' : t;
+}
+
+/// Terjemahkan [error] menjadi [KubeFailure]. [context] (bila ada) dipakai
+/// untuk menyebut cluster/host yang BENAR-BENAR dipakai.
+KubeFailure describeKubeError(Object error, {KubeContext? context}) {
+  if (error is KubeFailure) return error;
+  final cluster = context?.cluster;
+  final host = cluster?.server.host;
+  final where = host == null ? 'API server' : 'API server $host';
+
+  if (error is KubeApiException) return _fromApi(error, context);
+
+  if (error is KubeAuthException) {
+    return KubeFailure(KubeFailureKind.auth, error.message, hint: error.hint);
+  }
+
+  if (error is KubeTransportException) return _fromTransport(error);
+
+  if (error is HandshakeException || error is TlsException) {
+    final name = cluster == null
+        ? null
+        : cluster.tlsServerName ?? cluster.server.host;
+    return KubeFailure(
+      KubeFailureKind.tls,
+      name == null
+          ? 'Sertifikat TLS API server tidak bisa diverifikasi.'
+          : 'Sertifikat TLS API server tidak bisa diverifikasi untuk nama '
+                '"$name".',
+      hint:
+          'Periksa certificate-authority(-data) dan tls-server-name di '
+          'kubeconfig — nama itu harus tercantum di sertifikat server. Bila '
+          'memakai sertifikat klien, pastikan masih berlaku.',
+    );
+  }
+
+  if (error is SocketException) {
+    final t = '${error.message} ${error.osError?.message ?? ''}'.toLowerCase();
+    final target = host ?? error.address?.host;
+    final hint = t.contains('refused')
+        ? 'Koneksi ditolak — pastikan cluster sedang berjalan dan port di '
+              'kubeconfig benar.'
+        : t.contains('host lookup') || t.contains('nodename')
+        ? 'Nama host tidak ditemukan — periksa ejaan alamat server, DNS, '
+              'atau VPN.'
+        : 'Periksa koneksi jaringan/VPN dan alamat server di kubeconfig.';
+    return KubeFailure(
+      KubeFailureKind.unreachable,
+      target == null
+          ? 'API server tidak terjangkau.'
+          : 'API server $target tidak terjangkau.',
+      hint: hint,
+    );
+  }
+
+  if (error is TimeoutException) {
+    return KubeFailure(
+      KubeFailureKind.unreachable,
+      '$where tidak merespons dalam batas waktu.',
+      hint: 'Periksa koneksi jaringan/VPN, lalu coba lagi.',
+    );
+  }
+
+  if (error is HttpException) {
+    return KubeFailure(
+      KubeFailureKind.unreachable,
+      'Koneksi ke $where terputus.',
+      hint: 'Coba lagi; bila berulang, periksa jaringan atau proxy.',
+    );
+  }
+
+  if (error is FormatException) {
+    return KubeFailure(
+      KubeFailureKind.other,
+      'Balasan $where tidak bisa dibaca (bukan JSON yang valid).',
+      hint: 'Pastikan alamat server di kubeconfig benar-benar API Kubernetes.',
+    );
+  }
+
+  return KubeFailure(
+    KubeFailureKind.other,
+    'Permintaan ke Kubernetes gagal: ${_short(error.toString())}',
+  );
+}
+
+KubeFailure _fromTransport(KubeTransportException e) {
+  final t = e.message.toLowerCase();
+  final KubeFailureKind kind;
+  if (t.contains('tls') || t.contains('sertifikat')) {
+    kind = KubeFailureKind.tls;
+  } else if (t.contains('tidak didukung') ||
+      t.contains('tidak valid') ||
+      t.contains('tidak bisa dibaca')) {
+    // Masalah konfigurasi (skema/alamat proxy), bukan jaringan.
+    kind = KubeFailureKind.other;
+  } else if (t.contains('tersambung') ||
+      t.contains('proxy') ||
+      t.contains('bastion') ||
+      t.contains('terowongan') ||
+      t.contains('kanal') ||
+      t.contains('koneksi')) {
+    kind = KubeFailureKind.unreachable;
+  } else {
+    kind = KubeFailureKind.other;
+  }
+  return KubeFailure(kind, e.message, hint: e.hint);
+}
+
+final _cannotVerb = RegExp(r'cannot (\S+) resource');
+final _inNamespace = RegExp(r'in the namespace "([^"]*)"');
+
+KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
+  final code = e.statusCode;
+  final req = e.request;
+  final details = e.status?['details'];
+  final d = details is Map ? details : const {};
+  final serverMsg = e.serverMessage;
+
+  final resource = _nonEmpty(d['kind'] as String?) ?? req?.resource;
+  final group = _nonEmpty(d['group'] as String?) ?? _nonEmpty(req?.group);
+  final name = _nonEmpty(d['name'] as String?) ?? req?.name;
+  final namespace =
+      req?.namespace ??
+      (serverMsg == null ? null : _inNamespace.firstMatch(serverMsg)?[1]);
+  final verb =
+      req?.verb ??
+      (serverMsg == null ? null : _cannotVerb.firstMatch(serverMsg)?[1]);
+
+  final what = [?resource, if (name != null) '"$name"'].join(' ');
+  final scope = namespace == null || namespace.isEmpty
+      ? 'di tingkat cluster'
+      : 'di namespace "$namespace"';
+
+  switch (code) {
+    case 401:
+      final clusterName = context?.cluster.name;
+      final exec = context?.user.exec;
+      return KubeFailure(
+        KubeFailureKind.auth,
+        clusterName == null
+            ? 'Kredensial ditolak oleh API server.'
+            : 'Kredensial ditolak oleh cluster "$clusterName".',
+        hint: exec != null
+            ? 'Plugin login "${exec.command}" sudah dijalankan ulang tetapi '
+                  'tokennya tetap ditolak. Login ulang di terminal, lalu '
+                  'sambungkan lagi.'
+            : 'Token mungkin kedaluwarsa atau dicabut. Login ulang (mis. '
+                  '`oc login` atau perintah login penyedia cloud Anda), lalu '
+                  'sambungkan lagi.',
+        status: code,
+      );
+    case 403:
+      final target = what.isEmpty ? 'sumber daya ini' : what;
+      final full = resource == null
+          ? null
+          : group == null
+          ? resource
+          : '$resource.$group';
+      return KubeFailure(
+        KubeFailureKind.forbidden,
+        verb == null
+            ? 'Akses ke $target $scope ditolak.'
+            : 'Tidak ada izin $verb $target $scope.',
+        hint:
+            'Minta admin cluster menambahkan izin RBAC (Role/ClusterRole + '
+            'binding)${verb != null && full != null ? ' untuk $verb $full' : ''}'
+            '${context == null ? '' : ' bagi akun "${context.user.name}"'}, '
+            'atau pilih namespace lain.',
+        status: code,
+      );
+    case 404:
+      if (serverMsg != null &&
+          serverMsg.contains('could not find the requested resource')) {
+        final api = [?group, ?resource].join('/');
+        return KubeFailure(
+          KubeFailureKind.tooOld,
+          api.isEmpty
+              ? 'API yang diminta tidak tersedia di server ini.'
+              : 'API $api tidak tersedia di server ini.',
+          hint:
+              'Versi Kubernetes atau ekstensi yang terpasang mungkin tidak '
+              'mendukungnya.',
+          status: code,
+        );
+      }
+      return KubeFailure(
+        KubeFailureKind.notFound,
+        what.isEmpty
+            ? 'Objek tidak ditemukan.'
+            : '$what tidak ditemukan'
+                  '${namespace == null ? '' : ' di namespace "$namespace"'}.',
+        hint: 'Mungkin sudah dihapus. Muat ulang daftar.',
+        status: code,
+      );
+    case 406:
+    case 415:
+      return KubeFailure(
+        KubeFailureKind.tooOld,
+        'API server tidak mendukung format permintaan ini (HTTP $code).',
+        hint: 'Versi Kubernetes server mungkin terlalu lama.',
+        status: code,
+      );
+    case 409:
+      return e.reason == 'AlreadyExists'
+          ? KubeFailure(
+              KubeFailureKind.conflict,
+              what.isEmpty ? 'Objek sudah ada.' : '$what sudah ada.',
+              hint: 'Pakai nama lain atau ubah objek yang ada.',
+              status: code,
+            )
+          : KubeFailure(
+              KubeFailureKind.conflict,
+              'Objek sudah diubah pihak lain sejak terakhir dimuat.',
+              hint: 'Muat ulang, lalu ulangi perubahan.',
+              status: code,
+            );
+    case 410:
+      return KubeFailure(
+        KubeFailureKind.gone,
+        'Data yang dipantau sudah kedaluwarsa di server.',
+        hint: 'Daftar perlu dimuat ulang.',
+        status: code,
+      );
+    case 422:
+    case 400:
+      return KubeFailure(
+        KubeFailureKind.other,
+        'Server menolak permintaan'
+        '${serverMsg == null ? '.' : ': ${_short(serverMsg, 300)}'}',
+        status: code,
+      );
+    case 429:
+      return KubeFailure(
+        KubeFailureKind.server,
+        'API server sedang sibuk (HTTP 429).',
+        hint: 'Tunggu sebentar, lalu coba lagi.',
+        status: code,
+      );
+  }
+  if (code >= 500) {
+    return KubeFailure(
+      KubeFailureKind.server,
+      'API server mengalami galat (HTTP $code)'
+      '${serverMsg == null ? '.' : ': ${_short(serverMsg)}'}',
+      hint: 'Coba lagi sebentar lagi; bila berulang, hubungi admin cluster.',
+      status: code,
+    );
+  }
+  return KubeFailure(
+    KubeFailureKind.other,
+    'Permintaan ditolak API server (HTTP $code)'
+    '${serverMsg == null ? '.' : ': ${_short(serverMsg)}'}',
+    status: code,
+  );
+}
+
+String? _nonEmpty(String? s) => s == null || s.isEmpty ? null : s;

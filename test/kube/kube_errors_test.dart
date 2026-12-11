@@ -1,0 +1,291 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
+
+final _ctx = KubeContext(
+  sourcePath: '/cfg',
+  name: 'acme-prod',
+  cluster: KubeCluster(
+    name: 'acme',
+    server: Uri.parse('https://k8s.acme.io:6443'),
+    tlsServerName: 'api.internal.acme.io',
+  ),
+  user: const KubeUser(name: 'dev', token: 'RAHASIA-TOKEN-123'),
+);
+
+Map<String, dynamic> _status(
+  int code,
+  String reason,
+  String message, {
+  Map<String, dynamic>? details,
+}) => {
+  'kind': 'Status',
+  'apiVersion': 'v1',
+  'status': 'Failure',
+  'message': message,
+  'reason': reason,
+  'details': ?details,
+  'code': code,
+};
+
+void main() {
+  group('describeKubeError', () {
+    test('SocketException → unreachable, sebut host API server', () {
+      final f = describeKubeError(
+        const SocketException(
+          'Connection refused',
+          osError: OSError('Connection refused', 61),
+        ),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.unreachable);
+      expect(f.message, contains('API server k8s.acme.io tidak terjangkau'));
+      expect(f.hint, isNotNull);
+    });
+
+    test('SocketException tanpa konteks tetap terbaca', () {
+      final f = describeKubeError(const SocketException('Network down'));
+      expect(f.kind, KubeFailureKind.unreachable);
+      expect(f.message, contains('tidak terjangkau'));
+    });
+
+    test('TimeoutException → unreachable (tidak merespons)', () {
+      final f = describeKubeError(TimeoutException('x'), context: _ctx);
+      expect(f.kind, KubeFailureKind.unreachable);
+      expect(f.message, contains('k8s.acme.io'));
+    });
+
+    test('HandshakeException → tls, sebut host yang diverifikasi', () {
+      final f = describeKubeError(
+        const HandshakeException('CERTIFICATE_VERIFY_FAILED'),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.tls);
+      expect(f.message, contains('api.internal.acme.io'));
+      expect(f.hint, contains('tls-server-name'));
+    });
+
+    test('KubeTransportException dipetakan sesuai isinya', () {
+      final tls = describeKubeError(
+        KubeTransportException(
+          'Sertifikat TLS proxy p:3128 tidak bisa diverifikasi.',
+        ),
+      );
+      expect(tls.kind, KubeFailureKind.tls);
+      expect(
+        tls.message,
+        'Sertifikat TLS proxy p:3128 tidak bisa diverifikasi.',
+      );
+
+      final down = describeKubeError(
+        KubeTransportException(
+          'Tidak bisa tersambung ke proxy p:3128 (refused).',
+          hint: 'Periksa alamat proxy.',
+        ),
+      );
+      expect(down.kind, KubeFailureKind.unreachable);
+      expect(down.hint, 'Periksa alamat proxy.');
+
+      final cfg = describeKubeError(
+        KubeTransportException('Skema proxy "ftp" tidak didukung.'),
+      );
+      expect(cfg.kind, KubeFailureKind.other);
+    });
+
+    test('KubeAuthException → auth dengan hint aslinya', () {
+      final f = describeKubeError(
+        KubeAuthException(
+          'Plugin login "aws" tidak ditemukan.',
+          hint: 'Pasang AWS CLI.',
+        ),
+      );
+      expect(f.kind, KubeFailureKind.auth);
+      expect(f.message, 'Plugin login "aws" tidak ditemukan.');
+      expect(f.hint, 'Pasang AWS CLI.');
+    });
+
+    test('401 → auth, tanpa membocorkan token', () {
+      final f = describeKubeError(
+        KubeApiException(
+          401,
+          status: _status(401, 'Unauthorized', 'Unauthorized'),
+        ),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.auth);
+      expect(f.status, 401);
+      expect(f.message, contains('acme'));
+      expect(f.full, isNot(contains('RAHASIA')));
+    });
+
+    test('403 Forbidden → verb/resource/namespace dari Status', () {
+      final f = describeKubeError(
+        KubeApiException(
+          403,
+          status: _status(
+            403,
+            'Forbidden',
+            'pods is forbidden: User "dev" cannot list resource "pods" in API '
+                'group "" in the namespace "team-a"',
+            details: {'kind': 'pods', 'group': ''},
+          ),
+        ),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.forbidden);
+      expect(f.status, 403);
+      expect(f.message, contains('list'));
+      expect(f.message, contains('pods'));
+      expect(f.message, contains('team-a'));
+      expect(f.hint, contains('RBAC'));
+    });
+
+    test('403 memakai details (nama, grup) + konteks permintaan', () {
+      final f = describeKubeError(
+        KubeApiException(
+          403,
+          status: _status(
+            403,
+            'Forbidden',
+            'forbidden',
+            details: {'kind': 'deployments', 'group': 'apps', 'name': 'web'},
+          ),
+          request: const KubeRequestInfo(
+            verb: 'patch',
+            group: 'apps',
+            resource: 'deployments',
+            namespace: 'shop',
+            name: 'web',
+          ),
+        ),
+      );
+      expect(f.kind, KubeFailureKind.forbidden);
+      expect(
+        f.message,
+        'Tidak ada izin patch deployments "web" di namespace '
+        '"shop".',
+      );
+      expect(f.hint, contains('deployments.apps'));
+    });
+
+    test('403 cluster-scoped', () {
+      final f = describeKubeError(
+        KubeApiException(
+          403,
+          status: _status(403, 'Forbidden', 'x', details: {'kind': 'nodes'}),
+          request: const KubeRequestInfo(verb: 'list', resource: 'nodes'),
+        ),
+      );
+      expect(f.message, 'Tidak ada izin list nodes di tingkat cluster.');
+    });
+
+    test('404 → notFound dengan nama objek', () {
+      final f = describeKubeError(
+        KubeApiException(
+          404,
+          status: _status(
+            404,
+            'NotFound',
+            'pods "api-1" not found',
+            details: {'name': 'api-1', 'kind': 'pods'},
+          ),
+          request: const KubeRequestInfo(
+            verb: 'get',
+            resource: 'pods',
+            namespace: 'team-a',
+            name: 'api-1',
+          ),
+        ),
+      );
+      expect(f.kind, KubeFailureKind.notFound);
+      expect(f.message, contains('"api-1"'));
+      expect(f.message, contains('team-a'));
+    });
+
+    test('404 polos (tanpa Status) → notFound', () {
+      final f = describeKubeError(
+        KubeApiException(404, text: '404 page not found'),
+      );
+      expect(f.kind, KubeFailureKind.notFound);
+    });
+
+    test('404 "could not find the requested resource" → tooOld', () {
+      final f = describeKubeError(
+        KubeApiException(
+          404,
+          status: _status(
+            404,
+            'NotFound',
+            'the server could not find the requested resource',
+          ),
+          request: const KubeRequestInfo(
+            verb: 'list',
+            group: 'gateway.networking.k8s.io',
+            resource: 'gateways',
+          ),
+        ),
+      );
+      expect(f.kind, KubeFailureKind.tooOld);
+      expect(f.message, contains('gateway.networking.k8s.io'));
+    });
+
+    test('409 → conflict; 410 → gone; 5xx/429 → server', () {
+      expect(
+        describeKubeError(
+          KubeApiException(409, status: _status(409, 'Conflict', 'c')),
+        ).kind,
+        KubeFailureKind.conflict,
+      );
+      final gone = describeKubeError(
+        KubeApiException(410, status: _status(410, 'Expired', 'too old')),
+      );
+      expect(gone.kind, KubeFailureKind.gone);
+      expect(gone.status, 410);
+      expect(
+        describeKubeError(KubeApiException(503, text: 'unavailable')).kind,
+        KubeFailureKind.server,
+      );
+      expect(
+        describeKubeError(
+          KubeApiException(429, status: _status(429, 'TooManyRequests', 'x')),
+        ).kind,
+        KubeFailureKind.server,
+      );
+    });
+
+    test('422 → other, pesan validasi server ikut', () {
+      final f = describeKubeError(
+        KubeApiException(
+          422,
+          status: _status(422, 'Invalid', 'spec.replicas: Invalid value: -1'),
+        ),
+      );
+      expect(f.kind, KubeFailureKind.other);
+      expect(f.message, contains('spec.replicas'));
+    });
+
+    test('HttpException (koneksi putus) → unreachable', () {
+      final f = describeKubeError(
+        const HttpException('Connection closed while receiving data'),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.unreachable);
+    });
+
+    test('KubeFailure diteruskan apa adanya', () {
+      final orig = KubeFailure(KubeFailureKind.gone, 'x');
+      expect(identical(describeKubeError(orig), orig), isTrue);
+    });
+
+    test('galat lain → other, dipendekkan', () {
+      final f = describeKubeError(StateError('a' * 500));
+      expect(f.kind, KubeFailureKind.other);
+      expect(f.message.length, lessThan(220));
+    });
+  });
+}
