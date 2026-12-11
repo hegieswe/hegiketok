@@ -12,6 +12,8 @@ import 'package:nexus_term/src/app.dart';
 import 'package:nexus_term/src/data/host_providers.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/kube_providers.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -89,6 +91,29 @@ List<SshHost> sampleHosts() => const [
 SshCredentials demoCreds(SshHost h) => SshCredentials(
     host: h.host, port: h.port, username: h.username, password: 'x');
 
+/// Pengaman: palet perintah, beranda Kubernetes, dan pengaturan membaca
+/// kubeconfig — di pengujian TIDAK boleh sampai ke ~/.kube atau menjalankan
+/// shell login sungguhan. Yang sudah diganti pemanggil lewat [overrides]
+/// tidak diganti lagi (Riverpod menolak override ganda). Pemanggil yang hanya
+/// mengganti `kubeEnvironmentProvider` sengaja menguji pembaca aslinya
+/// terhadap HOME/KUBECONFIG palsu buatannya.
+List<Override> safeKubeOverrides(List<Override> overrides) {
+  final taken = {for (final o in overrides) (o as dynamic).origin};
+  final ownEnvironment = taken.contains(kubeEnvironmentProvider);
+  return [
+    if (!ownEnvironment)
+      kubeEnvironmentProvider.overrideWithValue(() async => const {
+            'HOME': '/nonexistent-hegi-home',
+            'KUBECONFIG': '/nonexistent-hegi-home/config',
+          }),
+    if (!ownEnvironment && !taken.contains(kubeconfigLoaderProvider))
+      kubeconfigLoaderProvider
+          .overrideWithValue((_) async => const KubeconfigLoad()),
+    if (!taken.contains(kubeconfigFilePickerProvider))
+      kubeconfigFilePickerProvider.overrideWithValue(() async => null),
+  ];
+}
+
 /// Pasang app dengan [hosts] dan [tabs] tertentu.
 ///
 /// [wrap] membungkus seluruh app (mis. dengan `RepaintBoundary` untuk
@@ -126,6 +151,7 @@ Future<void> pumpWorkspace(
       sharedPrefsProvider.overrideWithValue(prefs),
       hostRepositoryProvider.overrideWithValue(
           FakeHostRepository(hosts: hosts ?? sampleHosts())),
+      ...safeKubeOverrides(overrides),
       ...overrides,
     ],
     child: HegiKetokApp(

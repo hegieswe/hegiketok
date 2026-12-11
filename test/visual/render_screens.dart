@@ -737,4 +737,90 @@ void main() {
     await shoot(tester, 'kube-cluster-min-$theme');
     await closeCluster(tester, api);
   });
+
+  // ── Palet, mode hanya-baca global, pengaturan ──────────────────────────
+  scene('kube palet', (tester, theme) async {
+    final api = await labApi(tester);
+    final session = fakeSession(api, name: 'acme-prod', namespace: 'default');
+    final load = KubeconfigLoad(
+      contexts: [
+        session.context,
+        ..._kubeLoad.contexts,
+        _kctx('dev-cluster', '/Users/demo/kube/klien-b.yaml',
+            'https://10.44.0.5:6443'),
+      ],
+      problems: _kubeLoad.problems,
+    );
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        prefs: _kubePrefs,
+        overrides: _kubeOverrides(load),
+        tabs: [...demoTabs(), InitialWorkspaceTab(ClusterTab(session))]);
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await settleBriefly(tester);
+    await tester.enterText(
+        find.byKey(const Key('palette.search')), 'buka cluster');
+    await settleBriefly(tester);
+    await shoot(tester, 'kube-palette-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube palet memuat', (tester, theme) async {
+    await pumpApp(tester, theme: theme, overrides: [
+      kubeconfigLoaderProvider
+          .overrideWithValue((_) => Completer<KubeconfigLoad>().future),
+    ]);
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await settleBriefly(tester);
+    await shoot(tester, 'kube-palette-loading-$theme');
+  });
+
+  scene('kube hanya-baca global', (tester, theme) async {
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api,
+        prefs: {'kube.globalReadOnly': true});
+    await shoot(tester, 'kube-readonly-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube hanya-baca global: matikan dengan produksi terbuka',
+      (tester, theme) async {
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api,
+        name: 'acme-prod', prefs: {'kube.globalReadOnly': true});
+    await tester.tap(find.byKey(const Key('workspace.globalReadOnly')));
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-readonly-confirm-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube hanya-baca global jendela terkecil', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme,
+        width: 800,
+        height: 520,
+        settle: false,
+        tabs: demoTabs(),
+        prefs: {'kube.globalReadOnly': true});
+    await shoot(tester, 'kube-readonly-min-$theme');
+  });
+
+  scene('kube pengaturan', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme,
+        prefs: {..._kubePrefs, 'kube.globalReadOnly': true});
+    await pressChord(tester, LogicalKeyboardKey.comma);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('KUBERNETES'),
+      300,
+      scrollable: find.descendant(
+        of: find.byType(Drawer),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await shoot(tester, 'kube-settings-section-$theme');
+  });
 }
