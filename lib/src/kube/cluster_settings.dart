@@ -7,12 +7,6 @@ import 'protection.dart';
 
 const Object _keep = Object();
 
-/// Identitas server untuk mengenali konteks yang dialihkan ke server lain:
-/// skema + host + port. Path, query, dan userinfo (bisa berisi sandi) tidak
-/// pernah ikut.
-String kubeServerIdentity(Uri u) =>
-    Uri(scheme: u.scheme, host: u.host, port: u.port).toString();
-
 /// Pengaturan per konteks. Tidak berisi rahasia.
 class ClusterSettings {
   const ClusterSettings({

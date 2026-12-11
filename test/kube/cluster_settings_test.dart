@@ -186,7 +186,43 @@ void main() {
       expect(after.activeApiServerViaBastion, '10.0.0.5:6443');
     });
 
-    test('server sama (penulisan, path, userinfo berbeda) → tanpa peringatan',
+    test('hanya path berbeda (Rancher) → server berubah', () async {
+      final r = await repo();
+      final a = at('https://rancher.example/k8s/clusters/c-abc');
+      await r.save(ClusterSettings(
+        contextKey: a.key,
+        apiServerViaBastion: '10.0.0.5:443',
+      ).reviewedFor(a));
+      for (final other in [
+        'https://rancher.example/k8s/clusters/c-xyz',
+        'https://rancher.example',
+      ]) {
+        final s = r.forContext(at(other));
+        expect(s.serverChanged, isTrue, reason: other);
+        expect(s.protectionConfirmed, isFalse);
+        expect(s.activeApiServerViaBastion, isNull);
+      }
+    });
+
+    test('hanya garis miring akhir, query, atau fragmen berbeda → sama',
+        () async {
+      for (final (x, y) in [
+        ('https://rancher.example/k8s/c-abc', 'https://rancher.example/k8s/c-abc/'),
+        ('https://api.example', 'https://api.example/'),
+        ('https://api.example/x', 'https://api.example/x/?token=t#f'),
+      ]) {
+        for (final (from, to) in [(x, y), (y, x)]) {
+          final r = await repo();
+          await r.save(
+              ClusterSettings(contextKey: at(from).key).reviewedFor(at(from)));
+          final s = r.forContext(at(to));
+          expect(s.serverChanged, isFalse, reason: '$from → $to');
+          expect(s.protectionConfirmed, isTrue);
+        }
+      }
+    });
+
+    test('server sama (penulisan, userinfo berbeda) → tanpa peringatan',
         () async {
       final r = await repo();
       final a = at('https://API.example');
@@ -202,7 +238,7 @@ void main() {
       await r.save(ClusterSettings(contextKey: a.key).reviewedFor(a));
       final p = await SharedPreferences.getInstance();
       final raw = p.getString(p.getKeys().single)!;
-      expect(raw, contains('https://api.example:6443'));
+      expect(raw, contains('https://api.example:6443/x"'));
       expect(raw, isNot(contains('rahasia')));
       expect(raw, isNot(contains('token')));
     });
