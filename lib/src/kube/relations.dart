@@ -25,6 +25,7 @@ class RelatedRef {
     required this.name,
     required this.relation,
     this.status,
+    this.uid = '',
   });
 
   final KubeResourceType type;
@@ -38,6 +39,9 @@ class RelatedRef {
 
   /// Status saat relasi dibaca; null bila objeknya tidak ikut dibaca.
   final Status? status;
+
+  /// uid objek yang dimaksud; '' bila tidak diketahui (dirujuk lewat nama).
+  final String uid;
 
   @override
   bool operator ==(Object other) =>
@@ -104,7 +108,7 @@ KubeResourceType? typeFor(KubeDiscovery d, Object? apiVersion, Object? kind) {
 
 // --- Pemilik ----------------------------------------------------------------
 
-/// Pemilik [obj]. Pemilik yang tipenya tidak ada di discovery dilewati.
+/// Pemilik [obj]. Yang tipenya tidak ada di discovery: [unresolvedOwnersOf].
 List<RelatedRef> ownersOf(Map<String, dynamic> obj, KubeDiscovery d) {
   final meta = _meta(obj);
   final out = <RelatedRef>[];
@@ -118,11 +122,27 @@ List<RelatedRef> ownersOf(Map<String, dynamic> obj, KubeDiscovery d) {
         namespace: type.namespaced ? _str(meta['namespace']) : '',
         name: name,
         relation: 'Pemilik',
+        uid: _str(o['uid']),
       ),
     );
   }
   return out;
 }
+
+/// Pemilik [obj] yang tipenya tidak ada di discovery, jadi tidak bisa dibuka.
+List<({String apiVersion, String kind, String name})> unresolvedOwnersOf(
+  Map<String, dynamic> obj,
+  KubeDiscovery d,
+) => [
+  for (final o in _maps(_meta(obj)['ownerReferences']))
+    if (_str(o['name']).isNotEmpty &&
+        typeFor(d, o['apiVersion'], o['kind']) == null)
+      (
+        apiVersion: _str(o['apiVersion']),
+        kind: _str(o['kind']),
+        name: _str(o['name']),
+      ),
+];
 
 // --- Turunan ----------------------------------------------------------------
 
@@ -249,6 +269,7 @@ Future<List<RelationGroup>> childGroups(
               name: name,
               relation: relation,
               status: status,
+              uid: _str(m['uid']),
             ),
             switch (status.severity) {
               RowSeverity.error => 0,
@@ -388,7 +409,8 @@ Future<List<RelationGroup>> childGroups(
           'ReplicationController',
           '',
           'replicationcontrollers',
-          _mapSelector(spec['selector']),
+          // Selector DeploymentConfig bisa diubah; RC lama memakai yang lama.
+          null,
         );
       case ('apps', 'ReplicaSet' || 'StatefulSet' || 'DaemonSet') ||
           ('batch', 'Job'):
@@ -401,13 +423,9 @@ Future<List<RelationGroup>> childGroups(
       case ('', 'ReplicationController'):
         return await owned('Pod', '', 'pods', _mapSelector(spec['selector']));
       case ('batch', 'CronJob'):
-        // Job mewarisi label dari jobTemplate.
-        return await owned(
-          'Job',
-          'batch',
-          'jobs',
-          _mapSelector(_meta(_map(spec['jobTemplate']))['labels']),
-        );
+        // Label jobTemplate bisa berubah (mis. helm.sh/chart) sedangkan Job
+        // lama membawa label lama; hanya uid pemilik yang menentukan.
+        return await owned('Job', 'batch', 'jobs', null);
     }
   } on _Cancelled {
     // Pemanggil sudah pergi.

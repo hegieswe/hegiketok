@@ -52,6 +52,19 @@ String _ago(Object? v) {
   return t == null ? '' : formatAge(t, columnsClock());
 }
 
+/// Ukuran asli dari panjang base64, tanpa mendekode.
+int _base64Size(Object? v) {
+  if (v is! String) return 0;
+  final s = v.trimRight();
+  final pad = s.endsWith('==')
+      ? 2
+      : s.endsWith('=')
+      ? 1
+      : 0;
+  final n = s.length * 3 ~/ 4 - pad;
+  return n < 0 ? 0 : n;
+}
+
 /// Tab Ringkasan: fakta, isi Secret/ConfigMap, container, kondisi, label,
 /// anotasi.
 class ResourceSummary extends StatefulWidget {
@@ -97,8 +110,13 @@ class _ResourceSummaryState extends State<ResourceSummary> {
     final data = widget.secretData;
     final core = widget.type.group.isEmpty;
     final configData = core && widget.type.plural == 'configmaps'
-        ? {..._map(o['data']), ..._map(o['binaryData'])}
-        : const <String, dynamic>{};
+        ? {
+            for (final e in _map(o['data']).entries)
+              e.key: '${_text(e.value).length} karakter',
+            for (final e in _map(o['binaryData']).entries)
+              e.key: '${_base64Size(e.value)} byte',
+          }
+        : const <String, String>{};
     return SelectionArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
@@ -116,8 +134,7 @@ class _ResourceSummaryState extends State<ResourceSummary> {
               ]),
             if (configData.isNotEmpty)
               _section('Data', [
-                for (final e in configData.entries)
-                  _fact(e.key, '${_text(e.value).length} karakter'),
+                for (final e in configData.entries) _fact(e.key, e.value),
                 _muted('Isi lengkapnya ada di tab YAML.'),
               ]),
             if (containers.isNotEmpty) _section('Container', containers),
@@ -495,19 +512,6 @@ class _SecretData extends StatefulWidget {
 class _SecretDataState extends State<_SecretData> {
   _Revealed? _open;
 
-  /// Ukuran asli dari panjang base64, tanpa mendekode.
-  static int _size(Object? v) {
-    if (v is! String) return 0;
-    final s = v.trimRight();
-    final pad = s.endsWith('==')
-        ? 2
-        : s.endsWith('=')
-        ? 1
-        : 0;
-    final n = s.length * 3 ~/ 4 - pad;
-    return n < 0 ? 0 : n;
-  }
-
   void _toggle(String key) {
     setState(() => _open = _open?.key == key ? null : _decode(key));
   }
@@ -569,7 +573,7 @@ class _SecretDataState extends State<_SecretData> {
                 ),
               ),
               const SizedBox(width: 8),
-              Text('${_size(widget.data[key])} byte', style: _faint),
+              Text('${_base64Size(widget.data[key])} byte', style: _faint),
               const SizedBox(width: 10),
               if (text != null) ...[
                 KubeInlineButton(

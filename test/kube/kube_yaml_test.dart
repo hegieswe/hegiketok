@@ -328,6 +328,47 @@ void main() {
       });
     });
 
+    test('masks YAML manifests and decoded values in annotations', () {
+      final s = secret();
+      (s['metadata'] as Map)['annotations'] = {
+        'tool/yaml': 'kind: Secret\nstringData:\n  k: nilai-palsu-lain\n',
+        'tool/yaml-data': 'kind: Secret\n  data:\n    k: bmlsYWk=\n',
+        'tool/flow': '{kind: Secret, data: {k: x}}',
+        'tool/escaped-yaml': r'"kind: Secret\ndata:\n  k: x"',
+        'tool/decoded': 'sandi lama: $pw.',
+        'tool/plain-token': tok,
+        'other': 'metadata: aman',
+      };
+      final ann = (maskSecret(s)['metadata'] as Map)['annotations'] as Map;
+      expect(ann.remove('other'), 'metadata: aman');
+      expect(ann, hasLength(6));
+      expect(ann.values.toSet(), {kMaskedValue});
+    });
+
+    test('decoded values: trailing newline and JSON-escaped forms', () {
+      const value = 'palsu"kutip';
+      final m = maskSecret({
+        'metadata': {
+          'annotations': {
+            'a': r'{"x":"palsu\"kutip"}',
+            'b': 'ya',
+            'c': 'bagaimana', // nilai pendek hanya dicocokkan utuh
+          },
+        },
+        'data': {
+          'k': base64.encode(utf8.encode('$value\n')),
+          'pendek': base64.encode(utf8.encode('ya')),
+          'rusak': '%%%',
+          'biner': base64.encode([255, 254, 0]),
+        },
+      });
+      expect((m['metadata'] as Map)['annotations'], {
+        'a': kMaskedValue,
+        'b': kMaskedValue,
+        'c': 'bagaimana',
+      });
+    });
+
     test('displayObject: adds type meta, masks Secret even without kind', () {
       final s = secret()
         ..remove('kind')
