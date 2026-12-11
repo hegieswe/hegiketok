@@ -480,8 +480,14 @@ const nodeMetricsType = KubeResourceType(
 
 String _ago(Duration d) => DateTime.now().toUtc().subtract(d).toIso8601String();
 
-/// Node contoh dengan 4 core / 8 GiB yang bisa dipakai.
-Map<String, dynamic> node(String name, {bool ready = true, bool cordon = false}) => {
+/// Node contoh dengan 4 core / 8 GiB yang bisa dipakai. [pressure]: nama
+/// kondisi bermasalah yang berstatus True (mis. `DiskPressure`).
+Map<String, dynamic> node(
+  String name, {
+  bool ready = true,
+  bool cordon = false,
+  String? pressure,
+}) => {
   'metadata': {'name': name, 'creationTimestamp': _ago(const Duration(days: 40))},
   'spec': {if (cordon) 'unschedulable': true},
   'status': {
@@ -495,6 +501,14 @@ Map<String, dynamic> node(String name, {bool ready = true, bool cordon = false})
             ? 'kubelet is posting ready status'
             : 'Kubelet stopped posting node status.',
       },
+      {'type': 'MemoryPressure', 'status': 'False', 'message': 'cukup'},
+      if (pressure != null)
+        {
+          'type': pressure,
+          'status': 'True',
+          'reason': 'KubeletHas$pressure',
+          'message': 'kubelet has $pressure',
+        },
     ],
   },
 };

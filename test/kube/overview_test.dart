@@ -250,6 +250,77 @@ void main() {
       expect(h.usage.failure!.status, 503);
     });
 
+    test('node Ready dengan tekanan = bermasalah, dengan alasannya', () async {
+      await connect(
+        () => api.addObjects(FakeKubeApi.nodes, [
+          node('a'),
+          node('b', pressure: 'DiskPressure'),
+          node('c', pressure: 'NetworkUnavailable', cordon: true),
+          node('d', ready: false, pressure: 'PIDPressure'),
+        ]),
+      );
+      final h = await computeHealth(s);
+      expect((h.nodesReady, h.nodesTotal), (3, 4));
+      expect(names(h.nodes.problems), ['d', 'b', 'c']);
+      final [d, b, c] = h.nodes.problems;
+      expect(nodeStatus(b), (
+        text: 'DiskPressure',
+        severity: RowSeverity.warning,
+      ));
+      expect(nodeProblemDetail(b), 'kubelet has DiskPressure');
+      expect(nodeStatus(c).text, 'NetworkUnavailable, SchedulingDisabled');
+      expect(nodeStatus(d).severity, RowSeverity.error);
+      expect(nodeProblemDetail(d), contains('stopped posting'));
+    });
+
+    test('metrics terpotong / halaman lanjutan gagal → tercatat', () async {
+      await connect(
+        () => api.addObjects(nodeMetricsType, [
+          for (var i = 0; i < 600; i++) nodeMetrics('n-$i', '1', '1Gi'),
+        ]),
+      );
+      api.expireResourceVersion = true;
+      final h = await computeHealth(s);
+      expect(h.nodeUsage, hasLength(500));
+      expect(h.usage.failure, isNull);
+      expect(h.usage.failures, hasLength(1));
+      expect(h.usage.partial, isTrue);
+    });
+
+    test('jam Mac meleset: jendela 1 jam memakai jam server', () async {
+      final server = DateTime.now();
+      await connect(
+        () => api.addObjects(FakeKubeApi.events, [
+          event('baru', const Duration(minutes: 5)),
+          event('lama', const Duration(minutes: 90)),
+        ]),
+      );
+      for (final skew in [
+        const Duration(hours: 3),
+        const Duration(hours: -3),
+        Duration.zero,
+      ]) {
+        // Jam Mac = jam server + skew.
+        s.client!.localClock = () => server.add(skew);
+        api.serverDate = () => server;
+        await s.client!.version();
+        final h = await computeHealth(s, clock: () => server.add(skew));
+        expect(names(h.warningEvents), ['baru'], reason: '$skew');
+      }
+    });
+
+    test('tanpa header Date: kelonggaran 5 menit', () async {
+      await connect(() {
+        api.serverDate = null;
+        api.addObjects(FakeKubeApi.events, [
+          event('dalam', const Duration(minutes: 63)),
+          event('luar', const Duration(minutes: 67)),
+        ]);
+      });
+      expect(s.client!.clockOffset, isNull);
+      expect(names((await computeHealth(s)).warningEvents), ['dalam']);
+    });
+
     test('eventObjectRef: uid node & static pod diabaikan; tipe asing null',
         () async {
       await connect(() => seedNodes(api));
@@ -600,6 +671,204 @@ void main() {
       await tester.pump();
       expect(rows(), findsNWidgets(kOverviewKeep));
       expect(tester.takeException(), isNull);
+      await finish(tester);
+    });
+
+    /// Sembunyikan jendela seperti macOS. Sesudahnya Flutter tidak menggambar
+    /// frame, jadi tunggu dulu sampai tidak ada frame yang sudah dijadwalkan.
+    Future<void> hideWindow(WidgetTester tester) async {
+      for (var i = 0; i < 100 && tester.binding.hasScheduledFrame; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      addTearDown(tester.binding.resetInternalState);
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+    }
+
+    void showWindow(WidgetTester tester) {
+      for (final s in [AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(s);
+      }
+    }
+
+    /// Pasang ClusterOverview sendiri dan tunggu selesai memuat.
+    Future<void> standalone(WidgetTester tester) async {
+      s = fakeSession(api);
+      await tester.runAsync(s.connect);
+      await pump(tester, ClusterOverview(session: s));
+      await pumpUntil(
+        tester,
+        () =>
+            api.requestCount(_podsPath) > 0 &&
+            find.text('Memuat…').evaluate().isEmpty,
+        reason: 'ringkasan termuat',
+      );
+    }
+
+    testWidgets('jendela tersembunyi: pembaruan berhenti seketika; tampil '
+        'lagi → diperbarui', (tester) async {
+      var skew = Duration.zero;
+      columnsClock = () => DateTime.now().add(skew);
+      addTearDown(() => columnsClock = DateTime.now);
+      await start(tester);
+      seedLab(api);
+      seedNodes(api);
+      await standalone(tester);
+      await pumpReal(tester, 20);
+      final lists = api.requestCount(_podsPath);
+      await hideWindow(tester);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 61));
+        await pumpReal(tester, 20);
+      }
+      expect(api.requestCount(_podsPath), lists);
+      skew = const Duration(minutes: 4);
+      showWindow(tester);
+      await pumpUntil(
+        tester,
+        () => api.requestCount(_podsPath) == lists + 1,
+        reason: 'diperbarui saat tampil lagi',
+      );
+      await pumpReal(tester, 20);
+      await finish(tester);
+    });
+
+    final check = find.byWidgetPredicate(
+      (w) =>
+          w is Icon &&
+          (w.icon == Icons.check_circle_rounded ||
+              w.icon == Icons.check_circle_outline_rounded),
+    );
+    Finder inCard(String id, Finder f) =>
+        find.descendant(of: find.byKey(Key('kube.overview.$id')), matching: f);
+
+    testWidgets('node Ready dengan DiskPressure: alasan tampil, tanpa centang '
+        'hijau; kapasitas tak terbaca dibedakan dari tanpa data', (
+      tester,
+    ) async {
+      await start(tester);
+      final noCapacity = node('node-x');
+      (noCapacity['status'] as Map).remove('allocatable');
+      api.addObjects(FakeKubeApi.nodes, [
+        node('node-1', pressure: 'DiskPressure'),
+        noCapacity,
+        node('node-y'),
+      ]);
+      api.addObjects(nodeMetricsType, [
+        nodeMetrics('node-1', '1', '2Gi'),
+        nodeMetrics('node-x', '1', '2Gi'),
+      ]);
+      await standalone(tester);
+      expect(find.text('3/3 siap'), findsOneWidget);
+      expect(inCard('nodes', find.text('DiskPressure')), findsOneWidget);
+      expect(find.text('kubelet has DiskPressure'), findsOneWidget);
+      expect(inCard('nodes', check), findsNothing);
+      expect(find.textContaining('menerima pod'), findsNothing);
+      expect(find.text('1 node tanpa data pemakaian.'), findsOneWidget);
+      expect(
+        find.textContaining('1 node tidak melaporkan kapasitas'),
+        findsOneWidget,
+      );
+      await finish(tester);
+    });
+
+    testWidgets('LIST node & metrics sebagian: tanpa centang hijau, hanya '
+        'yang diperiksa yang diklaim', (tester) async {
+      await start(tester);
+      api.addObjects(FakeKubeApi.nodes, [
+        for (var i = 0; i < 600; i++) node('n-$i'),
+      ]);
+      // Metrics tanpa pasangan node: kapasitasnya tidak diketahui.
+      api.addObjects(nodeMetricsType, [
+        for (var i = 0; i < 8; i++) nodeMetrics('asing-$i', '1', '1Gi'),
+      ]);
+      s = fakeSession(api);
+      await tester.runAsync(s.connect);
+      api.expireResourceVersion = true;
+      await pump(tester, ClusterOverview(session: s));
+      await pumpUntil(
+        tester,
+        () => find.textContaining('500/500').evaluate().isNotEmpty,
+        reason: 'halaman pertama node',
+      );
+      await pumpReal(tester, 20);
+      expect(find.text('500/500 yang diperiksa siap'), findsOneWidget);
+      expect(inCard('nodes', check), findsNothing);
+      expect(
+        inCard('nodes', find.textContaining('Daftar tidak lengkap')),
+        findsOneWidget,
+      );
+      expect(
+        inCard('nodes', find.textContaining('500 node yang diperiksa')),
+        findsOneWidget,
+      );
+      expect(find.text('+2 node lain'), findsOneWidget);
+      await finish(tester);
+    });
+
+    testWidgets('"Diperbarui" menyebut tanggal bila bukan hari ini', (
+      tester,
+    ) async {
+      var now = DateTime(2026, 3, 9, 23, 58);
+      columnsClock = () => now;
+      addTearDown(() => columnsClock = DateTime.now);
+      await start(tester);
+      seedLab(api);
+      await standalone(tester);
+      expect(find.text('Diperbarui 23:58'), findsOneWidget);
+      now = DateTime(2026, 3, 10, 0, 5);
+      api.override(_podsPath, _unavailable, status: 503);
+      await tester.tap(find.byKey(const Key('kube.overview.refresh')));
+      await pumpUntil(
+        tester,
+        () => find.textContaining('Gagal diperbarui').evaluate().isNotEmpty,
+        reason: 'data lama',
+      );
+      await pumpReal(tester, 20);
+      expect(find.text('Diperbarui 2026-03-09 23:58'), findsOneWidget);
+      await finish(tester);
+    });
+
+    testWidgets('tab lalu jendela tersembunyi: watch tabel dan event di panel '
+        'detail tetap dijeda', (tester) async {
+      await start(tester);
+      seedLab(api);
+      s = fakeSession(api, namespace: 'default');
+      unawaited(s.connect());
+      Future<void> show(bool visible) => pump(
+        tester,
+        IndexedStack(
+          index: visible ? 0 : 1,
+          children: [
+            ClusterView(
+              session: s,
+              settings: s.settings,
+              hiddenPauseAfter: const Duration(seconds: 5),
+            ),
+            const SizedBox(),
+          ],
+        ),
+      );
+      await show(true);
+      await pumpUntil(
+        tester,
+        () => find.text('worker-crash').evaluate().isNotEmpty,
+        reason: 'baris pod',
+      );
+      await tester.tap(find.text('worker-crash'));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.detail.tab.event')));
+      await pumpUntil(tester, () => api.activeWatches == 2, reason: '2 watch');
+      await show(false);
+      await hideWindow(tester);
+      await tester.pump(const Duration(seconds: 6));
+      await pumpReal(tester, 20);
+      expect(api.activeWatches, 0);
+      showWindow(tester);
+      await show(true);
+      await pumpUntil(tester, () => api.activeWatches == 2, reason: 'lanjut');
       await finish(tester);
     });
 

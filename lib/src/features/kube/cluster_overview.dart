@@ -56,7 +56,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
     with WidgetsBindingObserver {
   late OverviewController _c;
   bool _tabVisible = true;
-  bool _windowVisible = true;
+  bool _windowVisible = _showsWindow(WidgetsBinding.instance.lifecycleState);
   bool _allPods = false;
   bool _allEvents = false;
 
@@ -104,20 +104,26 @@ class _ClusterOverviewState extends State<ClusterOverview>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Jendela diminimalkan / tertutup penuh; `inactive` masih terlihat.
-    _windowVisible =
-        state == AppLifecycleState.resumed ||
-        state == AppLifecycleState.inactive;
-    _sync();
+    _windowVisible = _showsWindow(state);
+    // Langsung, tidak lewat [_sync]: tidak ada frame selama tersembunyi.
+    _configure();
   }
 
-  /// Setelah frame: pengendali memberi tahu pendengarnya.
+  static bool _showsWindow(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  void _configure() => _c.configure(
+    namespaces: widget.namespaces,
+    active: _tabVisible && _windowVisible,
+  );
+
+  /// Dipanggil selagi build: ditunda sampai frame selesai, karena pengendali
+  /// memberi tahu pendengarnya.
   void _sync() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _c.configure(
-        namespaces: widget.namespaces,
-        active: _tabVisible && _windowVisible,
-      );
+      if (mounted) _configure();
     });
     WidgetsBinding.instance.scheduleFrame();
   }
@@ -150,7 +156,15 @@ class _ClusterOverviewState extends State<ClusterOverview>
   Widget _toolbar() {
     final at = _c.updatedAt;
     final l = at?.toLocal();
+    final today = columnsClock().toLocal();
     String two(int n) => n.toString().padLeft(2, '0');
+    final date =
+        l == null ||
+            (l.year == today.year &&
+                l.month == today.month &&
+                l.day == today.day)
+        ? ''
+        : '${l.year}-${two(l.month)}-${two(l.day)} ';
     final title = Text(
       'Ringkasan',
       key: const Key('kube.title'),
@@ -164,7 +178,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
     );
     final time = l == null
         ? ''
-        : 'Diperbarui ${two(l.hour)}:${two(l.minute)}';
+        : 'Diperbarui $date${two(l.hour)}:${two(l.minute)}';
     final updated = Tooltip(
       message:
           'Diperbarui otomatis tiap ${_c.interval.inSeconds} detik selama '
@@ -443,18 +457,20 @@ class _ClusterOverviewState extends State<ClusterOverview>
       }
       final down = h.total - h.ready;
       final more = h.problems.length - _collapsedRows;
+      final (icon, color) = down > 0
+          ? (Icons.error_rounded, AppTheme.danger)
+          : h.partial || h.problems.isNotEmpty
+          ? (Icons.warning_rounded, AppTheme.warning)
+          : (Icons.check_circle_rounded, AppTheme.success);
       return [
         Row(
           children: [
-            Icon(
-              down == 0 ? Icons.check_circle_rounded : Icons.error_rounded,
-              size: 20,
-              color: down == 0 ? AppTheme.success : AppTheme.danger,
-            ),
+            Icon(icon, size: 20, color: color),
             const SizedBox(width: 9),
             Flexible(
               child: Text(
-                '${_count(h.ready)}/${_count(h.total)} siap',
+                '${_count(h.ready)}/${_count(h.total)} '
+                '${h.partial ? 'yang diperiksa siap' : 'siap'}',
                 style: TextStyle(
                   color: AppTheme.textPrimary,
                   fontSize: 20,
@@ -469,13 +485,20 @@ class _ClusterOverviewState extends State<ClusterOverview>
           _truncated('Hanya ${_count(h.total)} node pertama yang diperiksa.'),
         for (final n in h.problems.take(_collapsedRows)) _nodeRow(n),
         if (more > 0) _note('+${_count(more)} node lain — lihat Nodes'),
-        if (h.problems.isEmpty) _note('Semua node menerima pod.'),
+        if (h.problems.isEmpty)
+          _note(
+            h.partial
+                ? 'Tidak ada masalah pada ${_count(h.total)} node yang '
+                      'diperiksa; node lainnya tidak diketahui.'
+                : 'Tidak ada tekanan memori, disk, PID, atau jaringan, dan '
+                      'tidak ada yang di-cordon.',
+          ),
       ];
     },
   );
 
   Widget _nodeRow(Map<String, dynamic> n) {
-    final status = statusOf(_type('nodes') ?? _nodeType, n);
+    final status = nodeStatus(n);
     return _Row(
       key: Key('kube.overview.node.${nameOf(n)}'),
       severity: status.severity,
@@ -519,11 +542,11 @@ class _ClusterOverviewState extends State<ClusterOverview>
           ),
         ];
       }
-      return _usageBody(usage);
+      return _usageBody(h, usage);
     },
   );
 
-  List<Widget> _usageBody(Map<String, NodeResources> usage) {
+  List<Widget> _usageBody(UsageHealth h, Map<String, NodeResources> usage) {
     final nodes = _c.nodes.value;
     final capacity = nodes?.allocatable ?? const <String, NodeResources>{};
     // Persentase hanya dari node yang pemakaian DAN kapasitasnya diketahui.
@@ -554,11 +577,21 @@ class _ClusterOverviewState extends State<ClusterOverview>
         final c = busiest(b).compareTo(busiest(a));
         return c != 0 ? c : a.compareTo(b);
       });
-    final missing = nodes == null || nodes.failure != null || nodes.truncated
+    final names = nodes?.names ?? const <String>{};
+    final missing = h.partial
         ? 0
-        : nodes.total - known.length;
+        : names.where((n) => !usage.containsKey(n)).length;
+    final noCapacity = known.isEmpty
+        ? 0
+        : names
+              .where((n) => usage.containsKey(n) && !capacity.containsKey(n))
+              .length;
     final more = rows.length - _usageRows;
     return [
+      if (h.truncated)
+        _truncated(
+          'Hanya pemakaian ${_count(h.scanned)} node pertama yang dibaca.',
+        ),
       Row(
         children: [
           Expanded(
@@ -584,9 +617,18 @@ class _ClusterOverviewState extends State<ClusterOverview>
         for (final name in rows.take(_usageRows))
           _usageRow(name, usage[name]!, capacity[name]),
       ],
-      if (more > 0) _note('+${_count(more)} node lain yang lebih longgar'),
+      if (more > 0)
+        _note(
+          '+${_count(more)} node lain'
+          '${known.length == usage.length ? ' yang lebih longgar' : ''}',
+        ),
       if (known.isEmpty && nodes != null)
         _note('Kapasitas node tidak diketahui, jadi persentase tidak dihitung.'),
+      if (noCapacity > 0)
+        _note(
+          '${_count(noCapacity)} node tidak melaporkan kapasitas, jadi tidak '
+          'ikut dihitung dalam persentase.',
+        ),
       if (missing > 0) _note('${_count(missing)} node tanpa data pemakaian.'),
     ];
   }
@@ -650,8 +692,9 @@ class _ClusterOverviewState extends State<ClusterOverview>
             'mempersempit.',
           ),
         if (h.items.isEmpty)
-          _ok(
-            h.truncated || h.failures.isNotEmpty
+          _none(
+            h,
+            h.partial
                 ? 'Tidak ada yang bermasalah di antara ${_count(h.scanned)} '
                       'pod yang diperiksa.'
                 : 'Tidak ada pod bermasalah $_where '
@@ -675,7 +718,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
       status: status.text,
       detail: podProblemDetail(p),
       extra: restarts == 0 ? '' : '$restarts× restart',
-      age: created == null ? '' : formatAge(created, columnsClock()),
+      age: created == null ? '' : formatAge(created, _now()),
       ageTip: 'Umur pod',
       onTap: _opener(_self('pods', p)),
     );
@@ -696,8 +739,9 @@ class _ClusterOverviewState extends State<ClusterOverview>
             'diperiksa. Pilih namespace untuk mempersempit.',
           ),
         if (h.items.isEmpty)
-          _ok(
-            h.truncated || h.failures.isNotEmpty
+          _none(
+            h,
+            h.partial
                 ? 'Tidak ada peringatan di antara event yang diperiksa.'
                 : 'Tidak ada peringatan $_where.',
           ),
@@ -720,7 +764,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
       status: reason is String ? reason : '',
       detail: eventMessage(e),
       extra: count > 1 ? '×${_count(count)}' : '',
-      age: last == null ? '' : formatAge(last, columnsClock()),
+      age: last == null ? '' : formatAge(last, _now()),
       ageTip: 'Terakhir terjadi',
       onTap: _opener(d == null ? null : eventObjectRef(e, d)),
     );
@@ -759,8 +803,15 @@ class _ClusterOverviewState extends State<ClusterOverview>
     ];
   }
 
-  Widget _ok(String text) =>
-      _line(Icons.check_circle_outline_rounded, AppTheme.success, text);
+  /// Tidak ada temuan; centang hijau hanya bila semuanya diperiksa.
+  Widget _none(ItemsHealth h, String text) => h.partial
+      ? _line(Icons.info_outline_rounded, AppTheme.textFaint, text)
+      : _line(Icons.check_circle_outline_rounded, AppTheme.success, text);
+
+  /// Jam server (perkiraan), agar umur cocok dengan waktu dari cluster.
+  DateTime _now() => columnsClock().add(
+    widget.session.client?.clockOffset ?? Duration.zero,
+  );
 
   Widget _truncated(String text) =>
       _line(Icons.warning_amber_rounded, AppTheme.warning, text);
@@ -816,13 +867,6 @@ const _podType = KubeResourceType(
   kind: 'Pod',
   plural: 'pods',
   namespaced: true,
-);
-const _nodeType = KubeResourceType(
-  group: '',
-  version: 'v1',
-  kind: 'Node',
-  plural: 'nodes',
-  namespaced: false,
 );
 
 // --- Potongan tampilan --------------------------------------------------------

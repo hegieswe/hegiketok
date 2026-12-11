@@ -265,6 +265,10 @@ class FakeKubeApi {
   /// tertinggal terus). Tidak reset sendiri.
   bool expireAllWatches = false;
 
+  /// Header `Date` setiap respons (API server asli selalu mengirimnya);
+  /// null = tanpa header.
+  DateTime Function()? serverDate = DateTime.now;
+
   /// Jeda sebelum setiap respons.
   Duration latency = Duration.zero;
 
@@ -424,6 +428,7 @@ class FakeKubeApi {
       _paths.add(req.uri.path);
       requestUris.add(req.uri);
       authorizations.add(req.headers.value(HttpHeaders.authorizationHeader));
+      if (serverDate?.call() case final d?) res.headers.date = d;
       if (latency > Duration.zero) await Future<void>.delayed(latency);
       final token = requiredToken;
       if (token != null &&

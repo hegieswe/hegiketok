@@ -297,6 +297,8 @@ Status _podStatus(Map<String, dynamic> obj) {
     if (total == 0) return _st('Running', RowSeverity.ok);
     return _st('Running ($ready/$total siap)', RowSeverity.warning);
   }
+  // Node-nya tidak bisa dihubungi; keadaan pod sebenarnya tidak diketahui.
+  if (phase == 'Unknown') return _st(phase, RowSeverity.warning);
   return _st(phase.isEmpty ? 'Unknown' : phase, RowSeverity.neutral);
 }
 

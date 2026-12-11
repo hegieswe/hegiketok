@@ -231,6 +231,14 @@ class KubeClient {
   /// permintaan paralel yang sama-sama kena 401 tidak memicu login berulang.
   KubeCredential? _rejected;
 
+  /// Jam lokal; diganti di tes.
+  DateTime Function() localClock = DateTime.now;
+
+  /// Selisih jam server terhadap jam lokal (server − lokal), dari header
+  /// `Date` respons terakhir; null bila server tidak mengirimnya.
+  Duration? get clockOffset => _clockOffset;
+  Duration? _clockOffset;
+
   HttpClient get _http => transport.httpClient;
 
   /// GET [path] (mis. `/api/v1/namespaces`) lalu decode JSON-nya.
@@ -691,6 +699,7 @@ class KubeClient {
         d.cancel();
         rethrow;
       }
+      _readClock(res);
       if (res.statusCode == 401 && attempt == 0) {
         await d.readBody(res).then((_) {}, onError: (_) {});
         d.cancel();
@@ -708,6 +717,15 @@ class KubeClient {
         throw err;
       }
       return (res, d);
+    }
+  }
+
+  void _readClock(HttpClientResponse res) {
+    try {
+      final date = res.headers.date;
+      if (date != null) _clockOffset = date.difference(localClock());
+    } on HttpException {
+      // Header `Date` rusak: pakai selisih terakhir yang diketahui.
     }
   }
 

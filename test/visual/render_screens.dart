@@ -695,6 +695,7 @@ void main() {
     final api = await labApi(tester);
     seedNodes(api);
     seedWarnings(api);
+    api.emit(FakeKubeApi.nodes, node('node-2', pressure: 'DiskPressure'));
     await pumpCluster(tester, theme, api, height: 900);
     await openOverview(tester);
     await shoot(tester, 'kube-overview-problems-$theme');
