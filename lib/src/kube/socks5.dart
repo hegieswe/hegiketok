@@ -50,7 +50,7 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
       return await f.timeout(
         timeout,
         onTimeout: () {
-          f.then((late) => late.destroy(), onError: (_) {});
+          f.then((stale) => stale.destroy(), onError: (_) {});
           throw KubeTransportException('Proxy SOCKS5 $where tidak menjawab.');
         },
       );

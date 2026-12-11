@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/kube_credentials.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
+import 'package:nexus_term/src/kube/socket_bridge.dart';
 
 /// Sertifikat uji sekali pakai, dibuat dengan openssl ke folder sementara.
 class _Pki {
@@ -425,6 +426,55 @@ void main() {
       expect((await _get(without, '/'))['client'], isNull);
     });
 
+    test('insecure + CA kustom → ditolak seperti kubectl', () {
+      for (final cluster in [
+        KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test'),
+          caData: pki.caB64,
+          insecureSkipTlsVerify: true,
+        ),
+        KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test'),
+          caFile: pki.caPath,
+          insecureSkipTlsVerify: true,
+        ),
+      ]) {
+        expect(
+          () => KubeTransport(cluster: cluster, dial: directDialer()),
+          throwsA(
+            isA<KubeTransportException>().having(
+              (e) => e.toString(),
+              'pesan',
+              contains('insecure-skip-tls-verify'),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('proxy https yang macet di jabat tangan TLS → batas waktu', () async {
+      // Menerima TCP tapi tak pernah menjawab ClientHello.
+      final mute = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(mute.close);
+      final held = <Socket>[];
+      mute.listen(held.add);
+      addTearDown(() {
+        for (final s in held) {
+          s.destroy();
+        }
+      });
+      final dial = httpConnectDialer(
+        Uri.parse('https://127.0.0.1:${mute.port}'),
+        timeout: const Duration(milliseconds: 300),
+      );
+      await expectLater(
+        dial('api.lab.test', 443).timeout(const Duration(seconds: 5)),
+        throwsA(isA<KubeTransportException>()),
+      );
+    });
+
     test('CA rusak → KubeTransportException tanpa isi sertifikat', () {
       final cluster = KubeCluster(
         name: 'lab',
@@ -628,6 +678,78 @@ void main() {
     });
   });
 
+  group('loopbackBridge', () {
+    test('peer harus cocok alamat + port sumber (4-tuple penuh)', () {
+      final lo = InternetAddress.loopbackIPv4;
+      final other = InternetAddress('127.0.0.2');
+      expect(
+        isBridgePeer(
+          peerAddress: lo,
+          peerPort: 50000,
+          clientAddress: lo,
+          clientPort: 50000,
+        ),
+        isTrue,
+      );
+      // Port sama, alamat lain (Linux: seluruh 127/8 ada di lo) → tolak.
+      expect(
+        isBridgePeer(
+          peerAddress: other,
+          peerPort: 50000,
+          clientAddress: lo,
+          clientPort: 50000,
+        ),
+        isFalse,
+      );
+      expect(
+        isBridgePeer(
+          peerAddress: lo,
+          peerPort: 50001,
+          clientAddress: lo,
+          clientPort: 50000,
+        ),
+        isFalse,
+      );
+    });
+
+    test('koneksi asing yang datang lebih dulu ditolak; hanya milik kita '
+        'yang disambung', () async {
+      final input = StreamController<List<int>>();
+      final output = StreamController<List<int>>();
+      final received = <int>[];
+      output.stream.listen(received.addAll);
+      Socket? rogue;
+      final client = await loopbackBridge(
+        input: input.stream,
+        output: output.sink,
+        closeRemote: () {},
+        beforeConnect: (port) async {
+          rogue = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          rogue!.add(utf8.encode('PENYUSUP'));
+          await rogue!.flush();
+          // Beri waktu agar listener menerimanya lebih dulu.
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        },
+      );
+      // Socket asing ditutup oleh jembatan (EOF atau reset sama-sama berarti
+      // ditolak).
+      await rogue!
+          .drain<void>()
+          .then((_) {}, onError: (_) {})
+          .timeout(const Duration(seconds: 5));
+
+      final fromRemote = StreamIterator(client);
+      client.add(utf8.encode('halo'));
+      input.add(utf8.encode('balasan'));
+      expect(await fromRemote.moveNext(), isTrue);
+      expect(utf8.decode(fromRemote.current), 'balasan');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(utf8.decode(received), 'halo');
+      client.destroy();
+      await input.close();
+    });
+  });
+
   group('proxyFor / dialerFor', () {
     KubeCluster c(String server, {String? proxy}) => KubeCluster(
       name: 'x',
@@ -715,6 +837,22 @@ void main() {
         expect(proxyFor(cluster, env)?.toString(), want);
       });
     }
+
+    test('userinfo proxy tak bisa di-decode → pesan jelas tanpa isinya', () {
+      expect(
+        () => dialerFor(
+          c('https://k', proxy: 'http://hegi:rahasia%ff@p:3128'),
+          const {},
+        ),
+        throwsA(
+          isA<KubeTransportException>().having(
+            (e) => e.toString(),
+            'pesan',
+            allOf(isNot(contains('rahasia')), isNot(contains('hegi'))),
+          ),
+        ),
+      );
+    });
 
     test('skema proxy tak didukung → KubeTransportException', () {
       expect(

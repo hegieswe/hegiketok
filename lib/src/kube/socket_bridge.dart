@@ -130,28 +130,49 @@ class HandshakeReader {
   }
 }
 
+/// true bila koneksi yang diterima listener adalah sisi klien kita sendiri.
+bool isBridgePeer({
+  required InternetAddress peerAddress,
+  required int peerPort,
+  required InternetAddress clientAddress,
+  required int clientPort,
+}) => peerPort == clientPort && peerAddress.address == clientAddress.address;
+
 const _acceptTimeout = Duration(seconds: 5);
 
 /// Jembatan loopback sekali-pakai: membuka `ServerSocket` di 127.0.0.1:0,
 /// menyambung ke sana, menerima tepat satu koneksi (milik kita sendiri —
-/// dicocokkan lewat port sumber; koneksi lain ditolak), lalu menutup
+/// dicocokkan lewat alamat + port sumber; koneksi lain ditolak), lalu menutup
 /// listener. Data mengalir dua arah antara socket yang diterima dan
 /// [input]/[output]. Mengembalikan sisi klien: `Socket` native yang belum
 /// di-listen, siap untuk `SecureSocket.secure`.
 ///
 /// [closeRemote] dipanggil sekali saat salah satu sisi selesai atau galat.
+/// [beforeConnect] hanya untuk tes: dipanggil dengan port listener sebelum
+/// kita menyambung (mensimulasikan proses lain yang menyerobot).
 Future<Socket> loopbackBridge({
   required Stream<List<int>> input,
   required StreamSink<List<int>> output,
   required void Function() closeRemote,
+  Future<void> Function(int port)? beforeConnect,
 }) async {
   final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final early = <Socket>[];
   final matched = Completer<Socket>();
+  Socket? client;
   int? clientPort;
 
   void consider(Socket s) {
-    if (!matched.isCompleted && s.remotePort == clientPort) {
+    // 4-tuple penuh: di Linux seluruh 127.0.0.0/8 ada di `lo`, jadi proses
+    // lain bisa memakai port sumber yang sama dari 127.0.0.2.
+    final c = client!;
+    if (!matched.isCompleted &&
+        isBridgePeer(
+          peerAddress: s.remoteAddress,
+          peerPort: s.remotePort,
+          clientAddress: c.address,
+          clientPort: c.port,
+        )) {
       matched.complete(s);
     } else {
       s.destroy();
@@ -166,11 +187,15 @@ Future<Socket> loopbackBridge({
     }
   });
 
-  Socket? client;
   Socket peer;
   try {
-    client = await Socket.connect(InternetAddress.loopbackIPv4, server.port);
-    clientPort = client.port;
+    if (beforeConnect != null) await beforeConnect(server.port);
+    final connected = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      server.port,
+    );
+    client = connected;
+    clientPort = connected.port;
     for (final s in early) {
       consider(s);
     }
