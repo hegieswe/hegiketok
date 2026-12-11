@@ -1,0 +1,741 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
+
+/// Sertifikat uji sekali pakai, dibuat dengan openssl ke folder sementara.
+class _Pki {
+  late Directory dir;
+  late String caPem;
+  late String serverCertPem;
+  late String serverKeyPem;
+  late String clientCertPem;
+  late String clientKeyPem;
+
+  String get caB64 => base64.encode(utf8.encode(caPem));
+  String get caPath => '${dir.path}/ca.crt';
+}
+
+bool _opensslAvailable() {
+  try {
+    return Process.runSync('openssl', ['version']).exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+void _openssl(String cwd, List<String> args) {
+  final r = Process.runSync('openssl', args, workingDirectory: cwd);
+  if (r.exitCode != 0) {
+    throw StateError('openssl ${args.first} gagal: ${r.stderr}');
+  }
+}
+
+Future<_Pki> _makePki() async {
+  final pki = _Pki()..dir = await Directory.systemTemp.createTemp('kube_tls_');
+  final d = pki.dir.path;
+  const ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1'];
+  _openssl(d, [
+    'req', '-x509', ...ec, '-nodes', '-days', '2', //
+    '-subj', '/CN=HegiKetok Test CA',
+    '-keyout', 'ca.key', '-out', 'ca.crt',
+  ]);
+  File('$d/server.ext').writeAsStringSync(
+    'subjectAltName=DNS:api.lab.test\n'
+    'extendedKeyUsage=serverAuth\n',
+  );
+  File('$d/client.ext').writeAsStringSync('extendedKeyUsage=clientAuth\n');
+  for (final n in ['server', 'client']) {
+    _openssl(d, [
+      'req', '-new', ...ec, '-nodes', //
+      '-subj', n == 'server' ? '/CN=api.lab.test' : '/CN=hegi-test/O=devs',
+      '-keyout', '$n.key', '-out', '$n.csr',
+    ]);
+    _openssl(d, [
+      'x509', '-req', '-in', '$n.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', //
+      '-CAcreateserial', '-days', '2', '-extfile', '$n.ext', '-out', '$n.crt',
+    ]);
+  }
+  pki
+    ..caPem = File('$d/ca.crt').readAsStringSync()
+    ..serverCertPem = File('$d/server.crt').readAsStringSync()
+    ..serverKeyPem = File('$d/server.key').readAsStringSync()
+    ..clientCertPem = File('$d/client.crt').readAsStringSync()
+    ..clientKeyPem = File('$d/client.key').readAsStringSync();
+  return pki;
+}
+
+/// Server HTTPS lokal (127.0.0.1) bersertifikat `api.lab.test`; membalas JSON
+/// berisi subject sertifikat klien (bila dikirim).
+Future<HttpServer> _tlsServer(_Pki pki) async {
+  final ctx = SecurityContext()
+    ..useCertificateChainBytes(utf8.encode(pki.serverCertPem))
+    ..usePrivateKeyBytes(utf8.encode(pki.serverKeyPem))
+    ..setTrustedCertificatesBytes(utf8.encode(pki.caPem))
+    ..setClientAuthoritiesBytes(utf8.encode(pki.caPem));
+  final server = await HttpServer.bindSecure(
+    InternetAddress.loopbackIPv4,
+    0,
+    ctx,
+    requestClientCertificate: true,
+  );
+  server.listen((req) {
+    req.response
+      ..headers.contentType = ContentType.json
+      ..write(
+        jsonEncode({'path': req.uri.path, 'client': req.certificate?.subject}),
+      )
+      ..close();
+  });
+  return server;
+}
+
+Future<Map<String, dynamic>> _get(KubeTransport t, String path) async {
+  final req = await t.httpClient.getUrl(t.cluster.server.resolve(path));
+  final res = await req.close();
+  final body = await res.transform(utf8.decoder).join();
+  expect(res.statusCode, 200);
+  return jsonDecode(body) as Map<String, dynamic>;
+}
+
+/// Dialer palsu: apa pun host-nya, dial ke 127.0.0.1:[port]; catat target.
+RawDialer _redirect(int port, List<String> seen) => (host, p) {
+  seen.add('$host:$p');
+  return Socket.connect(InternetAddress.loopbackIPv4, port);
+};
+
+/// Baca dari [s] sampai akhir header HTTP; kembalikan (header, sisa byte).
+Future<(String, List<int>)> _readHeader(StreamIterator<Uint8List> it) async {
+  final buf = <int>[];
+  while (await it.moveNext()) {
+    buf.addAll(it.current);
+    final s = latin1.decode(buf);
+    final i = s.indexOf('\r\n\r\n');
+    if (i >= 0) return (s.substring(0, i), buf.sublist(i + 4));
+  }
+  throw StateError('header tidak lengkap');
+}
+
+/// Proxy HTTP CONNECT uji. [resolve] memetakan "host:port" ke port lokal.
+class _ConnectProxy {
+  _ConnectProxy(this.resolve, {this.reply, this.banner});
+
+  final int Function(String target) resolve;
+  final String? reply;
+  final String? banner;
+  final requests = <String>[];
+  late ServerSocket _server;
+  int get port => _server.port;
+
+  Future<void> start() async {
+    _server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    _server.listen(_handle);
+  }
+
+  Future<void> _handle(Socket c) async {
+    final it = StreamIterator(c);
+    final (header, rest) = await _readHeader(it);
+    requests.add(header);
+    if (reply != null) {
+      c.write(reply);
+      await c.flush();
+      c.destroy();
+      return;
+    }
+    final target = header.split('\r\n').first.split(' ')[1];
+    final up = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      resolve(target),
+    );
+    // Balasan + byte tunnel pertama dalam satu tulisan: dialer tidak boleh
+    // menelan byte setelah header.
+    c.add([
+      ...latin1.encode('HTTP/1.1 200 Connection established\r\n\r\n'),
+      if (banner != null) ...utf8.encode(banner!),
+    ]);
+    if (rest.isNotEmpty) up.add(rest);
+    up.listen(c.add, onDone: c.destroy, onError: (_) => c.destroy());
+    while (await it.moveNext()) {
+      up.add(it.current);
+    }
+    up.destroy();
+  }
+
+  Future<void> close() => _server.close();
+}
+
+/// Server SOCKS5 uji (RFC 1928/1929). Resolusi nama di sisi proxy: [hosts]
+/// memetakan nama → port lokal.
+class _Socks5Proxy {
+  _Socks5Proxy(this.hosts, {this.user, this.pass});
+
+  final Map<String, int> hosts;
+  final String? user;
+  final String? pass;
+  final requests = <String>[];
+  final atyps = <int>[];
+  late ServerSocket _server;
+  int get port => _server.port;
+
+  Future<void> start() async {
+    _server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    _server.listen(_handle);
+  }
+
+  Future<void> _handle(Socket c) async {
+    final it = StreamIterator(c);
+    final buf = <int>[];
+    Future<List<int>> take(int n) async {
+      while (buf.length < n) {
+        if (!await it.moveNext()) throw StateError('eof');
+        buf.addAll(it.current);
+      }
+      final out = buf.sublist(0, n);
+      buf.removeRange(0, n);
+      return out;
+    }
+
+    final hello = await take(2);
+    final methods = await take(hello[1]);
+    final wantAuth = user != null;
+    if (wantAuth && !methods.contains(2)) {
+      c.add([5, 0xFF]);
+      c.destroy();
+      return;
+    }
+    c.add([5, wantAuth ? 2 : 0]);
+    if (wantAuth) {
+      final ver = await take(2);
+      final u = utf8.decode(await take(ver[1]));
+      final pl = (await take(1))[0];
+      final p = utf8.decode(await take(pl));
+      final ok = u == user && p == pass;
+      c.add([1, ok ? 0 : 1]);
+      if (!ok) {
+        c.destroy();
+        return;
+      }
+    }
+    final head = await take(4);
+    atyps.add(head[3]);
+    String host;
+    if (head[3] == 3) {
+      final l = (await take(1))[0];
+      host = utf8.decode(await take(l));
+    } else if (head[3] == 1) {
+      host = InternetAddress.fromRawAddress(Uint8List.fromList(await take(4)))
+          .address;
+    } else {
+      host = InternetAddress.fromRawAddress(Uint8List.fromList(await take(16)))
+          .address;
+    }
+    final pb = await take(2);
+    final port = (pb[0] << 8) | pb[1];
+    requests.add('$host:$port');
+    final local = hosts[host];
+    if (local == null) {
+      c.add([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]); // host unreachable
+      c.destroy();
+      return;
+    }
+    final up = await Socket.connect(InternetAddress.loopbackIPv4, local);
+    c.add([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+    if (buf.isNotEmpty) up.add(buf);
+    up.listen(c.add, onDone: c.destroy, onError: (_) => c.destroy());
+    while (await it.moveNext()) {
+      up.add(it.current);
+    }
+    up.destroy();
+  }
+
+  Future<void> close() => _server.close();
+}
+
+/// [SSHSocket] palsu: kanal "direct-tcpip" yang sebenarnya socket ke server
+/// lokal. Mencatat target dan apakah kanal ditutup.
+class _FakeChannel implements SSHSocket {
+  _FakeChannel(this._s);
+
+  final Socket _s;
+  bool closed = false;
+
+  @override
+  Stream<Uint8List> get stream => _s;
+  @override
+  StreamSink<List<int>> get sink => _s;
+  @override
+  Future<void> get done => _s.done;
+  @override
+  Future<void> close() async {
+    closed = true;
+    _s.destroy();
+  }
+
+  @override
+  void destroy() {
+    closed = true;
+    _s.destroy();
+  }
+
+  @override
+  Future<void> flush() => _s.flush();
+}
+
+void main() {
+  final haveOpenssl = _opensslAvailable();
+  final skip = haveOpenssl
+      ? false
+      : 'openssl tidak ditemukan di PATH; tes TLS butuh openssl untuk membuat '
+            'sertifikat uji sementara';
+
+  group('KubeTransport', skip: skip, () {
+    late _Pki pki;
+    late HttpServer server;
+    final transports = <KubeTransport>[];
+
+    KubeTransport make(
+      KubeCluster cluster,
+      RawDialer dial, {
+      KubeCredential? credential,
+    }) {
+      final t = KubeTransport(
+        cluster: cluster,
+        dial: dial,
+        credential: credential,
+      );
+      transports.add(t);
+      return t;
+    }
+
+    setUpAll(() async {
+      pki = await _makePki();
+      server = await _tlsServer(pki);
+    });
+
+    tearDown(() {
+      for (final t in transports) {
+        t.close();
+      }
+      transports.clear();
+    });
+
+    tearDownAll(() async {
+      await server.close(force: true);
+      await pki.dir.delete(recursive: true);
+    });
+
+    test('CA kustom + tlsServerName: sukses dial ke 127.0.0.1', () async {
+      final seen = <String>[];
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://127.0.0.1:${server.port}'),
+        caData: pki.caB64,
+        tlsServerName: 'api.lab.test',
+      );
+      final t = make(cluster, _redirect(server.port, seen));
+      expect(t.verifyHost, 'api.lab.test');
+      final body = await _get(t, '/version');
+      expect(body['path'], '/version');
+      expect(seen, ['127.0.0.1:${server.port}']);
+    });
+
+    test(
+      'nama server asli dipakai untuk verifikasi (pola terowongan)',
+      () async {
+        final seen = <String>[];
+        final cluster = KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test:6443'),
+          caData: pki.caB64,
+        );
+        final t = make(cluster, _redirect(server.port, seen));
+        expect(t.verifyHost, 'api.lab.test');
+        await _get(t, '/api');
+        expect(seen, ['api.lab.test:6443']);
+      },
+    );
+
+    test('caFile dibaca dari path', () async {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caFile: pki.caPath,
+      );
+      final t = make(cluster, _redirect(server.port, []));
+      await _get(t, '/api');
+    });
+
+    test('tanpa tlsServerName (host 127.0.0.1) → HandshakeException', () async {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://127.0.0.1:${server.port}'),
+        caData: pki.caB64,
+      );
+      final t = make(cluster, _redirect(server.port, []));
+      expect(t.verifyHost, '127.0.0.1');
+      await expectLater(_get(t, '/'), throwsA(isA<HandshakeException>()));
+    });
+
+    test(
+      'tanpa CA kustom, CA uji tidak dipercaya → HandshakeException',
+      () async {
+        final cluster = KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test'),
+        );
+        final t = make(cluster, _redirect(server.port, []));
+        await expectLater(_get(t, '/'), throwsA(isA<HandshakeException>()));
+      },
+    );
+
+    test('insecureSkipTlsVerify → sukses walau nama & CA tak cocok', () async {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://127.0.0.1:${server.port}'),
+        insecureSkipTlsVerify: true,
+      );
+      final t = make(cluster, _redirect(server.port, []));
+      await _get(t, '/');
+    });
+
+    test('sertifikat klien (mTLS) dikirim', () async {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caData: pki.caB64,
+      );
+      final withCert = make(
+        cluster,
+        _redirect(server.port, []),
+        credential: KubeCredential(
+          clientCertPem: pki.clientCertPem,
+          clientKeyPem: pki.clientKeyPem,
+        ),
+      );
+      final body = await _get(withCert, '/');
+      expect(body['client'], contains('CN=hegi-test'));
+
+      final without = make(cluster, _redirect(server.port, []));
+      expect((await _get(without, '/'))['client'], isNull);
+    });
+
+    test('CA rusak → KubeTransportException tanpa isi sertifikat', () {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caData: base64.encode(utf8.encode('bukan-pem-RAHASIA')),
+      );
+      expect(
+        () => KubeTransport(cluster: cluster, dial: directDialer()),
+        throwsA(
+          isA<KubeTransportException>().having(
+            (e) => e.toString(),
+            'pesan',
+            isNot(contains('RAHASIA')),
+          ),
+        ),
+      );
+    });
+
+    group('HTTP CONNECT', () {
+      test('proxy menerima CONNECT api.lab.test:443 lalu meneruskan', () async {
+        final proxy = _ConnectProxy((_) => server.port);
+        await proxy.start();
+        addTearDown(proxy.close);
+        final cluster = KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test'),
+          caData: pki.caB64,
+          proxyUrl: Uri.parse('http://127.0.0.1:${proxy.port}'),
+        );
+        final t = make(cluster, dialerFor(cluster, const {}));
+        await _get(t, '/api');
+        expect(proxy.requests, hasLength(1));
+        final lines = proxy.requests.single.split('\r\n');
+        expect(lines.first, 'CONNECT api.lab.test:443 HTTP/1.1');
+        expect(lines, contains('Host: api.lab.test:443'));
+        expect(
+          lines.where((l) => l.startsWith('Proxy-Authorization')),
+          isEmpty,
+        );
+      });
+
+      test('kredensial di URL proxy → Proxy-Authorization Basic', () async {
+        final proxy = _ConnectProxy((_) => server.port);
+        await proxy.start();
+        addTearDown(proxy.close);
+        final dial = httpConnectDialer(
+          Uri.parse('http://hegi:p%40ss@127.0.0.1:${proxy.port}'),
+        );
+        final s = await dial('api.lab.test', 443);
+        s.destroy();
+        expect(
+          proxy.requests.single.split('\r\n'),
+          contains(
+            'Proxy-Authorization: Basic '
+            '${base64.encode(utf8.encode('hegi:p@ss'))}',
+          ),
+        );
+      });
+
+      test('byte setelah header 200 tidak hilang', () async {
+        final target = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(target.close);
+        target.listen((s) => s.listen((_) {}));
+        final proxy = _ConnectProxy((_) => target.port, banner: 'HALO-TUNNEL');
+        await proxy.start();
+        addTearDown(proxy.close);
+        final s = await httpConnectDialer(
+          Uri.parse('http://127.0.0.1:${proxy.port}'),
+        )('target.internal', 80);
+        final first = await s.first.timeout(const Duration(seconds: 5));
+        expect(utf8.decode(first), startsWith('HALO-TUNNEL'));
+        s.destroy();
+      });
+
+      for (final (code, word) in [(407, 'autentikasi'), (403, 'menolak')]) {
+        test('status $code → KubeTransportException jelas', () async {
+          final proxy = _ConnectProxy(
+            (_) => 0,
+            reply: 'HTTP/1.1 $code Nope\r\nContent-Length: 0\r\n\r\n',
+          );
+          await proxy.start();
+          addTearDown(proxy.close);
+          final dial = httpConnectDialer(
+            Uri.parse('http://u:rahasia@127.0.0.1:${proxy.port}'),
+          );
+          await expectLater(
+            dial('api.lab.test', 443),
+            throwsA(
+              isA<KubeTransportException>()
+                  .having((e) => e.toString(), 'pesan', contains(word))
+                  .having((e) => e.toString(), 'pesan', contains('$code'))
+                  .having(
+                    (e) => e.toString(),
+                    'tanpa sandi',
+                    isNot(contains('rahasia')),
+                  ),
+            ),
+          );
+        });
+      }
+    });
+
+    group('SOCKS5', () {
+      test('tanpa auth, nama diselesaikan proxy (ATYP domain)', () async {
+        final proxy = _Socks5Proxy({'api.lab.test': server.port});
+        await proxy.start();
+        addTearDown(proxy.close);
+        final cluster = KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test:6443'),
+          caData: pki.caB64,
+          proxyUrl: Uri.parse('socks5://127.0.0.1:${proxy.port}'),
+        );
+        final t = make(cluster, dialerFor(cluster, const {}));
+        await _get(t, '/api');
+        expect(proxy.requests, ['api.lab.test:6443']);
+        expect(proxy.atyps, [3]);
+      });
+
+      test('user/pass (RFC 1929) dari URL proxy', () async {
+        final proxy = _Socks5Proxy(
+          {'api.lab.test': server.port},
+          user: 'hegi',
+          pass: 'p@ss',
+        );
+        await proxy.start();
+        addTearDown(proxy.close);
+        final cluster = KubeCluster(
+          name: 'lab',
+          server: Uri.parse('https://api.lab.test'),
+          caData: pki.caB64,
+          proxyUrl: Uri.parse('socks5://hegi:p%40ss@127.0.0.1:${proxy.port}'),
+        );
+        final t = make(cluster, dialerFor(cluster, const {}));
+        await _get(t, '/api');
+        expect(proxy.requests, ['api.lab.test:443']);
+      });
+
+      test('sandi salah → KubeTransportException', () async {
+        final proxy = _Socks5Proxy({}, user: 'hegi', pass: 'benar');
+        await proxy.start();
+        addTearDown(proxy.close);
+        final dial = socks5Dialer(
+          Uri.parse('socks5://hegi:salah@127.0.0.1:${proxy.port}'),
+        );
+        await expectLater(
+          dial('api.lab.test', 443),
+          throwsA(isA<KubeTransportException>()),
+        );
+      });
+
+      test('host tak terjangkau → KubeTransportException', () async {
+        final proxy = _Socks5Proxy({});
+        await proxy.start();
+        addTearDown(proxy.close);
+        await expectLater(
+          socks5Dialer(Uri.parse('socks5://127.0.0.1:${proxy.port}'))(
+            'tidak.ada.test',
+            443,
+          ),
+          throwsA(isA<KubeTransportException>()),
+        );
+      });
+    });
+
+    group('terowongan SSH (forwardDialer)', () {
+      test(
+        'TLS diverifikasi terhadap nama API server, bukan 127.0.0.1',
+        () async {
+          final opened = <String>[];
+          final channels = <_FakeChannel>[];
+          final dial = forwardDialer((host, port) async {
+            opened.add('$host:$port');
+            final ch = _FakeChannel(
+              await Socket.connect(InternetAddress.loopbackIPv4, server.port),
+            );
+            channels.add(ch);
+            return ch;
+          });
+          final cluster = KubeCluster(
+            name: 'lab',
+            server: Uri.parse('https://api.lab.test:6443'),
+            caData: pki.caB64,
+          );
+          final t = make(cluster, dial);
+          await _get(t, '/api');
+          expect(opened, ['api.lab.test:6443']);
+          t.close();
+          // Menutup sisi lokal menutup kanal SSH.
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          expect(channels.single.closed, isTrue);
+        },
+      );
+
+      test('kanal gagal dibuka → error diteruskan', () async {
+        final dial = forwardDialer(
+          (host, port) async => throw const SocketException('ditolak'),
+        );
+        await expectLater(dial('api.lab.test', 443), throwsException);
+      });
+    });
+  });
+
+  group('proxyFor / dialerFor', () {
+    KubeCluster c(String server, {String? proxy}) => KubeCluster(
+      name: 'x',
+      server: Uri.parse(server),
+      proxyUrl: proxy == null ? null : Uri.parse(proxy),
+    );
+
+    final cases = <(String, KubeCluster, Map<String, String>, String?)>[
+      ('tanpa proxy → langsung', c('https://k.acme.io'), {}, null),
+      (
+        'proxy-url http',
+        c('https://k.acme.io', proxy: 'http://p:3128'),
+        {},
+        'http://p:3128',
+      ),
+      (
+        'proxy-url socks5 menang atas env',
+        c('https://k.acme.io', proxy: 'socks5://p:1080'),
+        {'HTTPS_PROXY': 'http://env:1'},
+        'socks5://p:1080',
+      ),
+      (
+        'HTTPS_PROXY',
+        c('https://k.acme.io'),
+        {'HTTPS_PROXY': 'http://env:8080'},
+        'http://env:8080',
+      ),
+      (
+        'https_proxy huruf kecil',
+        c('https://k.acme.io'),
+        {'https_proxy': 'http://low:8080'},
+        'http://low:8080',
+      ),
+      (
+        'env tanpa skema → http',
+        c('https://k.acme.io'),
+        {'HTTPS_PROXY': 'corp:3128'},
+        'http://corp:3128',
+      ),
+      (
+        'NO_PROXY=.lab.test → langsung',
+        c('https://api.lab.test'),
+        {'HTTPS_PROXY': 'http://env:1', 'NO_PROXY': '.lab.test'},
+        null,
+      ),
+      (
+        'no_proxy domain mencakup subdomain',
+        c('https://api.lab.test'),
+        {'HTTPS_PROXY': 'http://env:1', 'no_proxy': 'foo, lab.test'},
+        null,
+      ),
+      (
+        'NO_PROXY tak cocok → proxy',
+        c('https://api.lab.test'),
+        {'HTTPS_PROXY': 'http://env:1', 'NO_PROXY': 'other.test,notlab.test'},
+        'http://env:1',
+      ),
+      (
+        'NO_PROXY=*',
+        c('https://k.acme.io'),
+        {'HTTPS_PROXY': 'http://env:1', 'NO_PROXY': '*'},
+        null,
+      ),
+      (
+        'NO_PROXY CIDR',
+        c('https://10.1.2.3:6443'),
+        {'HTTPS_PROXY': 'http://env:1', 'NO_PROXY': '10.0.0.0/8'},
+        null,
+      ),
+      (
+        'loopback tak pernah lewat proxy env',
+        c('https://127.0.0.1:6550'),
+        {'HTTPS_PROXY': 'http://env:1'},
+        null,
+      ),
+      (
+        'server http memakai HTTP_PROXY, bukan HTTPS_PROXY',
+        c('http://k.acme.io'),
+        {'HTTPS_PROXY': 'http://env:1'},
+        null,
+      ),
+    ];
+    for (final (name, cluster, env, want) in cases) {
+      test(name, () {
+        expect(proxyFor(cluster, env)?.toString(), want);
+      });
+    }
+
+    test('skema proxy tak didukung → KubeTransportException', () {
+      expect(
+        () => dialerFor(c('https://k', proxy: 'ftp://p:21'), const {}),
+        throwsA(isA<KubeTransportException>()),
+      );
+    });
+
+    test('dialerFor memakai proxy env yang dipilih', () async {
+      final target = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(target.close);
+      target.listen((s) => s.listen((_) {}));
+      final proxy = _ConnectProxy((_) => target.port);
+      await proxy.start();
+      addTearDown(proxy.close);
+      final dial = dialerFor(c('https://k.acme.io'), {
+        'HTTPS_PROXY': 'http://127.0.0.1:${proxy.port}',
+      });
+      final s = await dial('k.acme.io', 443);
+      s.destroy();
+      expect(proxy.requests.single, startsWith('CONNECT k.acme.io:443 '));
+    });
+  });
+}
