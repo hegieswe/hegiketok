@@ -1,0 +1,138 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/kube_client.dart';
+import 'package:nexus_term/src/kube/resource_catalog.dart';
+
+KubeResourceType _t(
+  String group,
+  String plural, {
+  String? kind,
+  bool namespaced = true,
+  List<String> verbs = const ['get', 'list', 'watch'],
+}) => KubeResourceType(
+  group: group,
+  version: 'v1',
+  kind: kind ?? plural,
+  plural: plural,
+  namespaced: namespaced,
+  verbs: verbs,
+);
+
+KubeDiscovery _core() => KubeDiscovery(
+  types: [
+    _t('', 'pods'),
+    _t('', 'services'),
+    _t('', 'events'),
+    _t('events.k8s.io', 'events'),
+    _t('', 'nodes', namespaced: false),
+    _t('apps', 'deployments'),
+    _t('metrics.k8s.io', 'pods'),
+    _t('authorization.k8s.io', 'subjectaccessreviews', verbs: ['create']),
+    _t('', 'bindings', verbs: ['create']),
+    _t('lab.hegiketok.dev', 'backups', kind: 'Backup'),
+    _t('lab.hegiketok.dev', 'restores', kind: 'Restore'),
+    _t('a.example.com', 'widgets', kind: 'Widget'),
+  ],
+);
+
+NavSection _sec(List<NavSection> s, String title) =>
+    s.firstWhere((e) => e.title == title);
+
+void main() {
+  test('bagian berurutan dan tipe yang tak ada dilewati', () {
+    final nav = buildNavigation(_core());
+    expect(nav.map((s) => s.title).toList(), [
+      'Workloads',
+      'Jaringan',
+      'Cluster',
+      'Custom Resources',
+    ]);
+    expect(_sec(nav, 'Workloads').entries.map((e) => e.label).toList(), [
+      'Pods',
+      'Deployments',
+    ]);
+  });
+
+  test('Events: pilih events.k8s.io bila ada, bukan keduanya', () {
+    final cluster = _sec(buildNavigation(_core()), 'Cluster');
+    final events = cluster.entries.where((e) => e.label == 'Events').toList();
+    expect(events, hasLength(1));
+    expect(events.single.type.group, 'events.k8s.io');
+    final d = KubeDiscovery(types: [_t('', 'events')]);
+    expect(_sec(buildNavigation(d), 'Cluster').entries.single.type.group, '');
+  });
+
+  test('tanpa verb list tidak muncul di mana pun', () {
+    final all = buildNavigation(_core())
+        .expand((s) => s.entries)
+        .map((e) => e.type.plural);
+    expect(all, isNot(contains('subjectaccessreviews')));
+    expect(all, isNot(contains('bindings')));
+  });
+
+  test('metrics tidak muncul; CRD dikelompokkan per grup terurut', () {
+    final cr = _sec(buildNavigation(_core()), 'Custom Resources');
+    expect(cr.entries.map((e) => e.type.group).toList(), [
+      'a.example.com',
+      'lab.hegiketok.dev',
+      'lab.hegiketok.dev',
+    ]);
+    expect(cr.entries.map((e) => e.label).toList(), [
+      'Widget',
+      'Backup',
+      'Restore',
+    ]);
+    expect(cr.entries.every((e) => e.group != null), isTrue);
+    expect(cr.entries[1].group, 'lab.hegiketok.dev');
+  });
+
+  test('OpenShift hanya bila isOpenShift, dan tidak ganda di CR', () {
+    expect(
+      buildNavigation(_core()).any((s) => s.title == 'OpenShift'),
+      isFalse,
+    );
+    final d = KubeDiscovery(
+      types: [
+        _t('route.openshift.io', 'routes', kind: 'Route'),
+        _t('apps.openshift.io', 'deploymentconfigs', kind: 'DeploymentConfig'),
+        _t('project.openshift.io', 'projects', namespaced: false),
+        _t('build.openshift.io', 'buildconfigs', kind: 'BuildConfig'),
+        _t('x.io', 'foos', kind: 'Foo'),
+      ],
+    );
+    final nav = buildNavigation(d);
+    expect(_sec(nav, 'OpenShift').entries.map((e) => e.label).toList(), [
+      'Routes',
+      'DeploymentConfigs',
+      'Projects',
+      'BuildConfigs',
+    ]);
+    expect(
+      _sec(nav, 'Custom Resources').entries.map((e) => e.type.group).toList(),
+      ['x.io'],
+    );
+  });
+
+  test('Gateway hanya bila grupnya ada; bagian lain lengkap', () {
+    final d = KubeDiscovery(
+      types: [
+        _t('', 'services'),
+        _t('networking.k8s.io', 'ingresses'),
+        _t('gateway.networking.k8s.io', 'gateways'),
+        _t('gateway.networking.k8s.io', 'httproutes'),
+        _t('gateway.networking.k8s.io', 'gatewayclasses', namespaced: false),
+        _t('rbac.authorization.k8s.io', 'clusterroles', namespaced: false),
+        _t('storage.k8s.io', 'storageclasses', namespaced: false),
+      ],
+    );
+    final nav = buildNavigation(d);
+    expect(_sec(nav, 'Jaringan').entries.map((e) => e.label).toList(), [
+      'Services',
+      'Ingresses',
+      'Gateways',
+      'HTTPRoutes',
+    ]);
+    expect(_sec(nav, 'Akses').entries.single.label, 'ClusterRoles');
+    expect(_sec(nav, 'Penyimpanan').entries.single.label, 'StorageClasses');
+    expect(nav.any((s) => s.title == 'Custom Resources'), isFalse);
+  });
+}
