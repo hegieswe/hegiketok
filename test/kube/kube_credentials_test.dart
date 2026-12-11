@@ -1,0 +1,356 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
+import 'package:nexus_term/src/kube/shell_env.dart';
+
+class _Call {
+  _Call(this.exe, this.args, this.env);
+  final String exe;
+  final List<String> args;
+  final Map<String, String>? env;
+}
+
+ProcessResult _ok(String out) => ProcessResult(1, 0, out, '');
+
+String _status({
+  String? token,
+  String? cert,
+  String? key,
+  String? exp,
+}) => jsonEncode({
+  'apiVersion': 'client.authentication.k8s.io/v1',
+  'kind': 'ExecCredential',
+  'status': {
+    'token': ?token,
+    'clientCertificateData': ?cert,
+    'clientKeyData': ?key,
+    'expirationTimestamp': ?exp,
+  },
+});
+
+void main() {
+  const execCfg = KubeExecConfig(
+    command: 'aws',
+    args: ['eks', 'get-token'],
+    env: {'AWS_PROFILE': 'dev', 'PATH': '/kubeconfig/bin'},
+  );
+
+  group('loginShellEnvironment', () {
+    setUp(resetLoginShellEnvironmentForTest);
+
+    test('parse blok env -0 meski shell interaktif mencetak noise', () async {
+      final calls = <_Call>[];
+      final env = await loginShellEnvironment(
+        shell: '/bin/zsh',
+        run: (exe, args, {environment}) async {
+          calls.add(_Call(exe, args, environment));
+          return _ok(
+            'welcome banner\n$kEnvBegin\n'
+            'PATH=/opt/bin:/usr/bin\u0000FOO=a=b\u0000EMPTY=\u0000'
+            '$kEnvEnd\nbye\n',
+          );
+        },
+      );
+      expect(env['PATH'], '/opt/bin:/usr/bin');
+      expect(env['FOO'], 'a=b');
+      expect(env['EMPTY'], '');
+      expect(calls.single.exe, '/bin/zsh');
+      expect(calls.single.args.take(3), ['-l', '-i', '-c']);
+      expect(calls.single.args.last, contains('env -0'));
+    });
+
+    test('memo: dijalankan sekali per proses', () async {
+      var n = 0;
+      Future<ProcessResult> run(String e, List<String> a, {environment}) async {
+        n++;
+        return _ok('$kEnvBegin\nA=1\u0000$kEnvEnd\n');
+      }
+
+      await loginShellEnvironment(shell: '/bin/sh', run: run);
+      await loginShellEnvironment(shell: '/bin/sh', run: run);
+      expect(n, 1);
+    });
+
+    test('gagal / exit != 0 -> Platform.environment', () async {
+      final env = await loginShellEnvironment(
+        shell: '/bin/sh',
+        run: (e, a, {environment}) async => ProcessResult(1, 1, '', 'boom'),
+      );
+      expect(env, Platform.environment);
+    });
+
+    test('exception -> Platform.environment', () async {
+      final env = await loginShellEnvironment(
+        shell: '/bin/sh',
+        run: (e, a, {environment}) async => throw const ProcessException('x', []),
+      );
+      expect(env, Platform.environment);
+    });
+
+    test('timeout -> Platform.environment', () async {
+      final env = await loginShellEnvironment(
+        shell: '/bin/sh',
+        timeout: const Duration(milliseconds: 20),
+        run: (e, a, {environment}) =>
+            Future.delayed(const Duration(seconds: 2), () => _ok('')),
+      );
+      expect(env, Platform.environment);
+    });
+  });
+
+  group('KubeCredentialProvider statis', () {
+    late Directory tmp;
+    setUp(() => tmp = Directory.systemTemp.createTempSync('kubecred'));
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('token statis', () async {
+      final p = KubeCredentialProvider(const KubeUser(name: 'u', token: 't0'));
+      expect((await p.get()).token, 't0');
+    });
+
+    test('tokenFile dibaca tiap get (rotasi), trim whitespace', () async {
+      final f = File('${tmp.path}/tok')..writeAsStringSync('one\n');
+      final p = KubeCredentialProvider(
+        KubeUser(name: 'u', tokenFile: f.path),
+      );
+      expect((await p.get()).token, 'one');
+      f.writeAsStringSync('two\n');
+      expect((await p.get()).token, 'two');
+    });
+
+    test('tokenFile hilang -> KubeAuthException', () async {
+      final p = KubeCredentialProvider(
+        KubeUser(name: 'u', tokenFile: '${tmp.path}/nope'),
+      );
+      expect(p.get(), throwsA(isA<KubeAuthException>()));
+    });
+
+    test('client cert/key dari data base64 dan file', () async {
+      final f = File('${tmp.path}/k.pem')..writeAsStringSync('KEYFILE');
+      final p = KubeCredentialProvider(
+        KubeUser(
+          name: 'u',
+          clientCertData: base64Encode(utf8.encode('CERTPEM')),
+          clientKeyFile: f.path,
+        ),
+      );
+      final c = await p.get();
+      expect(c.clientCertPem, 'CERTPEM');
+      expect(c.clientKeyPem, 'KEYFILE');
+    });
+
+    test('authProviderName -> saran beralih ke exec', () async {
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', authProviderName: 'gcp'),
+      );
+      await expectLater(
+        p.get(),
+        throwsA(
+          isA<KubeAuthException>().having(
+            (e) => e.message + (e.hint ?? ''),
+            'teks',
+            contains('exec'),
+          ),
+        ),
+      );
+    });
+
+    test('basic auth terekspos', () async {
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', username: 'a', password: 'b'),
+      );
+      final c = await p.get();
+      expect((c.username, c.password), ('a', 'b'));
+    });
+  });
+
+  group('KubeCredentialProvider exec', () {
+    final shellEnv = {'PATH': '/shell/bin', 'HOME': '/h', 'AWS_PROFILE': 'x'};
+    Future<Map<String, String>> env() async => shellEnv;
+
+    test('argumen, env (kubeconfig di atas shell), KUBERNETES_EXEC_INFO',
+        () async {
+      final calls = <_Call>[];
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (exe, args, {environment}) async {
+          calls.add(_Call(exe, args, environment));
+          return _ok(_status(token: 'abc'));
+        },
+      );
+      expect((await p.get()).token, 'abc');
+      final c = calls.single;
+      expect(c.exe, 'aws');
+      expect(c.args, ['eks', 'get-token']);
+      expect(c.env!['HOME'], '/h');
+      expect(c.env!['AWS_PROFILE'], 'dev');
+      expect(c.env!['PATH'], '/kubeconfig/bin');
+      expect(jsonDecode(c.env!['KUBERNETES_EXEC_INFO']!), {
+        'apiVersion': 'client.authentication.k8s.io/v1',
+        'kind': 'ExecCredential',
+        'spec': {'interactive': false},
+      });
+    });
+
+    test('cache sampai expiresAt - 30 dtk, lalu jalankan ulang', () async {
+      var now = DateTime.utc(2026, 1, 1, 12);
+      var n = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        now: () => now,
+        run: (e, a, {environment}) async {
+          n++;
+          return _ok(_status(token: 't$n', exp: '2026-01-01T12:10:00Z'));
+        },
+      );
+      final first = await p.get();
+      expect(first.token, 't1');
+      expect(first.expiresAt, DateTime.utc(2026, 1, 1, 12, 10));
+      now = DateTime.utc(2026, 1, 1, 12, 9, 29);
+      expect((await p.get()).token, 't1');
+      now = DateTime.utc(2026, 1, 1, 12, 9, 30);
+      expect((await p.get()).token, 't2');
+      expect(n, 2);
+    });
+
+    test('tanpa expirationTimestamp di-cache sampai invalidate', () async {
+      var n = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async {
+          n++;
+          return _ok(_status(token: 't$n'));
+        },
+      );
+      await p.get();
+      await p.get();
+      expect(n, 1);
+      p.invalidate();
+      expect((await p.get()).token, 't2');
+    });
+
+    test('status berisi sertifikat klien', () async {
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async =>
+            _ok(_status(cert: 'CERT', key: 'KEY')),
+      );
+      final c = await p.get();
+      expect(c.token, isNull);
+      expect(c.clientCertPem, 'CERT');
+      expect(c.clientKeyPem, 'KEY');
+    });
+
+    test('exit != 0 -> KubeAuthException, stderr dipotong 400', () async {
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async =>
+            ProcessResult(1, 1, '', 'x' * 1000),
+      );
+      try {
+        await p.get();
+        fail('harus melempar');
+      } on KubeAuthException catch (e) {
+        expect(e.message, contains('x' * 400));
+        expect(e.message, isNot(contains('x' * 401)));
+      }
+    });
+
+    test('exit 127 -> petunjuk perintah tidak ditemukan', () async {
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async =>
+            ProcessResult(1, 127, '', 'command not found'),
+      );
+      await expectLater(
+        p.get(),
+        throwsA(
+          isA<KubeAuthException>().having(
+            (e) => e.hint,
+            'hint',
+            contains('perintah `aws` tidak ditemukan di PATH shell login'),
+          ),
+        ),
+      );
+    });
+
+    test('output bukan JSON / tanpa kredensial -> KubeAuthException', () async {
+      for (final out in ['bukan json', _status()]) {
+        final p = KubeCredentialProvider(
+          const KubeUser(name: 'u', exec: execCfg),
+          env: env,
+          run: (e, a, {environment}) async => _ok(out),
+        );
+        await expectLater(p.get(), throwsA(isA<KubeAuthException>()));
+      }
+    });
+
+    test('interactiveMode Always -> galat jelas tanpa menjalankan', () async {
+      var n = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(
+          name: 'u',
+          exec: KubeExecConfig(command: 'aws', interactiveMode: 'Always'),
+        ),
+        env: env,
+        run: (e, a, {environment}) async {
+          n++;
+          return _ok(_status(token: 'x'));
+        },
+      );
+      await expectLater(
+        p.get(),
+        throwsA(
+          isA<KubeAuthException>().having(
+            (e) => e.message,
+            'message',
+            contains('login interaktif'),
+          ),
+        ),
+      );
+      expect(n, 0);
+    });
+
+    test('dua get() bersamaan -> satu eksekusi', () async {
+      var n = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async {
+          n++;
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          return _ok(_status(token: 'abc'));
+        },
+      );
+      final r = await Future.wait([p.get(), p.get()]);
+      expect(n, 1);
+      expect(r[0].token, 'abc');
+      expect(r[1].token, 'abc');
+    });
+
+    test('kegagalan tidak di-cache', () async {
+      var n = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async {
+          n++;
+          return n == 1
+              ? ProcessResult(1, 1, '', 'gagal')
+              : _ok(_status(token: 'ok'));
+        },
+      );
+      await expectLater(p.get(), throwsA(isA<KubeAuthException>()));
+      expect((await p.get()).token, 'ok');
+    });
+  });
+}
