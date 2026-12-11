@@ -19,8 +19,10 @@ KEY="$LAB/keys/hegi_lab"
 SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
-# Jangan pernah mewarisi konfigurasi kube milik pengguna.
-unset KUBECONFIG
+# Akses implisit ke kubeconfig bawaan (mis. k3d cluster delete) diarahkan ke
+# berkas di dalam lab, bukan ~/.kube. k3d v5.8.3 tidak punya flag untuk melewatinya.
+mkdir -p "$KUBE"
+export KUBECONFIG="$KUBE/.k3d-sink"
 
 # Semua panggilan kubectl WAJIB lewat sini (kubeconfig eksplisit).
 kc() { kubectl --kubeconfig "$CFG" "$@"; }
@@ -39,7 +41,8 @@ guard_server() { # berhenti bila server kubeconfig bukan loopback
 
 connect_bastion() {
   if ! docker inspect "$BASTION" >/dev/null 2>&1; then
-    echo "  (container $BASTION tidak ada; lewati. Jalankan ./lab.sh up lalu k8s-up lagi.)"
+    echo "  PERINGATAN: container $BASTION tidak ditemukan; via-bastion.config tidak akan berfungsi." >&2
+    echo "  Jalankan ./lab.sh up lalu ./lab.sh k8s-up lagi." >&2
     return 0
   fi
   if docker inspect -f '{{json .NetworkSettings.Networks}}' "$BASTION" | grep -q "\"$NET\""; then
@@ -61,7 +64,8 @@ make_limited() {
   local ca token
   token=$(kc create token viewer-team-a -n team-a --duration=8760h)
   ca=$(kc config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
-  local tmpca; tmpca=$(mktemp)
+  local tmpca="$KUBE/.ca.tmp"
+  trap "rm -f '$tmpca'" RETURN
   printf '%s' "$ca" | base64 -d >"$tmpca"
   rm -f "$LIMITED"
   local K=(kubectl --kubeconfig "$LIMITED" config)
@@ -71,7 +75,6 @@ make_limited() {
   "${K[@]}" set-context hegilab-viewer-team-a --cluster "k3d-$CLUSTER" \
     --user viewer-team-a --namespace team-a >/dev/null
   "${K[@]}" use-context hegilab-viewer-team-a >/dev/null
-  rm -f "$tmpca"
   chmod 600 "$LIMITED"
 }
 
@@ -143,7 +146,7 @@ status() {
   if [ -f "$VIA" ]; then
     local port pid ver
     port=$(free_port)
-    ssh "${SSH_OPTS[@]}" -N -L "$port:k3d-$CLUSTER-server-0:6443" -p 2201 hegi@127.0.0.1 &
+    ssh -F /dev/null "${SSH_OPTS[@]}" -N -L "$port:k3d-$CLUSTER-server-0:6443" -p 2201 hegi@127.0.0.1 &
     pid=$!
     trap 'kill $pid 2>/dev/null || true' RETURN
     sleep 2
@@ -163,7 +166,7 @@ down() {
     docker network disconnect "$NET" "$BASTION" >/dev/null 2>&1 || true
   fi
   k3d cluster delete "$CLUSTER" || true
-  rm -f "$CFG" "$LIMITED" "$VIA"
+  rm -f "$CFG" "$LIMITED" "$VIA" "$KUBE/.k3d-sink"
 }
 
 case "${1:-help}" in
