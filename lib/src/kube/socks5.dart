@@ -27,7 +27,10 @@ String _replyMessage(int rep) => switch (rep) {
 /// hanya metode "tanpa auth" yang ditawarkan.
 RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
   if (proxy.scheme != 'socks5' && proxy.scheme != 'socks5h') {
-    throw KubeTransportException('Skema proxy "${proxy.scheme}" bukan SOCKS5.');
+    throw KubeTransportException(
+      'Skema proxy "${proxy.scheme}" bukan SOCKS5.',
+      kind: KubeTransportErrorKind.config,
+    );
   }
   final creds = proxyUserInfo(proxy);
   final proxyPort = proxy.hasPort && proxy.port != 0
@@ -43,6 +46,7 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
       throw KubeTransportException(
         'Tidak bisa tersambung ke proxy SOCKS5 $where (${e.message}).',
         hint: 'Periksa alamat proxy dan pastikan proxy sedang berjalan.',
+        kind: KubeTransportErrorKind.unreachable,
       );
     }
     try {
@@ -51,7 +55,10 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
         timeout,
         onTimeout: () {
           f.then((stale) => stale.destroy(), onError: (_) {});
-          throw KubeTransportException('Proxy SOCKS5 $where tidak menjawab.');
+          throw KubeTransportException(
+            'Proxy SOCKS5 $where tidak menjawab.',
+            kind: KubeTransportErrorKind.unreachable,
+          );
         },
       );
     } catch (e) {
@@ -60,6 +67,7 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
       throw KubeTransportException(
         'Jabat tangan dengan proxy SOCKS5 $where gagal.',
         hint: 'Pastikan alamat itu benar-benar proxy SOCKS5.',
+        kind: KubeTransportErrorKind.unreachable,
       );
     }
   };
@@ -78,6 +86,7 @@ Future<Socket> _handshake(
   if (choice[0] != 5) {
     throw KubeTransportException(
       'Server $where tidak menjawab sebagai proxy SOCKS5.',
+      kind: KubeTransportErrorKind.unreachable,
     );
   }
   switch (choice[1]) {
@@ -89,6 +98,7 @@ Future<Socket> _handshake(
       if (u.length > 255 || p.length > 255) {
         throw KubeTransportException(
           'Nama pengguna atau sandi proxy SOCKS5 terlalu panjang.',
+          kind: KubeTransportErrorKind.config,
         );
       }
       s.add([1, u.length, ...u, p.length, ...p]);
@@ -97,6 +107,7 @@ Future<Socket> _handshake(
         throw KubeTransportException(
           'Proxy SOCKS5 $where menolak nama pengguna atau sandi.',
           hint: 'Periksa kredensial di proxy-url kubeconfig.',
+          kind: KubeTransportErrorKind.proxyAuth,
         );
       }
     default:
@@ -107,18 +118,23 @@ Future<Socket> _handshake(
         hint: creds == null
             ? 'Tambahkan user:pass ke proxy-url di kubeconfig.'
             : null,
+        kind: KubeTransportErrorKind.proxyAuth,
       );
   }
 
   s.add([5, 1, 0, ..._address(host), port >> 8, port & 0xFF]);
   final head = await r.read(4);
   if (head[0] != 5) {
-    throw KubeTransportException('Balasan proxy SOCKS5 $where tidak valid.');
+    throw KubeTransportException(
+      'Balasan proxy SOCKS5 $where tidak valid.',
+      kind: KubeTransportErrorKind.unreachable,
+    );
   }
   if (head[1] != 0) {
     throw KubeTransportException(
       'Proxy SOCKS5 $where gagal menyambung ke $host:$port: '
       '${_replyMessage(head[1])}.',
+      kind: KubeTransportErrorKind.unreachable,
     );
   }
   // Alamat terikat (diabaikan) + port.
@@ -130,7 +146,10 @@ Future<Socket> _handshake(
     case 3:
       await r.read((await r.read(1))[0]);
     default:
-      throw KubeTransportException('Balasan proxy SOCKS5 $where tidak valid.');
+      throw KubeTransportException(
+        'Balasan proxy SOCKS5 $where tidak valid.',
+        kind: KubeTransportErrorKind.unreachable,
+      );
   }
   await r.read(2);
   return loopbackBridge(input: r.detach(), output: s, closeRemote: s.destroy);
@@ -148,7 +167,10 @@ List<int> _address(String host) {
   }
   final name = utf8.encode(bare);
   if (name.length > 255) {
-    throw KubeTransportException('Nama host terlalu panjang untuk SOCKS5.');
+    throw KubeTransportException(
+      'Nama host terlalu panjang untuk SOCKS5.',
+      kind: KubeTransportErrorKind.config,
+    );
   }
   return Uint8List.fromList([3, name.length, ...name]);
 }

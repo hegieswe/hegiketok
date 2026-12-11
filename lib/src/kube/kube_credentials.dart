@@ -38,6 +38,10 @@ class KubeAuthException implements Exception {
 }
 
 const _skew = Duration(seconds: 30);
+
+/// Batas waktu plugin `exec`. Longgar karena plugin seperti OIDC/`aws sso`
+/// bisa membuka browser dan menunggu pengguna login.
+const kExecPluginTimeout = Duration(seconds: 120);
 const _maxStderr = 400;
 
 class KubeCredentialProvider {
@@ -159,8 +163,14 @@ class KubeCredentialProvider {
       r = await _run(exec.command, exec.args, environment: environment);
     } on ProcessException {
       throw _notFound(exec);
+    } on TimeoutException {
+      throw _timedOut(exec);
     }
     if (r.exitCode == 127) throw _notFound(exec);
+    // runKilling melapor timeout sebagai exit 124 dengan stderr "timeout".
+    if (r.exitCode == 124 && r.stderr.toString() == 'timeout') {
+      throw _timedOut(exec);
+    }
     if (r.exitCode != 0) {
       final err = _summary(r.stderr.toString());
       throw KubeAuthException(
@@ -174,6 +184,14 @@ class KubeCredentialProvider {
     if (gen == _generation) _cached = cred;
     return cred;
   }
+
+  KubeAuthException _timedOut(KubeExecConfig exec) => KubeAuthException(
+    'Plugin login `${exec.command}` tidak selesai dalam '
+    '${kExecPluginTimeout.inSeconds} detik.',
+    hint:
+        'Bila plugin membuka browser untuk login, selesaikan login di sana; '
+        'atau jalankan perintah login di terminal dulu, lalu coba lagi.',
+  );
 
   KubeAuthException _notFound(KubeExecConfig exec) => KubeAuthException(
     'Plugin `${exec.command}` tidak bisa dijalankan.',
@@ -227,6 +245,7 @@ Future<ProcessResult> defaultExecRunner(
   List<String> args, {
   Map<String, String>? environment,
   ProcessStarter? start,
+  Duration timeout = kExecPluginTimeout,
 }) async {
   final env = environment ?? Platform.environment;
   var path = exe;
@@ -246,5 +265,6 @@ Future<ProcessResult> defaultExecRunner(
     environment: env,
     includeParentEnvironment: false,
     start: start,
+    timeout: timeout,
   );
 }

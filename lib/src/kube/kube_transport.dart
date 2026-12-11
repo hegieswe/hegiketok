@@ -30,8 +30,26 @@ typedef RawDialer = Future<Socket> Function(String host, int port);
 /// Batas waktu tegas untuk membuka koneksi / jabat tangan proxy.
 const kDialTimeout = Duration(seconds: 15);
 
+/// Jenis kegagalan transport — ditentukan di titik lempar, bukan ditebak dari
+/// teks pesan (yang bisa memuat nama host/cluster buatan pengguna).
+enum KubeTransportErrorKind {
+  /// Tujuan/proxy/bastion tidak bisa dihubungi atau tidak menjawab.
+  unreachable,
+
+  /// Sertifikat TLS tidak bisa diverifikasi.
+  tls,
+
+  /// Proxy menolak/meminta kredensial proxy.
+  proxyAuth,
+
+  /// Konfigurasi salah (skema/alamat proxy, CA, sertifikat klien).
+  config,
+}
+
 class KubeTransportException implements Exception {
-  KubeTransportException(this.message, {this.hint});
+  KubeTransportException(this.message, {this.hint, required this.kind});
+
+  final KubeTransportErrorKind kind;
 
   /// Apa yang terjadi. Tidak pernah berisi sertifikat, kunci, atau sandi.
   final String message;
@@ -62,6 +80,7 @@ RawDialer directDialer({Duration timeout = kDialTimeout}) =>
       'Nama pengguna atau sandi di URL proxy tidak bisa dibaca '
       '(pengodean % tidak valid).',
       hint: 'Periksa proxy-url atau HTTPS_PROXY.',
+      kind: KubeTransportErrorKind.config,
     );
   }
 }
@@ -94,6 +113,7 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
   if (proxy.scheme != 'http' && proxy.scheme != 'https') {
     throw KubeTransportException(
       'Skema proxy "${proxy.scheme}" bukan proxy HTTP.',
+      kind: KubeTransportErrorKind.config,
     );
   }
   final creds = proxyUserInfo(proxy);
@@ -112,17 +132,20 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
               () => KubeTransportException(
                 'Proxy $where tidak menyelesaikan jabat tangan TLS dalam '
                 '${timeout.inSeconds} detik.',
+                kind: KubeTransportErrorKind.unreachable,
               ),
             )
           : await Socket.connect(proxy.host, proxy.port, timeout: timeout);
     } on HandshakeException {
       throw KubeTransportException(
         'Sertifikat TLS proxy $where tidak bisa diverifikasi.',
+        kind: KubeTransportErrorKind.tls,
       );
     } on SocketException catch (e) {
       throw KubeTransportException(
         'Tidak bisa tersambung ke proxy $where (${e.message}).',
         hint: 'Periksa alamat proxy dan pastikan proxy sedang berjalan.',
+        kind: KubeTransportErrorKind.unreachable,
       );
     }
     try {
@@ -132,6 +155,7 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
         (sock) => sock.destroy(),
         () => KubeTransportException(
           'Proxy $where tidak menjawab permintaan CONNECT.',
+          kind: KubeTransportErrorKind.unreachable,
         ),
       );
     } catch (e) {
@@ -140,6 +164,7 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
       throw KubeTransportException(
         'Jabat tangan dengan proxy $where gagal.',
         hint: 'Pastikan alamat itu benar-benar proxy HTTP.',
+        kind: KubeTransportErrorKind.unreachable,
       );
     }
   };
@@ -167,7 +192,10 @@ Future<Socket> _connectHandshake(
   final header = latin1.decode(await r.readUntil(const [13, 10, 13, 10]));
   final m = _statusLine.firstMatch(header);
   if (m == null) {
-    throw KubeTransportException('Balasan proxy $where tidak dikenali.');
+    throw KubeTransportException(
+      'Balasan proxy $where tidak dikenali.',
+      kind: KubeTransportErrorKind.unreachable,
+    );
   }
   final code = int.parse(m.group(1)!);
   if (code < 200 || code > 299) {
@@ -177,13 +205,16 @@ Future<Socket> _connectHandshake(
         hint: creds == null
             ? 'Tambahkan user:pass ke URL proxy.'
             : 'Periksa nama pengguna dan sandi proxy.',
+        kind: KubeTransportErrorKind.proxyAuth,
       ),
       403 => KubeTransportException(
         'Proxy $where menolak koneksi ke $target (HTTP 403).',
         hint: 'Proxy mungkin tidak mengizinkan tujuan atau port ini.',
+        kind: KubeTransportErrorKind.unreachable,
       ),
       _ => KubeTransportException(
         'Proxy $where gagal membuka terowongan ke $target (HTTP $code).',
+        kind: KubeTransportErrorKind.unreachable,
       ),
     };
   }
@@ -206,6 +237,7 @@ RawDialer forwardDialer(
       () => KubeTransportException(
         'Bastion tidak membuka kanal ke ${_authority(host, port)} '
         'dalam ${timeout.inSeconds} detik.',
+        kind: KubeTransportErrorKind.unreachable,
       ),
     );
     return loopbackBridge(
@@ -312,6 +344,7 @@ Uri? proxyFor(KubeCluster cluster, Map<String, String> env) {
     throw KubeTransportException(
       'Alamat proxy di environment tidak valid.',
       hint: 'Periksa HTTPS_PROXY / HTTP_PROXY di shell Anda.',
+      kind: KubeTransportErrorKind.config,
     );
   }
   return uri;
@@ -327,6 +360,7 @@ RawDialer dialerFor(KubeCluster cluster, Map<String, String> env) {
     _ => throw KubeTransportException(
       'Skema proxy "${proxy.scheme}" tidak didukung.',
       hint: 'Gunakan http://, https://, atau socks5://.',
+      kind: KubeTransportErrorKind.config,
     ),
   };
 }
@@ -371,6 +405,7 @@ class KubeTransport {
         'Cluster "${cluster.name}" memakai insecure-skip-tls-verify sekaligus '
         'CA kustom; kombinasi ini ditolak (kubectl pun menolaknya).',
         hint: 'Hapus salah satunya dari kubeconfig.',
+        kind: KubeTransportErrorKind.config,
       );
     }
     final ctx = SecurityContext(
@@ -386,6 +421,7 @@ class KubeTransport {
             'certificate-authority-data cluster "${cluster.name}" bukan '
             'base64 yang valid.',
             hint: 'Periksa kubeconfig untuk cluster ini.',
+            kind: KubeTransportErrorKind.config,
           );
         }
       } else {
@@ -395,6 +431,7 @@ class KubeTransport {
           throw KubeTransportException(
             'Berkas CA cluster "${cluster.name}" tidak bisa dibaca: $caFile.',
             hint: 'Pastikan berkas itu ada dan bisa dibaca.',
+            kind: KubeTransportErrorKind.config,
           );
         }
       }
@@ -404,6 +441,7 @@ class KubeTransport {
         throw KubeTransportException(
           'Sertifikat CA cluster "${cluster.name}" tidak bisa dibaca.',
           hint: 'Pastikan isinya sertifikat PEM yang valid.',
+          kind: KubeTransportErrorKind.config,
         );
       }
     }
@@ -413,6 +451,7 @@ class KubeTransport {
       throw KubeTransportException(
         'Sertifikat klien dan kuncinya harus ada berpasangan.',
         hint: 'Periksa client-certificate dan client-key di kubeconfig.',
+        kind: KubeTransportErrorKind.config,
       );
     }
     if (cert != null && key != null) {
@@ -424,6 +463,7 @@ class KubeTransport {
         throw KubeTransportException(
           'Sertifikat atau kunci klien tidak bisa dibaca.',
           hint: 'Pastikan keduanya PEM yang valid dan saling cocok.',
+          kind: KubeTransportErrorKind.config,
         );
       }
     }
