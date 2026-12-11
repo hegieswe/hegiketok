@@ -8,6 +8,7 @@ import '../../kube/cluster_settings.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/list_permissions.dart';
+import '../../kube/overview.dart';
 import '../../kube/protection.dart';
 import '../../kube/relations.dart';
 import '../../kube/resource_catalog.dart';
@@ -15,6 +16,7 @@ import '../../kube/resource_store.dart';
 import '../../ssh/handshake_stepper.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'cluster_overview.dart';
 import 'namespace_picker.dart';
 import 'protection_banner.dart';
 import 'resource_detail.dart';
@@ -37,6 +39,7 @@ class _OpenDetail {
     required this.name,
     this.object,
     this.expectedUid = '',
+    this.overviewNs,
   });
 
   final NavEntry entry;
@@ -52,6 +55,9 @@ class _OpenDetail {
     final o = object;
     return o != null && expectedUid.isNotEmpty && _uid(o) != expectedUid;
   }
+
+  /// Dibuka dari Ringkasan: namespace terpilih di sana (untuk "kembali").
+  Set<String>? overviewNs;
 
   /// Isi terakhir yang diketahui; null selagi diambil / gagal.
   Map<String, dynamic>? object;
@@ -139,6 +145,13 @@ class _ClusterViewState extends State<ClusterView> {
 
   ResourceStore? _store;
 
+  /// Halaman Ringkasan sedang tampil menggantikan tabel [_selected].
+  bool _overview = false;
+
+  /// Data Ringkasan koneksi ini; bertahan saat pindah ke tabel agar bolak-balik
+  /// tidak memicu LIST ulang.
+  OverviewController? _overviewData;
+
   /// Izin `list` untuk koneksi saat ini (satu per koneksi).
   ListPermissions? _perm;
 
@@ -180,6 +193,7 @@ class _ClusterViewState extends State<ClusterView> {
       _dropStore(old.session);
       _trail.clear();
       _discovery = null;
+      _dropOverview();
       _dropPermissions();
       widget.session.addListener(_onSession);
       _onSession();
@@ -214,6 +228,7 @@ class _ClusterViewState extends State<ClusterView> {
     _hiddenTimer?.cancel();
     _session.removeListener(_onSession);
     _dropStore(_session);
+    _dropOverview();
     _dropPermissions();
     _filter.dispose();
     _filterFocus.dispose();
@@ -230,12 +245,14 @@ class _ClusterViewState extends State<ClusterView> {
       _discovery = d;
       _store = null; // store koneksi lama sudah dibuang sesi
       _trail.clear();
+      _dropOverview();
       _dropPermissions();
       unawaited(_initBrowser(d));
     } else if (d == null && _discovery != null) {
       _discovery = null;
       _store = null;
       _trail.clear();
+      _dropOverview();
     }
     setState(() {});
   }
@@ -294,7 +311,9 @@ class _ClusterViewState extends State<ClusterView> {
   void _openStore() {
     final entry = _selected;
     final ns = _ns;
-    if (entry == null || ns == null || !_session.connected) return;
+    if (_overview || entry == null || ns == null || !_session.connected) {
+      return;
+    }
     final old = _store;
     final next = _session.store(entry.type, ns);
     if (identical(old, next)) return;
@@ -324,13 +343,29 @@ class _ClusterViewState extends State<ClusterView> {
 
   void _select(NavEntry e) {
     if (_deniedReason(e) != null) return;
-    if (_selected?.type == e.type) return;
+    if (!_overview && _selected?.type == e.type) return;
     setState(() {
+      _overview = false;
       _selected = e;
       _selectedKey = null;
       _trail.clear();
     });
     _openStore();
+  }
+
+  void _selectOverview() {
+    if (_overview) return;
+    setState(() {
+      _overview = true;
+      _selectedKey = null;
+      _trail.clear();
+      _dropStore(_session); // Ringkasan tidak memakai watch
+    });
+  }
+
+  void _dropOverview() {
+    _overviewData?.dispose();
+    _overviewData = null;
   }
 
   void _setNamespaces(Set<String> ns) {
@@ -343,6 +378,7 @@ class _ClusterViewState extends State<ClusterView> {
       if (d == null) return;
       if (ns.isEmpty || d.namespace.isEmpty || ns.contains(d.namespace)) {
         d.ns = ns;
+        if (d.overviewNs != null) d.overviewNs = ns;
       } else {
         _trail.clear(); // objeknya tidak lagi termasuk tampilan
       }
@@ -401,7 +437,7 @@ class _ClusterViewState extends State<ClusterView> {
   }
 
   /// Buka objek terkait: tabel ikut pindah ke tipe dan namespace-nya.
-  void _navigate(RelatedRef ref) {
+  void _navigate(RelatedRef ref, {Set<String>? overviewNs}) {
     final ns = _ns;
     if (ns == null) return;
     final type = ref.type;
@@ -419,13 +455,29 @@ class _ClusterViewState extends State<ClusterView> {
         namespace: ref.namespace,
         name: ref.name,
         expectedUid: ref.uid,
+        overviewNs: overviewNs,
       ),
     );
     _showDetail(query: '');
   }
 
+  /// Aksi "kembali" untuk objek di ujung [_trail]; null bila tidak ada.
+  VoidCallback? get _onBack =>
+      _trail.length > 1 || _detail?.overviewNs != null ? _back : null;
+
+  String? get _backLabel =>
+      _trail.length > 1 ? _trail[_trail.length - 2].name : 'Ringkasan';
+
   void _back() {
-    if (_trail.length < 2) return;
+    if (_trail.length < 2) {
+      final ns = _detail?.overviewNs;
+      if (ns == null) return;
+      final nsChanged = ns != _ns;
+      _ns = ns;
+      _selectOverview();
+      if (nsChanged) _checkPermissions();
+      return;
+    }
     _trail.removeLast();
     _showDetail(query: _detail!.query);
   }
@@ -436,6 +488,7 @@ class _ClusterViewState extends State<ClusterView> {
     final d = _detail!;
     final nsChanged = d.ns != _ns;
     setState(() {
+      _overview = false;
       _selected = d.entry;
       _ns = d.ns;
       _selectedKey = d.key;
@@ -487,15 +540,14 @@ class _ClusterViewState extends State<ClusterView> {
   }
 
   Widget _detailPanel(_OpenDetail d) {
-    final prev = _trail.length < 2 ? null : _trail[_trail.length - 2];
     final o = d.object;
     if (o == null) {
       return ResourceDetailFrame(
         type: d.entry.type,
         namespace: d.namespace,
         name: d.name,
-        onBack: prev == null ? null : _back,
-        backLabel: prev?.name,
+        onBack: _onBack,
+        backLabel: _backLabel,
         onClose: _closeDetail,
         child: ResourceDetailPending(
           name: d.name,
@@ -512,8 +564,8 @@ class _ClusterViewState extends State<ClusterView> {
       type: d.entry.type,
       object: o,
       onNavigate: _navigate,
-      onBack: prev == null ? null : _back,
-      backLabel: prev?.name,
+      onBack: _onBack,
+      backLabel: _backLabel,
       onClose: _closeDetail,
       deleted: d.deleted,
       replaced: d.replaced,
@@ -835,6 +887,12 @@ class _ClusterViewState extends State<ClusterView> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(8, 6, 8, 12),
               children: [
+                _NavItem(
+                  key: const Key('kube.nav.overview'),
+                  label: 'Ringkasan',
+                  selected: _overview,
+                  onTap: _selectOverview,
+                ),
                 for (final s in _nav) ...[
                   Padding(
                     padding: const EdgeInsets.fromLTRB(8, 12, 8, 5),
@@ -845,7 +903,7 @@ class _ClusterViewState extends State<ClusterView> {
                       key: Key('kube.nav.${e.type.group}/${e.type.plural}'),
                       label: e.label,
                       subtitle: e.group,
-                      selected: _selected?.type == e.type,
+                      selected: !_overview && _selected?.type == e.type,
                       deniedReason: _deniedReason(e),
                       onTap: () => _select(e),
                     ),
@@ -863,7 +921,17 @@ class _ClusterViewState extends State<ClusterView> {
   Widget _main() {
     final entry = _selected;
     final store = _store;
-    if (entry == null || store == null || _ns == null) {
+    final ns = _ns;
+    if (_overview && ns != null) {
+      return ClusterOverview(
+        session: _session,
+        controller: _overviewData ??= OverviewController(_session),
+        namespaces: ns,
+        scope: _namespacePicker(),
+        onOpen: (ref) => _navigate(ref, overviewNs: ns),
+      );
+    }
+    if (entry == null || store == null || ns == null) {
       return Center(
         child: SizedBox(
           width: 20,
@@ -918,6 +986,16 @@ class _ClusterViewState extends State<ClusterView> {
     );
   }
 
+  Widget _namespacePicker() => NamespacePicker(
+    namespaces: _session.namespaces,
+    selected: _ns!,
+    canListAll: _canListAll,
+    allDeniedReason: _canListAll
+        ? null
+        : 'Tidak ada izin melihat semua namespace',
+    onChanged: _setNamespaces,
+  );
+
   Widget _toolbar(NavEntry entry, ResourceStore store) {
     final type = entry.type;
     final heading = Row(
@@ -946,15 +1024,7 @@ class _ClusterViewState extends State<ClusterView> {
       ],
     );
     final scope = type.namespaced
-        ? NamespacePicker(
-            namespaces: _session.namespaces,
-            selected: _ns!,
-            canListAll: _canListAll,
-            allDeniedReason: _canListAll
-                ? null
-                : 'Tidak ada izin melihat semua namespace',
-            onChanged: _setNamespaces,
-          )
+        ? _namespacePicker()
         : Tooltip(
             message: 'Tipe ini tidak ber-namespace',
             child: Pill(

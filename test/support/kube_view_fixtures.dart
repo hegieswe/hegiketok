@@ -11,6 +11,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
+import 'package:nexus_term/src/kube/kube_client.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 
@@ -464,5 +465,123 @@ void seedDetail(FakeKubeApi api) {
         'source': {'component': name == 'e1' ? 'default-scheduler' : 'kubelet'},
         'lastTimestamp': ago(minutes),
       },
+  ]);
+}
+
+/// Tipe `metrics.k8s.io/v1beta1 nodes` milik metrics-server.
+const nodeMetricsType = KubeResourceType(
+  group: 'metrics.k8s.io',
+  version: 'v1beta1',
+  kind: 'NodeMetrics',
+  plural: 'nodes',
+  namespaced: false,
+  verbs: ['get', 'list'],
+);
+
+String _ago(Duration d) => DateTime.now().toUtc().subtract(d).toIso8601String();
+
+/// Node contoh dengan 4 core / 8 GiB yang bisa dipakai.
+Map<String, dynamic> node(String name, {bool ready = true, bool cordon = false}) => {
+  'metadata': {'name': name, 'creationTimestamp': _ago(const Duration(days: 40))},
+  'spec': {if (cordon) 'unschedulable': true},
+  'status': {
+    'allocatable': {'cpu': '4', 'memory': '8Gi'},
+    'conditions': [
+      {
+        'type': 'Ready',
+        'status': ready ? 'True' : 'Unknown',
+        'reason': ready ? 'KubeletReady' : 'NodeStatusUnknown',
+        'message': ready
+            ? 'kubelet is posting ready status'
+            : 'Kubelet stopped posting node status.',
+      },
+    ],
+  },
+};
+
+Map<String, dynamic> nodeMetrics(String name, String cpu, String memory) => {
+  'metadata': {'name': name},
+  'usage': {'cpu': cpu, 'memory': memory},
+};
+
+/// Event contoh tentang [kind]/[on], terakhir terjadi [ago] lalu.
+Map<String, dynamic> event(
+  String name,
+  Duration ago, {
+  String namespace = 'default',
+  String type = 'Warning',
+  String reason = 'BackOff',
+  String message = 'Back-off restarting failed container',
+  String apiVersion = 'v1',
+  String kind = 'Pod',
+  String on = 'worker-crash',
+  String uid = '',
+  int count = 1,
+}) => {
+  'metadata': {'name': name, 'namespace': namespace},
+  'involvedObject': {
+    'apiVersion': apiVersion,
+    'kind': kind,
+    'name': on,
+    if (kind != 'Node') 'namespace': namespace,
+    'uid': uid,
+  },
+  'type': type,
+  'reason': reason,
+  'message': message,
+  'count': count,
+  'lastTimestamp': _ago(ago),
+};
+
+/// Tiga node (node-3 NotReady bila [problems]) untuk halaman Ringkasan.
+void seedNodes(FakeKubeApi api, {bool problems = true, bool metrics = true}) {
+  api.addObjects(FakeKubeApi.nodes, [
+    node('node-1'),
+    node('node-2'),
+    node('node-3', ready: !problems),
+  ]);
+  if (!metrics) return;
+  api.addObjects(nodeMetricsType, [
+    nodeMetrics('node-1', '1000m', '2Gi'),
+    nodeMetrics('node-2', '3400000000n', '7340032Ki'),
+    if (!problems) nodeMetrics('node-3', '250m', '1Gi'),
+  ]);
+}
+
+/// Event Warning contoh untuk pod-pod [seedLab].
+void seedWarnings(FakeKubeApi api) {
+  api.addObjects(FakeKubeApi.events, [
+    event('w1', const Duration(minutes: 2), count: 312),
+    event(
+      'w2',
+      const Duration(minutes: 9),
+      reason: 'FailedScheduling',
+      message:
+          '0/3 nodes are available: 1 node(s) had untolerated taint, '
+          '2 Insufficient memory.',
+      on: 'batch-pending',
+      count: 4,
+    ),
+    event(
+      'w3',
+      const Duration(minutes: 21),
+      reason: 'NodeNotReady',
+      message: 'Node node-3 status is now: NodeNotReady',
+      kind: 'Node',
+      on: 'node-3',
+      uid: 'node-3',
+    ),
+    event(
+      'w4',
+      const Duration(minutes: 40),
+      namespace: 'team-a',
+      reason: 'SyncFailed',
+      message: 'sinkronisasi gagal',
+      apiVersion: 'contoh.io/v1',
+      kind: 'Aplikasi',
+      on: 'toko',
+    ),
+    event('lama', const Duration(hours: 2), reason: 'SudahLama'),
+    event('biasa', const Duration(minutes: 1), type: 'Normal', reason: 'Pulled'),
   ]);
 }
