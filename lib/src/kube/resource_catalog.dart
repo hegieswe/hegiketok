@@ -37,6 +37,10 @@ const _network = <_Spec>[
   ('networking.k8s.io', 'networkpolicies', 'NetworkPolicies'),
   ('gateway.networking.k8s.io', 'gateways', 'Gateways'),
   ('gateway.networking.k8s.io', 'httproutes', 'HTTPRoutes'),
+  ('', 'endpoints', 'Endpoints'),
+  ('discovery.k8s.io', 'endpointslices', 'EndpointSlices'),
+  ('networking.k8s.io', 'ingressclasses', 'IngressClasses'),
+  ('gateway.networking.k8s.io', 'gatewayclasses', 'GatewayClasses'),
 ];
 
 const _config = <_Spec>[
@@ -44,6 +48,10 @@ const _config = <_Spec>[
   ('', 'secrets', 'Secrets'),
   ('autoscaling', 'horizontalpodautoscalers', 'HorizontalPodAutoscalers'),
   ('policy', 'poddisruptionbudgets', 'PodDisruptionBudgets'),
+  ('', 'resourcequotas', 'ResourceQuotas'),
+  ('', 'limitranges', 'LimitRanges'),
+  ('scheduling.k8s.io', 'priorityclasses', 'PriorityClasses'),
+  ('node.k8s.io', 'runtimeclasses', 'RuntimeClasses'),
 ];
 
 const _storage = <_Spec>[
@@ -56,6 +64,21 @@ const _cluster = <_Spec>[
   ('', 'nodes', 'Nodes'),
   ('', 'namespaces', 'Namespaces'),
   // Events ditangani khusus: events.k8s.io didahulukan, lalu core.
+];
+
+const _clusterExtra = <_Spec>[
+  (
+    'apiextensions.k8s.io',
+    'customresourcedefinitions',
+    'CustomResourceDefinitions',
+  ),
+  ('coordination.k8s.io', 'leases', 'Leases'),
+  (
+    'certificates.k8s.io',
+    'certificatesigningrequests',
+    'CertificateSigningRequests',
+  ),
+  ('apiregistration.k8s.io', 'apiservices', 'APIServices'),
 ];
 
 const _access = <_Spec>[
@@ -129,6 +152,7 @@ List<NavSection> buildNavigation(KubeDiscovery d) {
   if (events != null) {
     cluster.add(NavEntry(type: events, label: 'Events'));
   }
+  cluster.addAll(entries(_clusterExtra));
 
   final custom =
       [
