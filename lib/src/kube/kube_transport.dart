@@ -54,7 +54,16 @@ RawDialer directDialer({Duration timeout = kDialTimeout}) =>
   final i = info.indexOf(':');
   final user = i < 0 ? info : info.substring(0, i);
   final pass = i < 0 ? '' : info.substring(i + 1);
-  return (Uri.decodeComponent(user), Uri.decodeComponent(pass));
+  try {
+    return (Uri.decodeComponent(user), Uri.decodeComponent(pass));
+  } on FormatException {
+    // Jangan sertakan userinfo: isinya sandi.
+    throw KubeTransportException(
+      'Nama pengguna atau sandi di URL proxy tidak bisa dibaca '
+      '(pengodean % tidak valid).',
+      hint: 'Periksa proxy-url atau HTTPS_PROXY.',
+    );
+  }
 }
 
 /// Jalankan [f] dengan batas waktu; bila waktunya habis, hasil yang datang
@@ -94,7 +103,17 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
     Socket s;
     try {
       s = proxy.scheme == 'https'
-          ? await SecureSocket.connect(proxy.host, proxy.port, timeout: timeout)
+          // `timeout` SecureSocket.connect hanya membatasi TCP; jabat tangan
+          // TLS yang macet dibatasi oleh _deadline.
+          ? await _deadline<Socket>(
+              SecureSocket.connect(proxy.host, proxy.port, timeout: timeout),
+              timeout,
+              (stale) => stale.destroy(),
+              () => KubeTransportException(
+                'Proxy $where tidak menyelesaikan jabat tangan TLS dalam '
+                '${timeout.inSeconds} detik.',
+              ),
+            )
           : await Socket.connect(proxy.host, proxy.port, timeout: timeout);
     } on HandshakeException {
       throw KubeTransportException(
@@ -346,6 +365,14 @@ class KubeTransport {
   SecurityContext _buildContext() {
     final caData = cluster.caData;
     final caFile = cluster.caFile;
+    if (cluster.insecureSkipTlsVerify && (caData != null || caFile != null)) {
+      // Sama seperti kubectl: CA kustom dan lewati-verifikasi bertentangan.
+      throw KubeTransportException(
+        'Cluster "${cluster.name}" memakai insecure-skip-tls-verify sekaligus '
+        'CA kustom; kombinasi ini ditolak (kubectl pun menolaknya).',
+        hint: 'Hapus salah satunya dari kubeconfig.',
+      );
+    }
     final ctx = SecurityContext(
       withTrustedRoots: caData == null && caFile == null,
     );
