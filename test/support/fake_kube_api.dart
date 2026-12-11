@@ -275,8 +275,12 @@ class FakeKubeApi {
           int status,
           String contentType,
           Map<String, String> headers,
+          bool stall,
         })
       >{};
+
+  /// Jumlah koneksi `stall` yang sudah diputus klien.
+  int stalledConnectionsClosed = 0;
 
   /// Jawaban tetap untuk [path] persis (semua metode): [body] berupa
   /// `String` dikirim apa adanya, selain itu di-encode JSON. Untuk menguji
@@ -287,11 +291,13 @@ class FakeKubeApi {
     int status = 200,
     String contentType = 'application/json',
     Map<String, String> headers = const {},
+    bool stall = false,
   }) => _overrides[path] = (
     body: body,
     status: status,
     contentType: contentType,
     headers: headers,
+    stall: stall,
   );
 
   /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
@@ -391,7 +397,29 @@ class FakeKubeApi {
         o.headers.forEach(res.headers.set);
         res.headers.set(HttpHeaders.contentTypeHeader, o.contentType);
         final b = o.body;
-        res.write(b is String ? b : jsonEncode(b));
+        final bytes = utf8.encode(b is String ? b : jsonEncode(b));
+        if (o.stall) {
+          // Header + sebagian body, lalu diam selamanya (Content-Length
+          // menjanjikan lebih). Dicatat saat klien memutus socket.
+          res.contentLength = bytes.length + 1000;
+          final sock = await res.detachSocket();
+          sock.add(bytes);
+          await sock.flush();
+          sock.listen(
+            (_) {},
+            onDone: () {
+              stalledConnectionsClosed++;
+              sock.destroy();
+            },
+            onError: (_) {
+              stalledConnectionsClosed++;
+              sock.destroy();
+            },
+            cancelOnError: true,
+          );
+          return;
+        }
+        res.add(bytes);
         await res.close();
         return;
       }
@@ -741,16 +769,31 @@ class FakeKubeApi {
     return _status(res, 410, 'Expired', 'too old resource version: 1 ($_rv)');
   }
 
+  /// Snapshot LIST untuk `continue`. Aman tanpa menyalin karena [emit] tidak
+  /// pernah mengubah map yang sudah tersimpan: ia selalu menyimpan salinan
+  /// baru, sehingga map di snapshot tetap seperti saat LIST pertama.
   final _snapshots = <int, ({List<Map<String, dynamic>> items, String rv})>{};
   int _snapshotSeq = 0;
 
   int _snapshot(String? cont, List<Map<String, dynamic>> items, String rv) {
-    if (cont != null && cont.isNotEmpty) {
-      return int.parse(utf8.decode(base64.decode(cont)).split(':')[0]);
-    }
+    if (cont != null && cont.isNotEmpty) return _parseContinue(cont)!.$1;
     final id = ++_snapshotSeq;
     _snapshots[id] = (items: items, rv: rv);
     return id;
+  }
+
+  /// (id snapshot, offset) dari token `continue`, atau null bila rusak.
+  static (int, int)? _parseContinue(String cont) {
+    try {
+      final parts = utf8.decode(base64.decode(cont)).split(':');
+      if (parts.length != 2) return null;
+      final id = int.tryParse(parts[0]);
+      final offset = int.tryParse(parts[1]);
+      if (id == null || offset == null || offset < 0) return null;
+      return (id, offset);
+    } on FormatException {
+      return null;
+    }
   }
 
   Future<void> _list(HttpRequest req, KubeResourceType type, String? ns) async {
@@ -765,12 +808,20 @@ class FakeKubeApi {
     String rv;
     var offset = 0;
     if (cont != null && cont.isNotEmpty) {
-      final parts = utf8.decode(base64.decode(cont)).split(':');
-      final snap = _snapshots[int.parse(parts[0])];
+      final tok = _parseContinue(cont);
+      if (tok == null) {
+        return _status(
+          req.response,
+          400,
+          'BadRequest',
+          'continue key is not valid',
+        );
+      }
+      final snap = _snapshots[tok.$1];
       if (snap == null) return _expired(req.response);
       all = snap.items;
       rv = snap.rv;
-      offset = int.parse(parts[1]);
+      offset = tok.$2;
     } else {
       all = _matching(type, ns).toList();
       rv = resourceVersion;

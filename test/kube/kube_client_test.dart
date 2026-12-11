@@ -399,6 +399,39 @@ void main() {
       );
     });
 
+    for (final status in [200, 500, 401]) {
+      test(
+        'body macet (HTTP $status) → gagal di batas waktu, koneksi ditutup',
+        () async {
+          api.override(
+            '/version',
+            '{"major":"1",',
+            status: status,
+            stall: true,
+          );
+          final c = client(requestTimeout: const Duration(milliseconds: 200));
+          final sw = Stopwatch()..start();
+          await expectLater(
+            c.version(),
+            throwsA(
+              isA<KubeFailure>().having(
+                (f) => f.kind,
+                'kind',
+                status == 500
+                    // Status tetap dilaporkan walau body galat macet.
+                    ? KubeFailureKind.server
+                    : KubeFailureKind.unreachable,
+              ),
+            ),
+          );
+          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+          // Klien memutus socket — server melihat koneksinya tertutup.
+          await _until(() => api.stalledConnectionsClosed == 1);
+          expect(api.requestCount('/version'), 1);
+        },
+      );
+    }
+
     test('302 ke SSO → tidak diikuti, pesan login', () async {
       api.override(
         '/version',
@@ -543,6 +576,34 @@ void main() {
         expect(rvs.single, isNot(api.resourceVersion));
       },
     );
+
+    test('continue rusak → 400, snapshot tidak ikut berubah', () async {
+      api.addObjects(FakeKubeApi.pods, [
+        for (var i = 0; i < 4; i++) _pod('a', 'p$i'),
+      ]);
+      final c = client();
+      await expectLater(
+        c.getJson('/api/v1/pods', query: {'limit': '2', 'continue': '%%%'}),
+        throwsA(isA<KubeFailure>().having((f) => f.status, 'status', 400)),
+      );
+      await expectLater(
+        c.getJson(
+          '/api/v1/pods',
+          query: {'limit': '2', 'continue': base64.encode(utf8.encode('x'))},
+        ),
+        throwsA(isA<KubeFailure>().having((f) => f.status, 'status', 400)),
+      );
+      final p1 = await c.getJson('/api/v1/pods', query: {'limit': '2'});
+      api.emit(FakeKubeApi.pods, {
+        ..._pod('a', 'p3'),
+        'status': {'phase': 'Failed'},
+      });
+      final p2 = await c.getJson(
+        '/api/v1/pods',
+        query: {'limit': '2', 'continue': p1['metadata']['continue'] as String},
+      );
+      expect((p2['items'] as List).last['status']['phase'], 'Running');
+    });
 
     test('DELETE koleksi terlarang → deletecollection', () async {
       api.forbid('/api/v1/namespaces/a/pods');
