@@ -88,16 +88,38 @@ const _errorWaiting = {
   'StartError',
 };
 
+/// Nama kanonik tipe bawaan (cocok grup + plural), atau '' untuk CRD/tipe lain.
+String _builtin(KubeResourceType t) {
+  final g = t.group;
+  final ok = switch (t.plural) {
+    'deployments' ||
+    'statefulsets' ||
+    'replicasets' ||
+    'daemonsets' => g == 'apps',
+    'jobs' || 'cronjobs' => g == 'batch',
+    'pods' ||
+    'persistentvolumeclaims' ||
+    'persistentvolumes' ||
+    'namespaces' ||
+    'nodes' => g.isEmpty,
+    'events' => g.isEmpty || g == 'events.k8s.io',
+    _ => false,
+  };
+  return ok ? t.plural : '';
+}
+
 Status _st(String text, RowSeverity s) => (text: text, severity: s);
 
 Status statusOf(KubeResourceType t, Map<String, dynamic> obj) {
   if (_at(obj, ['metadata', 'deletionTimestamp']) != null) {
     return _st('Terminating', RowSeverity.warning);
   }
-  switch (t.plural) {
-    case 'pods' when t.group.isEmpty:
+  switch (_builtin(t)) {
+    case 'pods':
       return _podStatus(obj);
-    case 'deployments' || 'statefulsets' || 'replicasets':
+    case 'deployments':
+      return _deploymentStatus(obj);
+    case 'statefulsets' || 'replicasets':
       return _replicas(
         _i(obj, ['spec', 'replicas'], 1),
         _i(obj, ['status', 'readyReplicas']),
@@ -139,6 +161,29 @@ Status statusOf(KubeResourceType t, Map<String, dynamic> obj) {
   return _st('', RowSeverity.neutral);
 }
 
+Status _deploymentStatus(Map<String, dynamic> obj) {
+  final desired = _i(obj, ['spec', 'replicas'], 1);
+  final ready = _i(obj, ['status', 'readyReplicas']);
+  final text = '$ready/$desired';
+  for (final c in _maps(obj, ['status', 'conditions'])) {
+    if (c['type'] == 'Progressing' &&
+        c['status'] == 'False' &&
+        c['reason'] == 'ProgressDeadlineExceeded') {
+      return _st('ProgressDeadlineExceeded', RowSeverity.error);
+    }
+  }
+  if (_at(obj, ['spec', 'paused']) == true) {
+    return _st('Paused', RowSeverity.warning);
+  }
+  if (desired == 0) return _st(text, RowSeverity.neutral);
+  if (ready < desired ||
+      _i(obj, ['status', 'updatedReplicas']) < desired ||
+      _i(obj, ['status', 'availableReplicas']) < desired) {
+    return _st(text, RowSeverity.warning);
+  }
+  return _st(text, RowSeverity.ok);
+}
+
 Status _replicas(int desired, int ready) {
   final text = '$ready/$desired';
   if (desired == 0) return _st(text, RowSeverity.neutral);
@@ -150,6 +195,13 @@ Status _jobStatus(Map<String, dynamic> obj) {
     if (c['status'] != 'True') continue;
     if (c['type'] == 'Complete') return _st('Complete', RowSeverity.ok);
     if (c['type'] == 'Failed') return _st('Failed', RowSeverity.error);
+    if (c['type'] == 'Suspended') {
+      return _st('Suspended', RowSeverity.neutral);
+    }
+  }
+  final failed = _i(obj, ['status', 'failed']);
+  if (failed > 0) {
+    return _st('Retrying ($failed gagal)', RowSeverity.warning);
   }
   return _st('Running', RowSeverity.neutral);
 }
@@ -195,6 +247,8 @@ Status _podStatus(Map<String, dynamic> obj) {
   }
 
   final cs = _maps(obj, ['status', 'containerStatuses']);
+  Status? warn;
+  String? termReason;
   for (final c in cs) {
     final waiting = _at(c, ['state', 'waiting']) != null;
     final terminated = _at(c, ['state', 'terminated']);
@@ -209,23 +263,22 @@ Status _podStatus(Map<String, dynamic> obj) {
     }
     final w = _s(c, ['state', 'waiting', 'reason']);
     if (w.isNotEmpty) {
-      return _st(
-        w,
-        _errorWaiting.contains(w) ? RowSeverity.error : RowSeverity.warning,
-      );
+      if (_errorWaiting.contains(w)) return _st(w, RowSeverity.error);
+      warn ??= _st(w, RowSeverity.warning);
     }
-    if (terminated is Map && phase != 'Failed') {
-      final code = _i(terminated, ['exitCode']);
+    if (terminated is Map && _i(terminated, ['exitCode']) != 0) {
       final r = _s(terminated, ['reason']);
-      if (code != 0) {
-        return _st(r.isEmpty ? 'Error' : r, RowSeverity.error);
-      }
+      termReason ??= r.isEmpty ? 'Error' : r;
     }
   }
+  if (termReason != null && phase != 'Failed') {
+    return _st(termReason, RowSeverity.error);
+  }
+  if (warn != null) return warn;
 
   if (phase == 'Failed') {
     final r = _s(obj, ['status', 'reason']);
-    return _st(r.isEmpty ? 'Failed' : r, RowSeverity.error);
+    return _st(r.isNotEmpty ? r : (termReason ?? 'Failed'), RowSeverity.error);
   }
   if (phase == 'Pending') {
     if (inits.isNotEmpty && initDone < inits.length) {
@@ -289,10 +342,9 @@ String _eventLast(Map<String, dynamic> o) {
 }
 
 List<ResourceColumn> columnsFor(KubeResourceType t) {
-  final isCore = t.group.isEmpty;
   final nsCols = t.namespaced ? [_cNs] : <ResourceColumn>[];
-  switch (t.plural) {
-    case 'pods' when isCore:
+  switch (_builtin(t)) {
+    case 'pods':
       return [
         _cName,
         _cNs,
@@ -352,7 +404,19 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
         _cAge,
       ];
     case 'jobs':
-      return [_cName, ...nsCols, _statusCol(t), _cAge];
+      return [
+        _cName,
+        ...nsCols,
+        ResourceColumn(
+          'Completions',
+          100,
+          (o) =>
+              '${_i(o, ['status', 'succeeded'])}/'
+              '${_i(o, ['spec', 'completions'], 1)}',
+        ),
+        _statusCol(t),
+        _cAge,
+      ];
     case 'cronjobs':
       return [
         _cName,
@@ -361,7 +425,7 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
         _statusCol(t),
         _cAge,
       ];
-    case 'nodes' when isCore:
+    case 'nodes':
       return [
         _cName,
         _statusCol(t),
@@ -371,8 +435,9 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
           if (labels is Map) {
             for (final k in labels.keys) {
               final key = '$k';
-              if (key.startsWith('node-role.kubernetes.io/')) {
-                roles.add(key.substring('node-role.kubernetes.io/'.length));
+              const prefix = 'node-role.kubernetes.io/';
+              if (key.startsWith(prefix) && key.length > prefix.length) {
+                roles.add(key.substring(prefix.length));
               }
             }
           }
@@ -400,7 +465,7 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
         ),
         ResourceColumn('Terakhir', 80, _eventLast),
       ];
-    case 'persistentvolumeclaims':
+    case 'persistentvolumeclaims' || 'persistentvolumes':
       return [_cName, ...nsCols, _statusCol(t), _cAge];
   }
   return [_cName, ...nsCols, _cAge];

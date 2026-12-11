@@ -161,7 +161,11 @@ void main() {
       expect((w.text, w.severity), ('2/3', RowSeverity.warning));
       final ok = statusOf(d, {
         'spec': {'replicas': 3},
-        'status': {'readyReplicas': 3},
+        'status': {
+          'readyReplicas': 3,
+          'updatedReplicas': 3,
+          'availableReplicas': 3,
+        },
       });
       expect(ok.severity, RowSeverity.ok);
     });
@@ -299,6 +303,252 @@ void main() {
       expect(cols['Restart']!(p), '3');
       expect(cols['Node']!(p), 'n1');
       expect(cols['Namespace']!(p), 'ns1');
+    });
+  });
+
+  group('perbaikan review', () {
+    final deploy = _t('apps', 'deployments');
+    Map<String, dynamic> dep({
+      int replicas = 3,
+      int ready = 3,
+      int updated = 3,
+      int avail = 3,
+      bool paused = false,
+      List<Map<String, dynamic>> conds = const [],
+    }) => {
+      'spec': {'replicas': replicas, 'paused': paused},
+      'status': {
+        'readyReplicas': ready,
+        'updatedReplicas': updated,
+        'availableReplicas': avail,
+        'conditions': conds,
+      },
+    };
+
+    test('CRD dengan plural sama memakai kolom & status generik', () {
+      for (final (g, p) in [
+        ('apps.kruise.io', 'statefulsets'),
+        ('batch.volcano.sh', 'jobs'),
+        ('batch.volcano.sh', 'cronjobs'),
+        ('x.io', 'pods'),
+        ('x.io', 'nodes'),
+      ]) {
+        final t = _t(g, p);
+        expect(columnsFor(t).map((c) => c.title).toList(), [
+          'Nama',
+          'Namespace',
+          'Umur',
+        ]);
+        final r = statusOf(t, {
+          'spec': {'replicas': 3},
+          'status': {'phase': 'Failed'},
+        });
+        expect((r.text, r.severity), ('', RowSeverity.neutral));
+      }
+    });
+
+    test('deployment: updated/available kurang, deadline, paused', () {
+      expect(statusOf(deploy, dep()).severity, RowSeverity.ok);
+      expect(statusOf(deploy, dep(updated: 1)).severity, RowSeverity.warning);
+      expect(statusOf(deploy, dep(avail: 2)).severity, RowSeverity.warning);
+      final dl = statusOf(
+        deploy,
+        dep(
+          conds: [
+            {
+              'type': 'Progressing',
+              'status': 'False',
+              'reason': 'ProgressDeadlineExceeded',
+            },
+          ],
+        ),
+      );
+      expect(
+        (dl.text, dl.severity),
+        ('ProgressDeadlineExceeded', RowSeverity.error),
+      );
+      final pz = statusOf(deploy, dep(paused: true));
+      expect((pz.text, pz.severity), ('Paused', RowSeverity.warning));
+    });
+
+    test('job', () {
+      final j = _t('batch', 'jobs');
+      Status s(Map<String, dynamic> st) => statusOf(j, {'status': st});
+      expect(
+        s({
+          'conditions': [
+            {'type': 'Complete', 'status': 'True'},
+          ],
+        }).severity,
+        RowSeverity.ok,
+      );
+      expect(
+        s({
+          'conditions': [
+            {'type': 'Failed', 'status': 'True'},
+          ],
+        }).severity,
+        RowSeverity.error,
+      );
+      final su = s({
+        'conditions': [
+          {'type': 'Suspended', 'status': 'True'},
+        ],
+      });
+      expect((su.text, su.severity), ('Suspended', RowSeverity.neutral));
+      final rt = s({'failed': 2});
+      expect(
+        (rt.text, rt.severity),
+        ('Retrying (2 gagal)', RowSeverity.warning),
+      );
+      expect(s({'active': 1}).severity, RowSeverity.neutral);
+      final comp = columnsFor(j).firstWhere((c) => c.title == 'Completions');
+      expect(
+        comp.cell({
+          'spec': {'completions': 5},
+          'status': {'succeeded': 2},
+        }),
+        '2/5',
+      );
+    });
+
+    test('cronjob, daemonset, pvc, pv, namespace', () {
+      expect(
+        statusOf(_t('batch', 'cronjobs'), {
+          'spec': {'suspend': true},
+        }).text,
+        'Suspended',
+      );
+      expect(statusOf(_t('batch', 'cronjobs'), {}).severity, RowSeverity.ok);
+      final ds = _t('apps', 'daemonsets');
+      expect(
+        statusOf(ds, {
+          'status': {'desiredNumberScheduled': 3, 'numberReady': 2},
+        }).severity,
+        RowSeverity.warning,
+      );
+      expect(
+        statusOf(ds, {
+          'status': {'desiredNumberScheduled': 3, 'numberReady': 3},
+        }).severity,
+        RowSeverity.ok,
+      );
+      final pvc = _t('', 'persistentvolumeclaims');
+      expect(
+        statusOf(pvc, {
+          'status': {'phase': 'Bound'},
+        }).severity,
+        RowSeverity.ok,
+      );
+      expect(
+        statusOf(pvc, {
+          'status': {'phase': 'Pending'},
+        }).severity,
+        RowSeverity.warning,
+      );
+      expect(
+        statusOf(pvc, {
+          'status': {'phase': 'Lost'},
+        }).severity,
+        RowSeverity.error,
+      );
+      final pv = _t('', 'persistentvolumes', ns: false);
+      expect(columnsFor(pv).map((c) => c.title), contains('Status'));
+      final n = _t('', 'namespaces', ns: false);
+      expect(
+        statusOf(n, {
+          'status': {'phase': 'Terminating'},
+        }).severity,
+        RowSeverity.warning,
+      );
+      expect(
+        statusOf(n, {
+          'status': {'phase': 'Active'},
+        }).severity,
+        RowSeverity.ok,
+      );
+    });
+
+    test('pod: error mengalahkan warning; Failed memakai alasan container', () {
+      final r = statusOf(
+        _pods,
+        _pod(
+          phase: 'Pending',
+          cs: [
+            _c(
+              ready: false,
+              state: {
+                'waiting': {'reason': 'ContainerCreating'},
+              },
+            ),
+            _c(
+              ready: false,
+              state: {
+                'waiting': {'reason': 'CrashLoopBackOff'},
+              },
+            ),
+          ],
+        ),
+      );
+      expect((r.text, r.severity), ('CrashLoopBackOff', RowSeverity.error));
+      final f = statusOf(
+        _pods,
+        _pod(
+          phase: 'Failed',
+          cs: [
+            _c(
+              ready: false,
+              state: {
+                'terminated': {'reason': 'Error', 'exitCode': 1},
+              },
+            ),
+          ],
+        ),
+      );
+      expect((f.text, f.severity), ('Error', RowSeverity.error));
+    });
+
+    test('sel Peran/Terbaru/Tersedia/Events', () {
+      final nodes = {
+        for (final c in columnsFor(_t('', 'nodes', ns: false))) c.title: c.cell,
+      };
+      expect(
+        nodes['Peran']!({
+          'metadata': {
+            'labels': {
+              'node-role.kubernetes.io/worker': '',
+              'node-role.kubernetes.io/': '',
+              'node-role.kubernetes.io/control-plane': '',
+            },
+          },
+        }),
+        'control-plane,worker',
+      );
+      expect(nodes['Peran']!({}), '<none>');
+      final dc = {
+        for (final c in columnsFor(_t('apps', 'deployments'))) c.title: c.cell,
+      };
+      final d = dep(updated: 2, avail: 1);
+      expect(dc['Terbaru']!(d), '2');
+      expect(dc['Tersedia']!(d), '1');
+      expect(dc['Siap']!(d), '3/3');
+      final saved = columnsClock;
+      columnsClock = () => DateTime.utc(2026, 1, 1, 1);
+      addTearDown(() => columnsClock = saved);
+      final ec = {
+        for (final c in columnsFor(_t('', 'events'))) c.title: c.cell,
+      };
+      final e = {
+        'type': 'Warning',
+        'reason': 'BackOff',
+        'message': 'm',
+        'involvedObject': {'kind': 'Pod', 'name': 'p1'},
+        'lastTimestamp': '2026-01-01T00:00:00Z',
+      };
+      expect(ec['Tipe']!(e), 'Warning');
+      expect(ec['Objek']!(e), 'pod/p1');
+      expect(ec['Pesan']!(e), 'm');
+      expect(ec['Terakhir']!(e), '1h');
     });
   });
 }

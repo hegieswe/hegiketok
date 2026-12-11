@@ -130,9 +130,66 @@ void main() {
       'Ingresses',
       'Gateways',
       'HTTPRoutes',
+      'GatewayClasses',
     ]);
     expect(_sec(nav, 'Akses').entries.single.label, 'ClusterRoles');
     expect(_sec(nav, 'Penyimpanan').entries.single.label, 'StorageClasses');
     expect(nav.any((s) => s.title == 'Custom Resources'), isFalse);
+  });
+
+  test('tipe bawaan tambahan muncul setelah entri utama', () {
+    final d = KubeDiscovery(
+      types: [
+        _t('', 'services'),
+        _t('', 'endpoints'),
+        _t('discovery.k8s.io', 'endpointslices'),
+        _t('networking.k8s.io', 'ingressclasses', namespaced: false),
+        _t('', 'configmaps'),
+        _t('', 'resourcequotas'),
+        _t('scheduling.k8s.io', 'priorityclasses', namespaced: false),
+        _t('node.k8s.io', 'runtimeclasses', namespaced: false),
+        _t('', 'nodes', namespaced: false),
+        _t(
+          'apiextensions.k8s.io',
+          'customresourcedefinitions',
+          namespaced: false,
+        ),
+        _t('coordination.k8s.io', 'leases'),
+        _t('apiregistration.k8s.io', 'apiservices', namespaced: false),
+      ],
+    );
+    final nav = buildNavigation(d);
+    List<String> labels(String t) =>
+        _sec(nav, t).entries.map((e) => e.label).toList();
+    expect(labels('Jaringan'), [
+      'Services',
+      'Endpoints',
+      'EndpointSlices',
+      'IngressClasses',
+    ]);
+    expect(labels('Konfigurasi'), [
+      'ConfigMaps',
+      'ResourceQuotas',
+      'PriorityClasses',
+      'RuntimeClasses',
+    ]);
+    expect(labels('Cluster'), [
+      'Nodes',
+      'CustomResourceDefinitions',
+      'Leases',
+      'APIServices',
+    ]);
+    expect(nav.any((s) => s.title == 'Custom Resources'), isFalse);
+  });
+
+  test('pencocokan grup tepat: autoscaling.k8s.io & myapps.example.com', () {
+    final d = KubeDiscovery(
+      types: [
+        _t('autoscaling.k8s.io', 'verticalpodautoscalers', kind: 'VPA'),
+        _t('myapps.example.com', 'things', kind: 'Thing'),
+      ],
+    );
+    final cr = _sec(buildNavigation(d), 'Custom Resources');
+    expect(cr.entries.map((e) => e.label).toSet(), {'VPA', 'Thing'});
   });
 }
