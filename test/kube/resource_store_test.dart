@@ -67,7 +67,10 @@ void main() {
   final clients = <KubeClient>[];
   final stores = <ResourceStore>[];
 
-  KubeClient client({KubeCredentialProvider? credentials}) {
+  KubeClient client({
+    KubeCredentialProvider? credentials,
+    Duration watchIdleTimeout = const Duration(seconds: 150),
+  }) {
     const user = KubeUser(name: 'u', token: 'tok-1');
     final ctx = KubeContext(
       sourcePath: '/tes/config',
@@ -79,6 +82,7 @@ void main() {
       context: ctx,
       transport: KubeTransport(cluster: ctx.cluster, dial: directDialer()),
       credentials: credentials ?? KubeCredentialProvider(user),
+      watchIdleTimeout: watchIdleTimeout,
     );
     clients.add(c);
     return c;
@@ -91,15 +95,17 @@ void main() {
     Set<String> namespaces = const {},
     KubeCredentialProvider? credentials,
     int pageSize = 500,
+    Duration backoffDelay = const Duration(milliseconds: 20),
+    KubeClient? using,
   }) {
     final s = ResourceStore(
-      client(credentials: credentials),
+      using ?? client(credentials: credentials),
       type,
       namespaces: namespaces,
       pageSize: pageSize,
       backoff: (attempt) {
         backoffs.add(attempt);
-        return const Duration(milliseconds: 20);
+        return backoffDelay;
       },
     );
     stores.add(s);
@@ -333,7 +339,6 @@ void main() {
         isNull,
         reason: 'langsung LIST, bukan watch',
       );
-      expect(backoffs, isEmpty, reason: '410 bukan galat koneksi');
       expect(_names(s), ['a']);
     });
 
@@ -526,6 +531,134 @@ void main() {
         api.requestUris.where((u) => u.queryParameters['watch'] == null),
         hasLength(2),
       );
+    });
+    test('live/staleSince mengikuti kesehatan watch', () async {
+      final s = store(backoffDelay: const Duration(milliseconds: 200));
+      expect(s.live, isFalse);
+      expect(s.staleSince, isNull);
+      await s.start();
+      await until(() => s.live);
+      expect(s.staleSince, isNull);
+      var notes = 0;
+      s.addListener(() => notes++);
+      await api.dropWatches();
+      await until(() => !s.live);
+      expect(s.staleSince, isNotNull);
+      expect(s.failure, isNull);
+      expect(s.complete, isTrue);
+      await until(() => notes > 0, reason: 'perubahan live dinotifikasi');
+      await until(() => s.live);
+      expect(s.staleSince, isNull);
+      s.pause();
+      expect(s.live, isFalse);
+      expect(s.staleSince, isNotNull);
+    });
+
+    test(
+      'watch diam tanpa BOOKMARK → dianggap mati dan disambung ulang',
+      () async {
+        api.bookmarkInterval = const Duration(seconds: 30);
+        final c = client(watchIdleTimeout: const Duration(milliseconds: 150));
+        final s = store(using: c);
+        await s.start();
+        await until(() => api.activeWatches == 1);
+        await until(
+          () =>
+              api.requestUris
+                  .where((u) => u.queryParameters['watch'] == '1')
+                  .length >=
+              2,
+          reason: 'watch kedua setelah batas diam',
+        );
+        expect(s.failure, isNull);
+        expect(backoffs, isNotEmpty);
+      },
+    );
+
+    test('BOOKMARK menjaga watch tetap hidup melewati batas diam', () async {
+      api.bookmarkInterval = const Duration(milliseconds: 50);
+      final c = client(watchIdleTimeout: const Duration(milliseconds: 200));
+      final s = store(using: c);
+      await s.start();
+      await until(() => api.activeWatches == 1);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(
+        api.requestUris.where((u) => u.queryParameters['watch'] == '1'),
+        hasLength(1),
+      );
+      expect(s.live, isTrue);
+    });
+
+    test(
+      '410 berulang tepat setelah LIST → LIST ulang dengan backoff',
+      () async {
+        api.expireAllWatches = true;
+        final s = store(backoffDelay: const Duration(milliseconds: 50));
+        await s.start();
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        final lists = api.requestUris
+            .where((u) => u.queryParameters['watch'] == null)
+            .length;
+        expect(lists, lessThanOrEqualTo(10), reason: 'tanpa loop LIST rapat');
+        expect(lists, greaterThanOrEqualTo(2));
+        expect(backoffs.take(3), [0, 1, 2], reason: 'backoff naik');
+        expect(s.live, isFalse);
+      },
+    );
+
+    test(
+      'dispose/pause saat halaman LIST berjalan lalu klien ditutup',
+      () async {
+        api.addObjects(FakeKubeApi.pods, [
+          for (var i = 0; i < 5; i++) _pod('default', 'p$i'),
+        ]);
+        api.latency = const Duration(milliseconds: 100);
+        final c1 = client();
+        final a = store(using: c1, pageSize: 2);
+        unawaited(a.start());
+        await until(() => api.requestCount('/api/v1/pods') >= 1);
+        a.dispose();
+        c1.close();
+        final c2 = client();
+        final b = store(using: c2, pageSize: 2);
+        unawaited(b.start());
+        await until(() => api.requestCount('/api/v1/pods') >= 2);
+        b.pause();
+        c2.close();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      },
+    );
+
+    test('satu namespace ditolak (403): lainnya tetap hidup', () async {
+      api.addObjects(FakeKubeApi.pods, [_pod('a', 'p1'), _pod('b', 'p2')]);
+      api.forbid('/api/v1/namespaces/b/pods');
+      final s = store(namespaces: {'a', 'b'});
+      await s.start();
+      expect(_names(s), ['p1']);
+      expect(s.failure?.kind, KubeFailureKind.forbidden);
+      expect(s.failures.keys, ['b']);
+      await until(() => api.activeWatches == 1);
+      final aBefore = api.requestCount('/api/v1/namespaces/a/pods');
+      await s.retry();
+      expect(api.requestCount('/api/v1/namespaces/a/pods'), aBefore);
+      expect(api.requestCount('/api/v1/namespaces/b/pods'), 2);
+      expect(api.activeWatches, 1);
+      expect(s.failures.keys, ['b']);
+    });
+
+    test('LIST tanpa resourceVersion → failure, tidak WATCH', () async {
+      api.override('/api/v1/pods', {
+        'kind': 'PodList',
+        'apiVersion': 'v1',
+        'metadata': <String, dynamic>{},
+        'items': [_pod('default', 'a')],
+      });
+      final s = store();
+      await s.start();
+      expect(_names(s), ['a']);
+      expect(s.failure, isNotNull);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(api.requestCount('/api/v1/pods'), 1);
     });
   });
 }
