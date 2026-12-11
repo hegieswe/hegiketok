@@ -178,15 +178,23 @@ class ClusterSession extends ChangeNotifier {
     final running = _connecting;
     if (running != null) return running;
     if (connected) return Future.value();
-    late final Future<void> f;
-    f = _connect().whenComplete(() {
-      if (identical(_connecting, f)) _connecting = null;
-    });
-    return _connecting = f;
+    // Ditetapkan SEBELUM notifikasi pertama: pendengar melihat
+    // `connecting == true`, dan connect() re-entran dari pendengar
+    // mendapat future yang sama.
+    final done = Completer<void>();
+    final f = _connecting = done.future;
+    final attempt = ++_attempt;
+    _connect(attempt).then(done.complete, onError: done.completeError);
+    return f;
   }
 
-  Future<void> _connect() async {
-    final attempt = ++_attempt;
+  /// Akhiri status "menyambung" milik [attempt] (tidak menyentuh milik
+  /// percobaan yang lebih baru).
+  void _endConnecting(int attempt) {
+    if (attempt == _attempt) _connecting = null;
+  }
+
+  Future<void> _connect(int attempt) async {
     _teardown();
     _failure = null;
     _discovery = null;
@@ -232,21 +240,21 @@ class ClusterSession extends ChangeNotifier {
           final target = _bastionTarget();
           final SshConnection conn;
           try {
-            conn = _pendingSsh = await openSsh(hostId);
+            conn = await openSsh(hostId);
           } catch (e) {
             if (e is KubeFailure) rethrow;
             final f = describeSshError(e);
             throw _StepFailed(
-              KubeFailure(
-                f.kind == SshFailureKind.auth
-                    ? KubeFailureKind.auth
-                    : KubeFailureKind.unreachable,
-                f.message,
-                hint: f.hint,
-              ),
+              KubeFailure(_kindOfSsh(f.kind), f.message, hint: f.hint),
             );
           }
-          check();
+          if (_disposed || attempt != _attempt) {
+            // Sesi dibuang selagi SSH dibuka: jangan biarkan terowongan ke
+            // bastion tetap hidup.
+            conn.close();
+            throw _Superseded();
+          }
+          _pendingSsh = conn;
           final viaBastion = await _tunnelDialer(conn);
           final server = context.cluster.server;
           return (String host, int port) =>
@@ -293,19 +301,35 @@ class ClusterSession extends ChangeNotifier {
       _ssh = _pendingSsh;
       _pendingClient = null;
       _pendingSsh = null;
+      _endConnecting(attempt);
       progress.finish();
       notifyListeners();
     } on _Superseded {
-      // Sumber dayanya sudah ditutup oleh dispose()/connect baru.
+      // Sumber dayanya sudah ditutup oleh dispose() (lihat _teardown) atau
+      // di titik pembatalan.
     } on _StepFailed catch (e) {
       if (_disposed || attempt != _attempt) return;
       _closePending();
+      _endConnecting(attempt);
       _failure = e.failure;
       final s = step;
       if (s != null) progress.fail(s, e.failure.message);
       notifyListeners();
     }
   }
+
+  static KubeFailureKind _kindOfSsh(SshFailureKind k) => switch (k) {
+    SshFailureKind.auth || SshFailureKind.badKey => KubeFailureKind.auth,
+    // Host key bastion ditolak/berubah: masalah verifikasi identitas, bukan
+    // jaringan.
+    SshFailureKind.hostKey => KubeFailureKind.tls,
+    SshFailureKind.serverClosed ||
+    SshFailureKind.refused ||
+    SshFailureKind.timeout ||
+    SshFailureKind.hostNotFound ||
+    SshFailureKind.network => KubeFailureKind.unreachable,
+    _ => KubeFailureKind.other,
+  };
 
   (String, int) _bastionTarget() {
     final server = context.cluster.server;
@@ -364,8 +388,12 @@ class ClusterSession extends ChangeNotifier {
 
   /// Store hidup untuk [type] di [namespaces] (kosong = semua). Di-cache per
   /// (grup, plural, namespaces terurut); panggilan berulang mengembalikan
-  /// instans yang sama yang sudah dimulai. Dibuang bersama sesi (atau saat
-  /// connect ulang). Hanya boleh setelah tersambung.
+  /// instans yang sama yang sudah dimulai. Hanya boleh setelah tersambung.
+  ///
+  /// Kepemilikan: store DIMILIKI sesi. Pemakai (widget/controller) boleh
+  /// mendengarkan, `pause()`/`resume()`, dan `retry()`, tetapi TIDAK BOLEH
+  /// memanggil `dispose()` — sesi membuangnya saat sesi dibuang atau saat
+  /// connect ulang (sesudahnya panggil [store] lagi untuk instans baru).
   ResourceStore store(KubeResourceType type, Set<String> namespaces) {
     final c = _client;
     if (c == null || _disposed) {

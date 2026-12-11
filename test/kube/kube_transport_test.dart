@@ -472,6 +472,31 @@ void main() {
       expect((await _get(t, '/'))['client'], contains('CN=hegi-test'));
     });
 
+    test('useCredential: kredensial lebih tua diabaikan; setelah close '
+        'tidak membuat HttpClient baru', () {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caData: pki.caB64,
+      );
+      final older = KubeCredential(token: 'lama');
+      final newer = KubeCredential(
+        clientCertPem: pki.clientCertPem,
+        clientKeyPem: pki.clientKeyPem,
+      );
+      final t = make(cluster, _redirect(server.port, []), credential: newer);
+      final before = t.httpClient;
+      // Permintaan paralel yang masih membawa kredensial pra-rotasi.
+      t.useCredential(older);
+      expect(identical(t.httpClient, before), isTrue);
+      expect(identical(t.credential, newer), isTrue);
+
+      t.close();
+      t.useCredential(KubeCredential(token: 'baru'));
+      expect(identical(t.httpClient, before), isTrue);
+      expect(identical(t.credential, newer), isTrue);
+    });
+
     test('insecure + CA kustom → ditolak seperti kubectl', () {
       for (final cluster in [
         KubeCluster(
