@@ -117,7 +117,10 @@ class _PublicKeyPanelState extends State<PublicKeyPanel> {
         foregroundColor: AppTheme.textPrimary,
         side: BorderSide(color: AppTheme.borderStrong),
         visualDensity: VisualDensity.compact,
-        textStyle: const TextStyle(fontSize: 12),
+        // Turunkan dari tipografi tema (bukan TextStyle polos) supaya font-nya
+        // sama dengan teks lain di semua platform.
+        textStyle:
+            Theme.of(context).textTheme.labelLarge?.copyWith(fontSize: 12),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       );
 }

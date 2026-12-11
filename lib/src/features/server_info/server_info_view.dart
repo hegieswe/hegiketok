@@ -256,28 +256,11 @@ class _Dashboard extends ConsumerWidget {
             _AlertsBanner(alerts: alerts),
           ],
           const SizedBox(height: 18),
-          Wrap(
-            spacing: 14,
-            runSpacing: 14,
-            children: [
-              _CpuCard(info),
-              _MemoryCard(info),
-              if (info.swapTotalKb > 0)
-                _SimpleMeter(
-                  icon: Icons.swap_horiz_rounded,
-                  title: 'Swap',
-                  percent: info.swapPercent,
-                  subtitle:
-                      '${_kb(info.swapUsedKb)} / ${_kb(info.swapTotalKb)}',
-                ),
-            ],
-          ),
+          _meters(info),
           const SizedBox(height: 24),
           const SectionLabel('Sistem'),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
+          _TileGrid(
             children: [
               _InfoTile(Icons.dns_outlined, 'Hostname', info.hostname),
               _InfoTile(Icons.terminal_rounded, 'OS', info.os),
@@ -335,6 +318,50 @@ class _Dashboard extends ConsumerWidget {
     );
   }
 
+  /// Meter CPU / Memory / Swap. Di lebar lapang: satu baris yang mengisi
+  /// seluruh lebar dengan tinggi kartu sama. Di lebar sempit (mis. panel
+  /// split): bertumpuk, masing-masing selebar panel.
+  Widget _meters(ServerInfo info) {
+    const gap = 14.0;
+    final swap = info.swapTotalKb > 0
+        ? _SimpleMeter(
+            icon: Icons.swap_horiz_rounded,
+            title: 'Swap',
+            percent: info.swapPercent,
+            subtitle: '${_kb(info.swapUsedKb)} / ${_kb(info.swapTotalKb)}',
+          )
+        : null;
+    return LayoutBuilder(
+      builder: (context, c) {
+        if (c.maxWidth < 720) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _CpuCard(info),
+              const SizedBox(height: gap),
+              _MemoryCard(info),
+              if (swap != null) ...[const SizedBox(height: gap), swap],
+            ],
+          );
+        }
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(flex: 34, child: _CpuCard(info)),
+              const SizedBox(width: gap),
+              Expanded(flex: 30, child: _MemoryCard(info)),
+              if (swap != null) ...[
+                const SizedBox(width: gap),
+                Expanded(flex: 22, child: swap),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Widget _header(
       BuildContext context, WidgetRef ref, ServerInfo info, int alertCount) {
     final c = controller;
@@ -366,7 +393,11 @@ class _Dashboard extends ConsumerWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${info.os.isEmpty ? "" : "${info.os} · "}${c.credentials.username}@${c.credentials.host}:${c.credentials.port}',
+                  // Port bawaan (22) tidak ditampilkan, sama seperti di
+                  // daftar host.
+                  '${info.os.isEmpty ? "" : "${info.os} · "}'
+                  '${c.credentials.username}@${c.credentials.host}'
+                  '${c.credentials.port == 22 ? "" : ":${c.credentials.port}"}',
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
                 ),
@@ -440,7 +471,6 @@ class _CpuCard extends StatelessWidget {
     final color = _usageColor(info.cpuUsage);
     final bd = info.cpuBreakdown;
     return _panel(
-      width: 340,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -497,14 +527,7 @@ class _CpuCard extends StatelessWidget {
                     fontWeight: FontWeight.w700,
                     letterSpacing: 0.8)),
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (var i = 0; i < info.perCore.length; i++)
-                  _CoreBar(index: i, percent: info.perCore[i]),
-              ],
-            ),
+            _CoreGrid(info.perCore),
           ],
         ],
       ),
@@ -540,6 +563,53 @@ Widget _bar(double value, Color color) {
   );
 }
 
+/// Jumlah bar per baris untuk [cores] core: paling banyak [maxPerRow],
+/// dibagi RATA antarbaris (12 core → 6 + 6, bukan 8 + 4).
+int coresPerRow(int cores, {int maxPerRow = 8}) {
+  if (cores <= 0) return 1;
+  final rows = (cores / maxPerRow).ceil();
+  return (cores / rows).ceil();
+}
+
+/// Kisi bar per-core yang mengisi lebar kartu dengan baris seimbang.
+///
+/// Disusun dari Row/Expanded (bukan LayoutBuilder) supaya tetap bisa dipakai
+/// di dalam baris ber-tinggi-seragam (IntrinsicHeight).
+class _CoreGrid extends StatelessWidget {
+  const _CoreGrid(this.perCore);
+
+  final List<double> perCore;
+
+  static const double _gap = 6;
+
+  @override
+  Widget build(BuildContext context) {
+    final perRow = coresPerRow(perCore.length);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var start = 0; start < perCore.length; start += perRow) ...[
+          if (start > 0) const SizedBox(height: _gap),
+          Row(
+            children: [
+              for (var i = start; i < start + perRow; i++) ...[
+                if (i > start) const SizedBox(width: _gap),
+                // Baris terakhir yang tidak penuh diisi sel kosong agar
+                // lebar bar tetap sama dengan baris di atasnya.
+                Expanded(
+                  child: i < perCore.length
+                      ? _CoreBar(index: i, percent: perCore[i])
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 class _CoreBar extends StatelessWidget {
   const _CoreBar({required this.index, required this.percent});
   final int index;
@@ -550,24 +620,27 @@ class _CoreBar extends StatelessWidget {
     final color = _usageColor(percent);
     return Tooltip(
       message: 'core $index: ${percent.toStringAsFixed(0)}%',
-      child: SizedBox(
-        width: 40,
-        child: Column(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(AppTheme.rPill),
-              child: LinearProgressIndicator(
-                value: (percent / 100).clamp(0, 1),
-                minHeight: 6,
-                backgroundColor: AppTheme.surfaceInput,
-                valueColor: AlwaysStoppedAnimation(color),
-              ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(AppTheme.rPill),
+            child: LinearProgressIndicator(
+              value: (percent / 100).clamp(0, 1),
+              minHeight: 6,
+              backgroundColor: AppTheme.surfaceInput,
+              valueColor: AlwaysStoppedAnimation(color),
             ),
-            const SizedBox(height: 2),
-            Text('$index',
-                style: TextStyle(color: AppTheme.textFaint, fontSize: 9)),
-          ],
-        ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '$index',
+            maxLines: 1,
+            overflow: TextOverflow.clip,
+            softWrap: false,
+            style: TextStyle(color: AppTheme.textFaint, fontSize: 9),
+          ),
+        ],
       ),
     );
   }
@@ -587,7 +660,6 @@ class _MemoryCard extends StatelessWidget {
     final cacheF = info.memCacheKb / total;
     final freeF = (1 - usedF - cacheF).clamp(0.0, 1.0);
     return _panel(
-      width: 300,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -683,7 +755,6 @@ class _SimpleMeter extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = _usageColor(percent);
     return _panel(
-      width: 220,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -717,6 +788,37 @@ class _SimpleMeter extends StatelessWidget {
 
 // ---------------- Info tile / disk / net ----------------
 
+/// Kisi ubin yang mengisi lebar: jumlah kolom menyesuaikan ruang (1–4),
+/// lebar ubin dibagi rata.
+class _TileGrid extends StatelessWidget {
+  const _TileGrid({required this.children});
+
+  final List<Widget> children;
+
+  static const double _gap = 12;
+  static const double _minTile = 220;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        final columns =
+            ((c.maxWidth + _gap) / (_minTile + _gap)).floor().clamp(1, 4);
+        final width = (c.maxWidth - _gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: _gap,
+          runSpacing: _gap,
+          children: [
+            for (final child in children)
+              // floor: hindari pembungkusan baris akibat pembulatan piksel.
+              SizedBox(width: width.floorToDouble(), child: child),
+          ],
+        );
+      },
+    );
+  }
+}
+
 class _InfoTile extends StatelessWidget {
   const _InfoTile(this.icon, this.label, this.value);
   final IconData icon;
@@ -726,7 +828,6 @@ class _InfoTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _panel(
-      width: 250,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       child: Row(
         children: [
@@ -967,11 +1068,18 @@ class _ProcessTableState extends State<_ProcessTable> {
   Widget _toolbar() {
     return Row(
       children: [
-        SizedBox(
-          width: 240,
-          child: SearchField(
-            hint: 'Cari nama / user / PID…',
-            onChanged: (v) => setState(() => _query = v),
+        // Kolom cari mengambil sisa ruang (maks. 240): di jendela sempit ia
+        // menyusut, sehingga baris ini tidak meluber.
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 240),
+              child: SearchField(
+                hint: 'Cari nama / user / PID…',
+                onChanged: (v) => setState(() => _query = v),
+              ),
+            ),
           ),
         ),
         const SizedBox(width: 14),
@@ -987,7 +1095,7 @@ class _ProcessTableState extends State<_ProcessTable> {
             label: 'Memory',
             active: _key == _ProcSort.mem,
             onTap: () => _sortBy(_ProcSort.mem)),
-        const Spacer(),
+        const SizedBox(width: 10),
         GestureDetector(
           onTap: () => setState(() => _desc = !_desc),
           child: Container(
@@ -1025,13 +1133,18 @@ class _ProcessTableState extends State<_ProcessTable> {
           onTap: () => _sortBy(k),
           child: Row(
             children: [
-              Text(text,
-                  style: TextStyle(
-                    color: active ? AppTheme.accent : AppTheme.textMuted,
-                    fontSize: 11,
-                    fontFamily: 'Menlo',
-                    fontWeight: FontWeight.w700,
-                  )),
+              Flexible(
+                child: Text(text,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
+                    style: TextStyle(
+                      color: active ? AppTheme.accent : AppTheme.textMuted,
+                      fontSize: 11,
+                      fontFamily: 'Menlo',
+                      fontWeight: FontWeight.w700,
+                    )),
+              ),
               if (active)
                 Icon(
                     _desc

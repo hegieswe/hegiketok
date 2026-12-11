@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
@@ -11,7 +12,10 @@ import '../../models/ssh_host.dart';
 import '../../ssh/connection_test.dart';
 import '../../ssh/ssh_errors.dart';
 import '../../ssh/ssh_keys.dart';
+import '../../ssh/ssh_target.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/form_fields.dart';
+import '../../theme/ui.dart';
 import 'host_os.dart';
 import 'key_tools.dart';
 
@@ -53,6 +57,19 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
   bool _forwardAgent = false;
   bool _obscure = true;
 
+  // Bagian "Opsi lanjutan" terlipat secara bawaan agar form tetap ringkas;
+  // terbuka sendiri bila host yang diedit memang memakai salah satunya.
+  bool _advancedOpen = false;
+
+  // Path berkas key yang terakhir berhasil dimuat (untuk tahu kapan path yang
+  // diketik perlu dimuat ulang saat Simpan).
+  String? _loadedPath;
+
+  // Sebelum Simpan pertama, kolom tidak "memarahi" pengguna yang baru mulai
+  // mengetik. Setelah Simpan gagal validasi, galat diperbarui sambil mengetik
+  // sehingga langsung hilang begitu kolomnya diisi.
+  AutovalidateMode _autovalidate = AutovalidateMode.disabled;
+
   // Konten private key yang sudah dimuat dari file / baru dibuat (jika ada).
   String? _loadedKey;
 
@@ -75,7 +92,25 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
   ConnectionTestResult? _testResult;
   String? _testNote;
 
+  // Kolom Host: saat ditinggalkan, teks tempelan seperti `user@host:port`
+  // atau `ssh -p 2222 user@host` dipecah ke kolom yang semestinya.
+  late final FocusNode _hostFocus = FocusNode()
+    ..addListener(() {
+      if (!_hostFocus.hasFocus) _normalizeHost();
+    });
+
   bool get _isEdit => widget.existing != null;
+
+  /// Pecah isi kolom Host bila berisi lebih dari sekadar alamat.
+  void _normalizeHost() {
+    if (!mounted) return;
+    final raw = _host.text.trim();
+    final target = parseSshTarget(raw);
+    if (target == null || target.host == raw) return;
+    _host.text = target.host;
+    if (target.user != null) _user.text = target.user!;
+    if (target.port != null) _port.text = '${target.port}';
+  }
 
   // ID host baru dibuat SEKALI per dialog, supaya menekan Simpan lagi setelah
   // gagal tidak menghasilkan host ganda.
@@ -96,6 +131,12 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     _forwardAgent = e?.forwardAgent ?? false;
     _tags.addAll(e?.tags ?? const []);
     _startup = TextEditingController(text: e?.startupCommand ?? '');
+    _advancedOpen =
+        e != null &&
+        (e.jumpHostId != null ||
+            (e.startupCommand?.trim().isNotEmpty ?? false) ||
+            e.persistentSession ||
+            e.forwardAgent);
     if (e != null) _loadStoredSecret(e.id);
     for (final c in [_host, _port, _user, _password, _passphrase]) {
       c.addListener(_onConnectionFieldChanged);
@@ -167,6 +208,7 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
 
   Future<void> _testConnection() async {
     if (_testing) return;
+    _normalizeHost();
     setState(() {
       _testing = true;
       _testResult = null;
@@ -345,30 +387,85 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     _passphrase.dispose();
     _tagInput.dispose();
     _startup.dispose();
+    _hostFocus.dispose();
     super.dispose();
   }
 
+  /// Buka pemilih berkas (mulai dari ~/.ssh bila ada) lalu muat key-nya.
+  Future<void> _pickKeyFile() async {
+    try {
+      final home = Platform.environment['HOME'];
+      final sshDir = home == null ? null : '$home/.ssh';
+      final file = await FilePicker.pickFile(
+        dialogTitle: 'Pilih private key',
+        initialDirectory: (sshDir != null && Directory(sshDir).existsSync())
+            ? sshDir
+            : null,
+      );
+      final path = file?.path;
+      if (path == null || !mounted) return;
+      _keyPath.text = path;
+      await _loadKeyFile();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _keyStatus = '✗ Tidak bisa membuka pemilih berkas: $e');
+      }
+    }
+  }
+
+  /// Muat private key dari path di kolom. `~/` diperluas ke folder home.
   Future<void> _loadKeyFile() async {
-    final path = _keyPath.text.trim();
-    if (path.isEmpty) return;
+    final typed = _keyPath.text.trim();
+    if (typed.isEmpty) return;
+    final path = expandHomePath(typed, Platform.environment['HOME']);
+    final name = path.split('/').last;
     try {
       final content = await File(path).readAsString();
+      if (!mounted) return;
+      final problem = privateKeyFileProblem(name, content);
+      if (problem != null) {
+        setState(() {
+          _loadedKey = null;
+          _loadedPath = null;
+          _keyStatus = '✗ $problem';
+        });
+        _refreshPublicKey();
+        return;
+      }
       setState(() {
         _loadedKey = content;
-        _keyStatus = '✓ Key dimuat (${content.length} karakter)';
+        _loadedPath = typed;
+        _keyStatus = '✓ $name dimuat';
       });
       _refreshPublicKey();
-    } catch (e) {
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
         _loadedKey = null;
-        _keyStatus = '✗ Gagal membaca file: periksa path';
+        _loadedPath = null;
+        _keyStatus = '✗ Berkas tidak bisa dibaca — periksa path-nya';
       });
       _refreshPublicKey();
     }
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
+    _normalizeHost();
+    if (!_formKey.currentState!.validate()) {
+      setState(() => _autovalidate = AutovalidateMode.onUserInteraction);
+      return;
+    }
+
+    // Path key diketik tapi belum dimuat (tanpa menekan Enter) → muat dulu,
+    // supaya tidak perlu langkah terpisah.
+    if (_method == SshAuthMethod.key) {
+      final typed = _keyPath.text.trim();
+      if (typed.isNotEmpty && typed != _loadedPath) {
+        await _loadKeyFile();
+        if (!mounted) return;
+        if (_loadedPath != typed) return; // gagal dimuat; pesannya sudah tampil
+      }
+    }
 
     // Validasi khusus metode key saat membuat host baru.
     // Saat mengedit, hanya blokir bila Keychain sudah terbaca dan memang
@@ -436,229 +533,213 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     }
   }
 
+  // ─────────────────────────────── Tampilan ───────────────────────────────
+
   @override
   Widget build(BuildContext context) {
+    // Tinggi dibatasi layar: isi menggulir, sedangkan judul dan tombol aksi
+    // tetap terlihat (tidak ikut tergulir keluar).
+    final maxHeight = MediaQuery.sizeOf(context).height - 48;
     return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.dns_outlined, color: AppTheme.accent, size: 20),
-                    const SizedBox(width: 8),
-                    Text(
-                      _isEdit ? 'Edit Host' : 'Host Baru',
-                      style: TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                _LabeledField(
-                  label: 'Nama (label)',
-                  controller: _label,
-                  hint: 'mis. Server Produksi',
-                ),
-                const SizedBox(height: 14),
-                _tagField(),
-                const SizedBox(height: 14),
-                _osPicker(),
-                const SizedBox(height: 14),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: _LabeledField(
-                        label: 'Host / IP',
-                        controller: _host,
-                        hint: 'mis. 192.168.1.10',
+        constraints: BoxConstraints(maxWidth: 500, maxHeight: maxHeight),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _header(),
+            Divider(height: 1, color: AppTheme.border),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 18, 24, 22),
+                child: Form(
+                  key: _formKey,
+                  autovalidateMode: _autovalidate,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SectionLabel('Koneksi'),
+                      const SizedBox(height: 10),
+                      _addressRow(),
+                      if (hostAddressWarning(_host.text) != null)
+                        FieldWarning(hostAddressWarning(_host.text)!),
+                      const SizedBox(height: 14),
+                      LabeledField(
+                        fieldKey: const Key('host-editor.username'),
+                        label: 'Username',
+                        controller: _user,
+                        hint: 'mis. root',
                         validator: _required,
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      flex: 1,
-                      child: _LabeledField(
-                        label: 'Port',
-                        controller: _port,
-                        keyboardType: TextInputType.number,
+                      if (usernameWarning(_user.text) != null)
+                        FieldWarning(usernameWarning(_user.text)!),
+                      const SizedBox(height: 16),
+                      _authMethodToggle(),
+                      const SizedBox(height: 14),
+                      if (_method == SshAuthMethod.password)
+                        _passwordFields()
+                      else
+                        _keyFields(),
+                      const SizedBox(height: 24),
+                      const SectionLabel('Tampilan'),
+                      const SizedBox(height: 10),
+                      LabeledField(
+                        fieldKey: const Key('host-editor.label'),
+                        label: 'Nama',
+                        controller: _label,
+                        hint: 'opsional — bawaan: alamat host',
                       ),
-                    ),
-                  ],
-                ),
-                if (hostAddressWarning(_host.text) != null)
-                  _fieldWarning(hostAddressWarning(_host.text)!),
-                const SizedBox(height: 14),
-                _LabeledField(
-                  label: 'Username',
-                  controller: _user,
-                  hint: 'mis. root',
-                  validator: _required,
-                ),
-                if (usernameWarning(_user.text) != null)
-                  _fieldWarning(usernameWarning(_user.text)!),
-                const SizedBox(height: 18),
-                _authMethodToggle(),
-                const SizedBox(height: 14),
-                if (_method == SshAuthMethod.password)
-                  _passwordFields()
-                else
-                  _keyFields(),
-                const SizedBox(height: 18),
-                _jumpHostPicker(),
-                const SizedBox(height: 14),
-                _LabeledField(
-                  label: 'Startup command (opsional)',
-                  controller: _startup,
-                  hint: 'mis. cd /var/www && ls',
-                ),
-                const SizedBox(height: 14),
-                _persistentToggle(),
-                if (_saveError != null) ...[
-                  const SizedBox(height: 16),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: AppTheme.danger.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(AppTheme.rSm),
-                      border: Border.all(
-                        color: AppTheme.danger.withValues(alpha: 0.4),
-                      ),
-                    ),
-                    child: Text(
-                      _saveError!,
-                      style: TextStyle(color: AppTheme.danger, fontSize: 12),
-                    ),
+                      const SizedBox(height: 14),
+                      _tagField(),
+                      const SizedBox(height: 14),
+                      _osPicker(),
+                      const SizedBox(height: 20),
+                      _advancedSection(),
+                    ],
                   ),
-                ],
-                if (_testResult != null || _testNote != null) ...[
-                  const SizedBox(height: 16),
-                  _testResultBox(),
-                ],
-                const SizedBox(height: 24),
-                Row(
-                  children: [
-                    // Expanded + label ber-elipsis: baris ini tetap muat pada
-                    // huruf besar / teks yang lebih panjang.
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: OutlinedButton.icon(
-                          onPressed: (_saving || _testing)
-                              ? null
-                              : _testConnection,
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: AppTheme.textPrimary,
-                            side: BorderSide(color: AppTheme.borderStrong),
-                          ),
-                          icon: _testing
-                              ? SizedBox(
-                                  width: 13,
-                                  height: 13,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: AppTheme.accent,
-                                  ),
-                                )
-                              : const Icon(
-                                  Icons.wifi_tethering_rounded,
-                                  size: 15,
-                                ),
-                          label: Text(
-                            _testing ? 'Menguji…' : 'Tes koneksi',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton(
-                      onPressed: _saving
-                          ? null
-                          : () => Navigator.of(context).pop(false),
-                      child: Text(
-                        'Batal',
-                        style: TextStyle(color: AppTheme.textMuted),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: _saving ? null : _submit,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppTheme.accent,
-                        foregroundColor: AppTheme.onAccent,
-                      ),
-                      child: _saving
-                          ? SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: AppTheme.onAccent,
-                              ),
-                            )
-                          : const Text('Simpan'),
-                    ),
-                  ],
                 ),
-              ],
+              ),
             ),
-          ),
+            Divider(height: 1, color: AppTheme.border),
+            _footer(),
+          ],
         ),
       ),
     );
   }
 
-  /// Peringatan kecil di bawah sebuah kolom (tidak menghalangi simpan).
-  Widget _fieldWarning(String text) {
+  Widget _header() {
+    return DialogHeader(
+      icon: Icons.dns_outlined,
+      title: _isEdit ? 'Edit Host' : 'Host Baru',
+      onClose: _saving ? null : () => Navigator.of(context).pop(false),
+    );
+  }
+
+  /// Aksi + hasil (tes koneksi / galat simpan). Menempel di bawah supaya
+  /// selalu terlihat, sepanjang apa pun formnya.
+  Widget _footer() {
     return Padding(
-      padding: const EdgeInsets.only(top: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.warning_amber_rounded, size: 14, color: AppTheme.warning),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              text,
-              style: TextStyle(color: AppTheme.warning, fontSize: 12),
+          if (_saveError != null) ...[
+            _messageBox(
+              icon: Icons.error_outline_rounded,
+              color: AppTheme.danger,
+              title: _saveError!,
             ),
+            const SizedBox(height: 12),
+          ] else if (_testResult != null || _testNote != null) ...[
+            _testResultBox(),
+            const SizedBox(height: 12),
+          ],
+          Row(
+            children: [
+              // Expanded + label ber-elipsis: baris ini tetap muat pada huruf
+              // besar / teks yang lebih panjang.
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    onPressed: (_saving || _testing) ? null : _testConnection,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppTheme.textPrimary,
+                      side: BorderSide(color: AppTheme.borderStrong),
+                    ),
+                    icon: _testing
+                        ? SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: AppTheme.accent,
+                            ),
+                          )
+                        : const Icon(Icons.wifi_tethering_rounded, size: 15),
+                    label: Text(
+                      _testing ? 'Menguji…' : 'Tes koneksi',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: _saving
+                    ? null
+                    : () => Navigator.of(context).pop(false),
+                child: Text(
+                  'Batal',
+                  style: TextStyle(color: AppTheme.textMuted),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: _saving ? null : _submit,
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppTheme.accent,
+                  foregroundColor: AppTheme.onAccent,
+                ),
+                child: _saving
+                    ? SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: AppTheme.onAccent,
+                        ),
+                      )
+                    : const Text('Simpan'),
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _testResultBox() {
-    final r = _testResult;
-    final ok = r?.ok ?? false;
-    final color = ok
-        ? AppTheme.success
-        : (r == null ? AppTheme.warning : AppTheme.danger);
-    final String title;
-    String? detail;
-    if (r == null) {
-      title = _testNote ?? '';
-    } else if (ok) {
-      title = 'Tersambung sebagai ${_user.text.trim()}@${_host.text.trim()}';
-      detail = r.detail;
-    } else {
-      title = r.failure!.message;
-      detail = r.failure!.hint;
-    }
+  Widget _addressRow() {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          flex: 3,
+          child: LabeledField(
+            fieldKey: const Key('host-editor.host'),
+            label: 'Host / IP',
+            controller: _host,
+            focusNode: _hostFocus,
+            hint: 'mis. 192.168.1.10 atau user@host',
+            validator: _required,
+            // Host baru: langsung siap diketik.
+            autofocus: !_isEdit,
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          flex: 1,
+          child: LabeledField(
+            fieldKey: const Key('host-editor.port'),
+            label: 'Port',
+            controller: _port,
+            keyboardType: TextInputType.number,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _messageBox({
+    required IconData icon,
+    required Color color,
+    required String title,
+    String? detail,
+  }) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(10),
@@ -670,15 +751,7 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            ok
-                ? Icons.check_circle_rounded
-                : (r == null
-                      ? Icons.info_outline_rounded
-                      : Icons.error_outline_rounded),
-            size: 15,
-            color: color,
-          ),
+          Icon(icon, size: 15, color: color),
           const SizedBox(width: 8),
           Expanded(
             child: Column(
@@ -707,6 +780,31 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     );
   }
 
+  Widget _testResultBox() {
+    final r = _testResult;
+    if (r == null) {
+      return _messageBox(
+        icon: Icons.info_outline_rounded,
+        color: AppTheme.warning,
+        title: _testNote ?? '',
+      );
+    }
+    if (r.ok) {
+      return _messageBox(
+        icon: Icons.check_circle_rounded,
+        color: AppTheme.success,
+        title: 'Tersambung sebagai ${_user.text.trim()}@${_host.text.trim()}',
+        detail: r.detail,
+      );
+    }
+    return _messageBox(
+      icon: Icons.error_outline_rounded,
+      color: AppTheme.danger,
+      title: r.failure!.message,
+      detail: r.failure!.hint,
+    );
+  }
+
   Widget _authMethodToggle() {
     Widget option(SshAuthMethod m, IconData icon, String text) {
       final selected = _method == m;
@@ -719,7 +817,8 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
           }),
           borderRadius: BorderRadius.circular(AppTheme.rSm),
           child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 10),
+            height: kFieldHeight,
+            alignment: Alignment.center,
             decoration: BoxDecoration(
               color: selected
                   ? AppTheme.accent.withValues(alpha: 0.15)
@@ -730,7 +829,7 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
               ),
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
                   icon,
@@ -753,68 +852,122 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
       );
     }
 
-    return Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        option(SshAuthMethod.password, Icons.password, 'Password'),
-        const SizedBox(width: 10),
-        option(SshAuthMethod.key, Icons.vpn_key_outlined, 'SSH Key'),
+        Text('Autentikasi', style: appFieldLabelStyle()),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            option(SshAuthMethod.password, Icons.password, 'Password'),
+            const SizedBox(width: 10),
+            option(SshAuthMethod.key, Icons.vpn_key_outlined, 'SSH Key'),
+          ],
+        ),
       ],
     );
   }
 
-  /// Toggle "sesi persisten via tmux" — gaya kartu agar jelas ini fitur khusus.
-  Widget _persistentToggle() {
-    return InkWell(
-      borderRadius: BorderRadius.circular(AppTheme.rSm),
-      onTap: () => setState(() => _persistent = !_persistent),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceInput,
-          borderRadius: BorderRadius.circular(AppTheme.rSm),
-          border: Border.all(
-            color: _persistent
-                ? AppTheme.accent.withValues(alpha: 0.6)
-                : AppTheme.border,
-          ),
+  Widget _passwordFields() {
+    return LabeledField(
+      fieldKey: const Key('host-editor.password'),
+      label: _isEdit ? 'Password (kosongkan = tak diubah)' : 'Password',
+      controller: _password,
+      obscure: _obscure,
+      onSubmitted: (_) => _submit(),
+      suffix: IconButton(
+        tooltip: _obscure ? 'Tampilkan' : 'Sembunyikan',
+        icon: Icon(
+          _obscure ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+          size: 18,
+          color: AppTheme.textMuted,
         ),
-        child: Row(
+        onPressed: () => setState(() => _obscure = !_obscure),
+      ),
+    );
+  }
+
+  Widget _keyFields() {
+    final status = _keyStatus;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Private key', style: appFieldLabelStyle()),
+        const SizedBox(height: 6),
+        Row(
           children: [
-            Icon(
-              Icons.auto_mode_rounded,
-              size: 18,
-              color: _persistent ? AppTheme.accent : AppTheme.textMuted,
-            ),
-            const SizedBox(width: 10),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Sesi persisten (tmux)',
-                    style: TextStyle(
-                      color: AppTheme.textPrimary,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Program tetap hidup saat koneksi putus; sambung ulang '
-                    'melanjutkan sesi. Butuh tmux di server.',
-                    style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
-                  ),
-                ],
+              child: TextFormField(
+                key: const Key('host-editor.keyPath'),
+                controller: _keyPath,
+                onFieldSubmitted: (_) => _loadKeyFile(),
+                style: appFieldTextStyle(),
+                decoration: _fieldDecoration(hint: '~/.ssh/id_ed25519'),
               ),
             ),
             const SizedBox(width: 8),
-            Switch(
-              value: _persistent,
-              onChanged: (v) => setState(() => _persistent = v),
+            SizedBox(
+              height: kFieldHeight,
+              child: OutlinedButton.icon(
+                onPressed: _pickKeyFile,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.textPrimary,
+                  side: BorderSide(color: AppTheme.borderStrong),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppTheme.rSm),
+                  ),
+                ),
+                icon: const Icon(Icons.folder_open_rounded, size: 15),
+                label: const Text('Pilih…'),
+              ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 4),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _generateKey,
+            style: TextButton.styleFrom(
+              foregroundColor: AppTheme.accent,
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+            ),
+            icon: const Icon(Icons.add_moderator_outlined, size: 15),
+            label: const Text('Buat key baru (ed25519)'),
+          ),
+        ),
+        if (status != null) ...[
+          const SizedBox(height: 4),
+          Text(
+            status,
+            style: TextStyle(
+              color: status.startsWith('✓')
+                  ? AppTheme.success
+                  : AppTheme.danger,
+              fontSize: 12,
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        LabeledField(
+          fieldKey: const Key('host-editor.passphrase'),
+          label: 'Passphrase key (opsional)',
+          controller: _passphrase,
+          obscure: true,
+          onChanged: (_) => _refreshPublicKey(),
+        ),
+        if (_publicKey != null) ...[
+          const SizedBox(height: 14),
+          PublicKeyPanel(info: _publicKey!, onInstall: _installKey),
+        ] else if (_publicKeyError != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _publicKeyError!,
+            style: TextStyle(color: AppTheme.warning, fontSize: 12),
+          ),
+        ],
+      ],
     );
   }
 
@@ -822,53 +975,33 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Icon(Icons.dvr_outlined, size: 14, color: AppTheme.textMuted),
-            const SizedBox(width: 6),
-            Text(
-              'Sistem operasi (ikon & warna)',
-              style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
-            ),
-          ],
-        ),
+        Text('Sistem operasi (ikon & warna)', style: appFieldLabelStyle()),
         const SizedBox(height: 6),
-        Container(
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceInput,
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            border: Border.all(color: AppTheme.border),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<HostOs>(
-              value: _os,
-              isExpanded: true,
-              dropdownColor: AppTheme.surfaceHigh,
-              icon: Icon(Icons.arrow_drop_down, color: AppTheme.textMuted),
-              style: TextStyle(color: AppTheme.textPrimary, fontSize: 14),
-              items: [
-                for (final o in HostOs.values)
-                  DropdownMenuItem<HostOs>(
-                    value: o,
-                    child: Row(
-                      children: [
-                        Icon(
-                          o.icon,
-                          size: 16,
-                          color: o == HostOs.auto
-                              ? AppTheme.textMuted
-                              : o.color,
-                        ),
-                        const SizedBox(width: 10),
-                        Text(o.label),
-                      ],
+        DropdownButtonFormField<HostOs>(
+          initialValue: _os,
+          isExpanded: true,
+          dropdownColor: AppTheme.surfaceHigh,
+          icon: Icon(Icons.arrow_drop_down, color: AppTheme.textMuted),
+          style: _fieldTextStyle,
+          decoration: _dropdownDecoration,
+          items: [
+            for (final o in HostOs.values)
+              DropdownMenuItem<HostOs>(
+                value: o,
+                child: Row(
+                  children: [
+                    Icon(
+                      o.icon,
+                      size: 16,
+                      color: o == HostOs.auto ? AppTheme.textMuted : o.color,
                     ),
-                  ),
-              ],
-              onChanged: (v) => setState(() => _os = v ?? HostOs.auto),
-            ),
-          ),
+                    const SizedBox(width: 10),
+                    Text(o.label),
+                  ],
+                ),
+              ),
+          ],
+          onChanged: (v) => setState(() => _os = v ?? HostOs.auto),
         ),
       ],
     );
@@ -878,20 +1011,12 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Icon(Icons.sell_outlined, size: 13, color: AppTheme.textMuted),
-            const SizedBox(width: 6),
-            Text(
-              'Tag (opsional)',
-              style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
-            ),
-          ],
-        ),
+        Text('Tag (opsional)', style: appFieldLabelStyle()),
         const SizedBox(height: 6),
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+          constraints: const BoxConstraints(minHeight: kFieldHeight),
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
           decoration: BoxDecoration(
             color: AppTheme.surfaceInput,
             borderRadius: BorderRadius.circular(AppTheme.rSm),
@@ -900,6 +1025,7 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
           child: Wrap(
             spacing: 6,
             runSpacing: 6,
+            runAlignment: WrapAlignment.center,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               for (final t in _tags)
@@ -935,18 +1061,21 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
                 ),
               IntrinsicWidth(
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(minWidth: 90),
+                  constraints: const BoxConstraints(minWidth: 150),
                   child: TextField(
+                    key: const Key('host-editor.tagInput'),
                     controller: _tagInput,
                     style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
                     decoration: InputDecoration(
                       isDense: true,
                       border: InputBorder.none,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                      hintText: _tags.isEmpty ? 'tambah tag…' : '+ tag',
+                      contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                      hintText: _tags.isEmpty
+                          ? 'ketik lalu Enter, mis. prod'
+                          : '+ tag',
                       hintStyle: TextStyle(
                         color: AppTheme.textFaint,
-                        fontSize: 12.5,
+                        fontSize: 13,
                       ),
                     ),
                     onChanged: (v) {
@@ -966,6 +1095,164 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     );
   }
 
+  // ─────────────────────────── Opsi lanjutan ──────────────────────────────
+
+  /// Ringkasan opsi lanjutan yang sedang aktif (tampil saat bagiannya
+  /// terlipat, supaya tetap terlihat apa saja yang menyala).
+  List<String> get _advancedSummary => [
+    if (_jumpHostId != null) 'bastion',
+    if (_startup.text.trim().isNotEmpty) 'startup',
+    if (_persistent) 'tmux',
+    if (_method == SshAuthMethod.key && _forwardAgent) 'agent',
+  ];
+
+  Widget _advancedSection() {
+    final summary = _advancedSummary;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          key: const Key('host-editor.advancedToggle'),
+          onTap: () => setState(() => _advancedOpen = !_advancedOpen),
+          borderRadius: BorderRadius.circular(AppTheme.rSm),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Row(
+              children: [
+                AnimatedRotation(
+                  turns: _advancedOpen ? 0.25 : 0,
+                  duration: AppTheme.fast,
+                  child: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: AppTheme.textMuted,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                const SectionLabel('Opsi lanjutan'),
+                const SizedBox(width: 10),
+                if (!_advancedOpen)
+                  Expanded(
+                    child: summary.isEmpty
+                        ? Text(
+                            'bastion, perintah awal, tmux, agent',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: AppTheme.textFaint,
+                              fontSize: 11.5,
+                            ),
+                          )
+                        : Wrap(
+                            spacing: 6,
+                            children: [
+                              for (final s in summary)
+                                Pill(s, color: AppTheme.accent),
+                            ],
+                          ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (_advancedOpen) ...[
+          const SizedBox(height: 10),
+          _jumpHostPicker(),
+          const SizedBox(height: 14),
+          LabeledField(
+            fieldKey: const Key('host-editor.startup'),
+            label: 'Perintah awal (opsional)',
+            controller: _startup,
+            hint: 'mis. cd /var/www && ls',
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 14),
+          _optionCard(
+            icon: Icons.auto_mode_rounded,
+            title: 'Sesi persisten (tmux)',
+            description:
+                'Program tetap hidup saat koneksi putus; sambung ulang '
+                'melanjutkan sesi. Butuh tmux di server.',
+            value: _persistent,
+            onChanged: (v) => setState(() => _persistent = v),
+          ),
+          if (_method == SshAuthMethod.key) ...[
+            const SizedBox(height: 10),
+            _optionCard(
+              icon: Icons.forward_rounded,
+              title: 'Agent forwarding',
+              description:
+                  'Dari server ini kamu bisa ssh/git ke mesin lain memakai '
+                  'key ini, tanpa menyalin key-nya. Aktifkan hanya untuk '
+                  'server yang kamu percaya.',
+              value: _forwardAgent,
+              // Ada implikasi keamanan → warna peringatan saat menyala.
+              activeColor: AppTheme.warning,
+              onChanged: (v) => setState(() => _forwardAgent = v),
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+
+  /// Kartu opsi hidup/mati dengan penjelasan singkat.
+  Widget _optionCard({
+    required IconData icon,
+    required String title,
+    required String description,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+    Color? activeColor,
+  }) {
+    final active = activeColor ?? AppTheme.accent;
+    return InkWell(
+      borderRadius: BorderRadius.circular(AppTheme.rSm),
+      onTap: () => onChanged(!value),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+        decoration: BoxDecoration(
+          color: AppTheme.surfaceInput,
+          borderRadius: BorderRadius.circular(AppTheme.rSm),
+          border: Border.all(
+            color: value ? active.withValues(alpha: 0.6) : AppTheme.border,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 18, color: value ? active : AppTheme.textMuted),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      color: AppTheme.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    description,
+                    style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 4),
+            Transform.scale(
+              scale: 0.8,
+              child: Switch(value: value, onChanged: onChanged),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _jumpHostPicker() {
     final hostsAsync = ref.watch(hostsProvider);
     final all = hostsAsync.asData?.value ?? const <SshHost>[];
@@ -979,59 +1266,39 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Icon(Icons.alt_route, size: 14, color: AppTheme.textMuted),
-            const SizedBox(width: 6),
-            Text(
-              'Jump host / bastion (opsional)',
-              style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
-            ),
-          ],
-        ),
+        Text('Jump host / bastion (opsional)', style: appFieldLabelStyle()),
         const SizedBox(height: 6),
-        Container(
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceInput,
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            border: Border.all(color: AppTheme.border),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String?>(
-              value: _jumpHostId,
-              isExpanded: true,
-              dropdownColor: AppTheme.surfaceHigh,
-              icon: Icon(Icons.arrow_drop_down, color: AppTheme.textMuted),
-              style: TextStyle(color: AppTheme.textPrimary, fontSize: 14),
-              hint: Text(
+        DropdownButtonFormField<String?>(
+          // Kunci ikut berubah bila daftar/pilihan berubah dari luar.
+          key: ValueKey('jump-${options.length}-$_jumpHostId'),
+          initialValue: _jumpHostId,
+          isExpanded: true,
+          dropdownColor: AppTheme.surfaceHigh,
+          icon: Icon(Icons.arrow_drop_down, color: AppTheme.textMuted),
+          style: _fieldTextStyle,
+          decoration: _dropdownDecoration,
+          items: [
+            DropdownMenuItem<String?>(
+              value: null,
+              child: Text(
                 'Koneksi langsung (tanpa bastion)',
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+                style: TextStyle(color: AppTheme.textMuted),
               ),
-              items: [
-                DropdownMenuItem<String?>(
-                  value: null,
-                  child: Text(
-                    'Koneksi langsung (tanpa bastion)',
-                    style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
-                  ),
-                ),
-                for (final h in options)
-                  DropdownMenuItem<String?>(
-                    value: h.id,
-                    child: Text(
-                      '${h.label}  ·  ${h.subtitle}',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-              onChanged: (v) => setState(() {
-                _jumpHostId = v;
-                _testResult = null;
-                _testNote = null;
-              }),
             ),
-          ),
+            for (final h in options)
+              DropdownMenuItem<String?>(
+                value: h.id,
+                child: Text(
+                  '${h.label}  ·  ${h.subtitle}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (v) => setState(() {
+            _jumpHostId = v;
+            _testResult = null;
+            _testNote = null;
+          }),
         ),
         if (options.isEmpty)
           Padding(
@@ -1045,234 +1312,51 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     );
   }
 
-  Widget _passwordFields() {
-    return _LabeledField(
-      label: _isEdit ? 'Password (kosongkan = tak diubah)' : 'Password',
-      controller: _password,
-      obscure: _obscure,
-      suffix: IconButton(
-        icon: Icon(
-          _obscure ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-          size: 18,
-          color: AppTheme.textMuted,
-        ),
-        onPressed: () => setState(() => _obscure = !_obscure),
-      ),
-    );
-  }
+  // ───────────────────────────── Gaya bersama ─────────────────────────────
 
-  Widget _keyFields() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: _LabeledField(
-                label: 'Path private key',
-                controller: _keyPath,
-                hint: '/Users/kamu/.ssh/id_ed25519',
-              ),
-            ),
-            const SizedBox(width: 10),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 2),
-              child: OutlinedButton(
-                onPressed: _loadKeyFile,
-                child: const Text('Muat'),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Belum punya key? Buat pasangan baru di sini.',
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
-              ),
-            ),
-            TextButton.icon(
-              onPressed: _generateKey,
-              style: TextButton.styleFrom(
-                foregroundColor: AppTheme.accent,
-                visualDensity: VisualDensity.compact,
-                textStyle: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              icon: const Icon(Icons.add_moderator_outlined, size: 15),
-              label: const Text('Buat key baru (ed25519)'),
-            ),
-          ],
-        ),
-        if (_keyStatus != null) ...[
-          const SizedBox(height: 8),
-          Text(
-            _keyStatus!,
-            style: TextStyle(
-              color: _keyStatus!.startsWith('✓')
-                  ? AppTheme.success
-                  : AppTheme.danger,
-              fontSize: 12,
-            ),
-          ),
-        ],
-        const SizedBox(height: 14),
-        _LabeledField(
-          label: 'Passphrase key (opsional)',
-          controller: _passphrase,
-          obscure: true,
-          onChanged: (_) => _refreshPublicKey(),
-        ),
-        if (_publicKey != null) ...[
-          const SizedBox(height: 14),
-          PublicKeyPanel(info: _publicKey!, onInstall: _installKey),
-        ] else if (_publicKeyError != null) ...[
-          const SizedBox(height: 10),
-          Text(
-            _publicKeyError!,
-            style: TextStyle(color: AppTheme.warning, fontSize: 12),
-          ),
-        ],
-        const SizedBox(height: 14),
-        _agentToggle(),
-      ],
-    );
-  }
+  /// Gaya teks pilihan dropdown — diturunkan dari tipografi tema agar
+  /// font-nya sama dengan teks lain di semua platform.
+  TextStyle get _fieldTextStyle =>
+      (Theme.of(context).textTheme.bodyMedium ?? const TextStyle()).copyWith(
+        color: AppTheme.textPrimary,
+        fontSize: 14,
+      );
 
-  /// Toggle agent forwarding — dengan peringatan karena ada implikasi keamanan.
-  Widget _agentToggle() {
-    return InkWell(
-      borderRadius: BorderRadius.circular(AppTheme.rSm),
-      onTap: () => setState(() => _forwardAgent = !_forwardAgent),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceInput,
-          borderRadius: BorderRadius.circular(AppTheme.rSm),
-          border: Border.all(
-            color: _forwardAgent
-                ? AppTheme.warning.withValues(alpha: 0.6)
-                : AppTheme.border,
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              Icons.forward_rounded,
-              size: 18,
-              color: _forwardAgent ? AppTheme.warning : AppTheme.textMuted,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Agent forwarding',
-                    style: TextStyle(
-                      color: AppTheme.textPrimary,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'Dari server ini kamu bisa ssh/git ke mesin lain memakai '
-                    'key ini, tanpa menyalin key-nya. Aktifkan hanya untuk '
-                    'server yang kamu percaya.',
-                    style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Switch(
-              value: _forwardAgent,
-              onChanged: (v) => setState(() => _forwardAgent = v),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  InputDecoration _fieldDecoration({String? hint}) =>
+      appFieldDecoration(hint: hint);
+
+  InputDecoration get _dropdownDecoration =>
+      appFieldDecoration(vertical: 12);
 
   static String? _required(String? v) =>
       (v == null || v.trim().isEmpty) ? 'Wajib diisi' : null;
 }
 
-/// Field berlabel dengan gaya seragam.
-class _LabeledField extends StatelessWidget {
-  const _LabeledField({
-    required this.label,
-    required this.controller,
-    this.hint,
-    this.obscure = false,
-    this.keyboardType,
-    this.validator,
-    this.suffix,
-    this.onChanged,
-  });
+/// Perluas awalan `~/` (atau `~` saja) ke folder home. Path lain dikembalikan
+/// apa adanya.
+String expandHomePath(String path, String? home) {
+  if (home == null || home.isEmpty) return path;
+  if (path == '~') return home;
+  if (path.startsWith('~/')) return '$home${path.substring(1)}';
+  return path;
+}
 
-  final String label;
-  final TextEditingController controller;
-  final String? hint;
-  final bool obscure;
-  final TextInputType? keyboardType;
-  final String? Function(String?)? validator;
-  final Widget? suffix;
-  final ValueChanged<String>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label, style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
-        const SizedBox(height: 6),
-        TextFormField(
-          controller: controller,
-          obscureText: obscure,
-          keyboardType: keyboardType,
-          validator: validator,
-          onChanged: onChanged,
-          style: TextStyle(color: AppTheme.textPrimary, fontSize: 14),
-          decoration: InputDecoration(
-            hintText: hint,
-            hintStyle: TextStyle(color: AppTheme.textFaint, fontSize: 13),
-            isDense: true,
-            filled: true,
-            fillColor: AppTheme.surfaceInput,
-            suffixIcon: suffix,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 12,
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.border),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.accent),
-            ),
-            errorBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.danger),
-            ),
-            focusedErrorBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.danger),
-            ),
-          ),
-        ),
-      ],
-    );
+/// Kenali kesalahan umum saat memilih berkas key. Mengembalikan penjelasan,
+/// atau null bila isinya tampak seperti private key.
+String? privateKeyFileProblem(String fileName, String content) {
+  final text = content.trimLeft();
+  if (text.isEmpty) return 'Berkas ini kosong.';
+  final looksPublic = RegExp(
+    r'^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-|sk-(ssh|ecdsa)-)',
+  ).hasMatch(text);
+  if (looksPublic || fileName.toLowerCase().endsWith('.pub')) {
+    return 'Itu public key. Pilih berkas private key-nya — biasanya bernama '
+        'sama tanpa akhiran .pub.';
   }
+  if (!text.contains('PRIVATE KEY')) {
+    return 'Berkas ini bukan private key yang dikenali.';
+  }
+  return null;
 }
 
 /// Pesan galat penyimpanan yang bisa dipahami pengguna.

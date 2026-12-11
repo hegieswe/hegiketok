@@ -7,11 +7,20 @@ import 'connection_progress.dart';
 /// buka channel) sebagai daftar berikon. Dipakai pada layar loading SFTP, info
 /// server, dan Docker, serta sebagai overlay terminal.
 class HandshakeStepper extends StatelessWidget {
-  const HandshakeStepper(
-      {super.key, required this.progress, this.compact = false});
+  const HandshakeStepper({
+    super.key,
+    required this.progress,
+    this.compact = false,
+    this.showFailureDetail = true,
+  });
 
   final ConnectionProgress progress;
   final bool compact;
+
+  /// Tampilkan pesan galat di samping langkah yang gagal. Matikan bila
+  /// pemanggil sudah menampilkan pesannya sendiri (mis. banner di bawahnya),
+  /// supaya pesan yang sama tidak muncul berulang.
+  final bool showFailureDetail;
 
   @override
   Widget build(BuildContext context) {
@@ -19,6 +28,9 @@ class HandshakeStepper extends StatelessWidget {
       listenable: progress,
       builder: (context, _) {
         final steps = progress.steps;
+        // Galat yang sudah menempel di sebuah langkah tidak diulang di bawah.
+        final errorShownOnStep =
+            steps.any((s) => s.status == StepStatus.failed && s.detail != null);
         return Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -26,9 +38,13 @@ class HandshakeStepper extends StatelessWidget {
             for (final s in steps)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: _StepRow(step: s),
+                child: _StepRow(
+                  step: s,
+                  showDetail:
+                      showFailureDetail || s.status != StepStatus.failed,
+                ),
               ),
-            if (progress.error != null) ...[
+            if (progress.error != null && !errorShownOnStep) ...[
               const SizedBox(height: 6),
               Text(
                 progress.error!,
@@ -43,9 +59,10 @@ class HandshakeStepper extends StatelessWidget {
 }
 
 class _StepRow extends StatelessWidget {
-  const _StepRow({required this.step});
+  const _StepRow({required this.step, this.showDetail = true});
 
   final HandshakeStep step;
+  final bool showDetail;
 
   @override
   Widget build(BuildContext context) {
@@ -82,7 +99,7 @@ class _StepRow extends StatelessWidget {
                 text: step.label,
                 style: TextStyle(color: color, fontSize: 13),
               ),
-              if (step.detail != null)
+              if (step.detail != null && showDetail)
                 TextSpan(
                   text: '  ·  ${step.detail}',
                   style: TextStyle(color: AppTheme.textFaint, fontSize: 12),

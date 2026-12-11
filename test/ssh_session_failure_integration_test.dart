@@ -80,7 +80,9 @@ Future<void> main() async {
     expect(f.kind, SshFailureKind.auth);
     expect(f.message, 'Login ditolak untuk user "nexus".');
     expect(s.connected.value, isFalse);
-    expect(s.terminal.buffer.getText(), contains('Login ditolak'));
+    // Pesannya tampil di banner (lewat `failure`), tidak digandakan sebagai
+    // teks merah di terminal yang masih kosong.
+    expect(s.terminal.buffer.getText().trim(), isEmpty);
 
     // Tidak ada percobaan otomatis (mencegah akun/alamat diblokir).
     await Future<void>.delayed(const Duration(milliseconds: 600));

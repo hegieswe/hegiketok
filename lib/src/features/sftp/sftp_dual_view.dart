@@ -1085,7 +1085,7 @@ class _FileRowState extends State<_FileRow> {
                 ),
               SizedBox(
                 width: _BrowserPaneState._sizeW,
-                child: Text(isDir ? '— —' : _formatSize(e.size),
+                child: Text(isDir ? '—' : _formatSize(e.size),
                     textAlign: TextAlign.right,
                     style:
                         TextStyle(color: AppTheme.textMuted, fontSize: 11.5)),
@@ -1284,14 +1284,23 @@ String _permString(FileEntry e) {
   return '$typeChar${tri(6)}${tri(3)}${tri(0)}';
 }
 
-String _formatSize(int? bytes) {
+String _formatSize(int? bytes) => formatFileSize(bytes);
+
+/// Ukuran berkas ringkas dengan presisi seragam: satu angka desimal di bawah
+/// 100 (`2.8 kB`, `70.0 MB`), tanpa desimal mulai 100 (`399 MB`).
+String formatFileSize(int? bytes) {
   if (bytes == null) return '';
   if (bytes < 1024) return '$bytes B';
-  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} kB';
-  if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  const units = ['kB', 'MB', 'GB', 'TB'];
+  var value = bytes / 1024;
+  var unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
   }
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  // 99.95 dibulatkan ke "100.0" oleh satu desimal → perlakukan sebagai ≥ 100.
+  final decimals = value >= 99.95 ? 0 : 1;
+  return '${value.toStringAsFixed(decimals)} ${units[unit]}';
 }
 
 String _formatDate(int? epochSeconds) {

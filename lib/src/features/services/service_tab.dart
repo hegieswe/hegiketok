@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/ssh_credentials.dart';
+import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import 'service_controller.dart';
 import 'service_view.dart';
@@ -22,12 +23,19 @@ class ServiceTab implements WorkspaceTab {
   @override
   IconData get icon => Icons.settings_suggest_outlined;
 
+  // Status tab mengikuti handshake koneksi panel ini.
+  late final DerivedLink _link = DerivedLink(
+      () => linkOfProgress(controller.progress), [controller.progress]);
+
   @override
-  ValueListenable<bool>? get connection => null;
+  ValueListenable<LinkState> get link => _link;
 
   @override
   Widget build(BuildContext context) => ServiceView(controller: controller);
 
   @override
-  void dispose() => controller.dispose();
+  void dispose() {
+    _link.dispose(); // lepas pendengar sebelum controller dibuang
+    controller.dispose();
+  }
 }

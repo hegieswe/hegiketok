@@ -1,0 +1,12 @@
+[Unit]
+Description=Lab HegiKetok: user, key, dan konfigurasi SSH
+Before=ssh.service cron.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=LAB_SSHD_CONFIG=/etc/ssh/sshd_config
+ExecStart=/usr/local/lab/setup.sh
+
+[Install]
+WantedBy=multi-user.target

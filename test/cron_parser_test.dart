@@ -63,5 +63,46 @@ PATH=/usr/bin:/bin
       expect(describeCron('0 2 * * *'), 'Tiap hari pukul 02:00');
       expect(describeCron('@reboot'), 'Saat server boot');
     });
+
+    test('tiap N jam', () {
+      expect(describeCron('0 */6 * * *'), 'Tiap 6 jam');
+      expect(describeCron('15 */2 * * *'), 'Tiap 2 jam pada menit ke-15');
+    });
+
+    test('mingguan: satu hari, rentang, daftar, nama hari', () {
+      expect(describeCron('0 4 * * 0'), 'Tiap Minggu pukul 04:00');
+      expect(describeCron('0 4 * * 7'), 'Tiap Minggu pukul 04:00');
+      expect(describeCron('30 8 * * 1-5'), 'Tiap Senin–Jumat pukul 08:30');
+      expect(describeCron('0 9 * * 1,3,5'),
+          'Tiap Senin, Rabu & Jumat pukul 09:00');
+      expect(describeCron('0 9 * * 6,0'), 'Tiap Sabtu & Minggu pukul 09:00');
+      expect(describeCron('5 23 * * FRI'), 'Tiap Jumat pukul 23:05');
+      expect(describeCron('0 7 * * mon-fri'), 'Tiap Senin–Jumat pukul 07:00');
+    });
+
+    test('bulanan & tahunan', () {
+      expect(describeCron('0 3 1 * *'), 'Tiap tanggal 1 pukul 03:00');
+      expect(describeCron('0 0 17 8 *'), 'Tiap 17 Agustus pukul 00:00');
+      expect(describeCron('0 6 1 jan *'), 'Tiap 1 Januari pukul 06:00');
+    });
+
+    test('jadwal yang tidak dikenali dikembalikan apa adanya', () {
+      for (final s in [
+        '0 4 * * 9', // hari di luar jangkauan
+        '0 4 1 * 1', // tanggal DAN hari sekaligus
+        '0 4 1-5 * *', // rentang tanggal
+        '0 9-17 * * *', // rentang jam
+        '*/5 2 * * *',
+        '0 4 1 13 *', // bulan di luar jangkauan
+        'bukan cron',
+        '1 2 3',
+      ]) {
+        expect(describeCron(s), s, reason: s);
+      }
+    });
+
+    test('spasi berlebih diabaikan', () {
+      expect(describeCron('  0   2  *  *  * '), 'Tiap hari pukul 02:00');
+    });
   });
 }

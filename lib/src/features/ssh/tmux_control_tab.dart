@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/ssh_credentials.dart';
+import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import '../../ssh/tmux_control_client.dart';
 import 'tmux_control_view.dart';
@@ -21,12 +22,20 @@ class TmuxControlTab implements WorkspaceTab {
   @override
   IconData get icon => Icons.grid_view_rounded;
 
+  late final DerivedLink _link = DerivedLink(() {
+    if (client.connected) return LinkState.connected;
+    return client.error != null ? LinkState.failed : LinkState.connecting;
+  }, [client]);
+
   @override
-  ValueListenable<bool> get connection => client.online;
+  ValueListenable<LinkState> get link => _link;
 
   @override
   Widget build(BuildContext context) => TmuxControlView(client: client);
 
   @override
-  void dispose() => client.dispose();
+  void dispose() {
+    _link.dispose(); // lepas pendengar sebelum klien dibuang
+    client.dispose();
+  }
 }

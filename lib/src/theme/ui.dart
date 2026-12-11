@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_theme.dart';
@@ -103,15 +104,21 @@ class PanelHeader extends StatelessWidget {
                   color: AppTheme.textPrimary,
                   fontSize: 15,
                   fontWeight: FontWeight.w700)),
-          if (meta != null) ...[
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(meta!,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
-            ),
-          ],
-          const Spacer(),
+          // Meta mengambil SISA ruang (Expanded), sehingga aksi selalu rata
+          // kanan. (Flexible + Spacer membagi dua ruang kosong dan membuat
+          // aksi menggantung di tengah.)
+          Expanded(
+            child: meta == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(left: 10),
+                    child: Text(meta!,
+                        overflow: TextOverflow.ellipsis,
+                        style:
+                            TextStyle(color: AppTheme.textMuted, fontSize: 12)),
+                  ),
+          ),
+          const SizedBox(width: 8),
           ...actions,
         ],
       ),
@@ -228,12 +235,18 @@ class ToolButton extends StatefulWidget {
     required this.label,
     required this.onTap,
     this.color,
+    this.primary = false,
+    this.tooltip,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final Color? color;
+
+  /// Aksi utama: latar terisi warna aksen (pakai paling banyak satu per bar).
+  final bool primary;
+  final String? tooltip;
 
   @override
   State<ToolButton> createState() => _ToolButtonState();
@@ -244,35 +257,83 @@ class _ToolButtonState extends State<ToolButton> {
 
   @override
   Widget build(BuildContext context) {
-    final color = widget.color ?? AppTheme.textMuted;
+    final primary = widget.primary;
+    final color = primary
+        ? AppTheme.onAccent
+        : (widget.color ?? AppTheme.textMuted);
+    final button = _body(primary, color);
     return Padding(
       padding: const EdgeInsets.only(right: 6),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: AppTheme.fast,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: _hover ? color.withValues(alpha: 0.12) : Colors.transparent,
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              border: Border.all(
-                  color: _hover ? color.withValues(alpha: 0.5) : AppTheme.border),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(widget.icon, size: 14, color: color),
-                const SizedBox(width: 5),
-                Text(widget.label,
-                    style: TextStyle(color: color, fontSize: 12)),
-              ],
+      child: widget.tooltip == null
+          ? button
+          : Tooltip(message: widget.tooltip!, child: button),
+    );
+  }
+
+  Widget _body(bool primary, Color color) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: AppTheme.fast,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: primary
+                ? (_hover ? AppTheme.accentHover : AppTheme.accent)
+                : (_hover ? color.withValues(alpha: 0.12) : Colors.transparent),
+            borderRadius: BorderRadius.circular(AppTheme.rSm),
+            border: Border.all(
+              color: primary
+                  ? Colors.transparent
+                  : (_hover ? color.withValues(alpha: 0.5) : AppTheme.border),
             ),
           ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(widget.icon, size: 14, color: color),
+              const SizedBox(width: 5),
+              Text(
+                widget.label,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 12,
+                  fontWeight: primary ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ],
+          ),
         ),
+      ),
+    );
+  }
+}
+
+/// Baris aksi kartu: sekelompok aksi di kiri, sekelompok lain (biasanya
+/// yang destruktif) di kanan. Bila ruang tidak cukup, kelompok kanan — lalu
+/// tombol-tombolnya — turun ke baris berikutnya; tidak pernah meluber.
+class ActionRow extends StatelessWidget {
+  const ActionRow({super.key, required this.leading, this.trailing = const []});
+
+  final List<Widget> leading;
+  final List<Widget> trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      // Lebar penuh supaya spaceBetween punya ruang untuk memisahkan kelompok.
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        runSpacing: 6,
+        children: [
+          Wrap(runSpacing: 6, children: leading),
+          if (trailing.isNotEmpty) Wrap(runSpacing: 6, children: trailing),
+        ],
       ),
     );
   }
@@ -356,41 +417,127 @@ class FilterTab extends StatelessWidget {
 }
 
 /// Kolom pencarian seragam.
-class SearchField extends StatelessWidget {
+class SearchField extends StatefulWidget {
   const SearchField({
     super.key,
     required this.hint,
     required this.onChanged,
     this.controller,
+    this.focusNode,
   });
 
   final String hint;
   final ValueChanged<String> onChanged;
+
+  /// Opsional — tanpa ini kolom mengelola teksnya sendiri.
   final TextEditingController? controller;
+
+  /// Agar pemanggil bisa memindahkan fokus ke kolom ini (mis. lewat ⌘F).
+  final FocusNode? focusNode;
+
+  @override
+  State<SearchField> createState() => _SearchFieldState();
+}
+
+class _SearchFieldState extends State<SearchField> {
+  TextEditingController? _own;
+
+  TextEditingController get _controller =>
+      widget.controller ?? (_own ??= TextEditingController());
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onText);
+  }
+
+  @override
+  void didUpdateWidget(SearchField old) {
+    super.didUpdateWidget(old);
+    if (old.controller != widget.controller) {
+      (old.controller ?? _own)?.removeListener(_onText);
+      _controller.addListener(_onText);
+    }
+  }
+
+  @override
+  void dispose() {
+    (widget.controller ?? _own)?.removeListener(_onText);
+    _own?.dispose();
+    super.dispose();
+  }
+
+  // Tampilkan/sembunyikan tombol hapus mengikuti isi kolom.
+  void _onText() {
+    if (mounted) setState(() {});
+  }
+
+  void _clear() {
+    _controller.clear();
+    widget.onChanged('');
+  }
 
   @override
   Widget build(BuildContext context) {
+    final hasText = _controller.text.isNotEmpty;
     return SizedBox(
       height: 36,
-      child: TextField(
-        controller: controller,
-        onChanged: onChanged,
-        style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
-        decoration: InputDecoration(
-          isDense: true,
-          filled: true,
-          fillColor: AppTheme.surfaceInput,
-          hintText: hint,
-          hintStyle: TextStyle(color: AppTheme.textFaint, fontSize: 13),
-          prefixIcon: Icon(Icons.search_rounded, size: 17, color: AppTheme.textFaint),
-          contentPadding: const EdgeInsets.symmetric(vertical: 8),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            borderSide: BorderSide(color: AppTheme.border),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            borderSide: BorderSide(color: AppTheme.accent),
+      // Esc mengosongkan kolom; bila sudah kosong, Esc diteruskan (mis. untuk
+      // menutup dialog).
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent &&
+              event.logicalKey == LogicalKeyboardKey.escape &&
+              _controller.text.isNotEmpty) {
+            _clear();
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: TextField(
+          controller: _controller,
+          focusNode: widget.focusNode,
+          onChanged: widget.onChanged,
+          style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
+          decoration: InputDecoration(
+            isDense: true,
+            filled: true,
+            fillColor: AppTheme.surfaceInput,
+            hintText: widget.hint,
+            hintStyle: TextStyle(color: AppTheme.textFaint, fontSize: 13),
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              size: 17,
+              color: AppTheme.textFaint,
+            ),
+            suffixIcon: hasText
+                ? IconButton(
+                    tooltip: 'Hapus pencarian (Esc)',
+                    padding: EdgeInsets.zero,
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 15,
+                      color: AppTheme.textMuted,
+                    ),
+                    onPressed: _clear,
+                  )
+                : null,
+            suffixIconConstraints: const BoxConstraints(
+              minWidth: 32,
+              minHeight: 32,
+            ),
+            contentPadding: const EdgeInsets.symmetric(vertical: 8),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(AppTheme.rSm),
+              borderSide: BorderSide(color: AppTheme.border),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(AppTheme.rSm),
+              borderSide: BorderSide(color: AppTheme.accent),
+            ),
           ),
         ),
       ),

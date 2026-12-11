@@ -3,11 +3,14 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
 import '../../models/ssh_host.dart';
+import '../../session/link_state.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import '../../util/search.dart';
 import '../snippets/snippets_dialog.dart';
 import 'host_editor.dart';
-import 'host_sidebar.dart' show hostOsIcon, hostOsColor, OnlineBadge;
+import 'host_sidebar.dart' show hostOsIcon, hostOsColor;
+import 'host_status_badge.dart';
 import 'ssh_config_import.dart';
 
 /// Layar "home": grid semua host tersimpan ala Termius — kartu dengan ikon OS,
@@ -24,12 +27,15 @@ class HostsHome extends ConsumerStatefulWidget {
     required this.onOpenCron,
     required this.onOpenUsers,
     required this.onOpenTmux,
-    required this.onNewLocal,
-    this.onlineHostIds = const {},
+    this.hostLinks = const {},
+    this.searchFocusNode,
   });
 
-  /// Id host yang sedang online (ada tab/sesi terbuka).
-  final Set<String> onlineHostIds;
+  /// Keadaan koneksi host yang punya tab terbuka (yang lain = menganggur).
+  final Map<String, HostLink> hostLinks;
+
+  /// Fokus kolom cari — dipegang pemanggil supaya ⌘F bisa mengarah ke sini.
+  final FocusNode? searchFocusNode;
 
   final void Function(SshHost host) onConnect;
   final void Function(SshHost host) onOpenSftp;
@@ -39,26 +45,31 @@ class HostsHome extends ConsumerStatefulWidget {
   final void Function(SshHost host) onOpenCron;
   final void Function(SshHost host) onOpenUsers;
   final void Function(SshHost host) onOpenTmux;
-  final VoidCallback onNewLocal;
 
   @override
   ConsumerState<HostsHome> createState() => _HostsHomeState();
 }
 
 class _HostsHomeState extends ConsumerState<HostsHome> {
+  final _searchField = TextEditingController();
   String _search = '';
+
+  @override
+  void dispose() {
+    _searchField.dispose();
+    super.dispose();
+  }
   final Set<String> _activeTags = {};
 
   bool _matches(SshHost h) {
-    if (_activeTags.isNotEmpty &&
-        !_activeTags.any((t) => h.tags.contains(t))) {
+    if (_activeTags.isNotEmpty && !_activeTags.any((t) => h.tags.contains(t))) {
       return false;
     }
-    final q = _search.trim().toLowerCase();
-    if (q.isEmpty) return true;
-    final hay =
-        '${h.label} ${h.host} ${h.username} ${h.tags.join(' ')}'.toLowerCase();
-    return hay.contains(q);
+    // Semua kata harus cocok (`prod web` → ber-tag prod DAN web).
+    return matchesAllTokens(
+      '${h.label} ${h.host} ${h.username} ${h.tags.join(' ')}',
+      _search,
+    );
   }
 
   @override
@@ -73,7 +84,9 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
             width: 20,
             height: 20,
             child: CircularProgressIndicator(
-                strokeWidth: 2, color: AppTheme.accent),
+              strokeWidth: 2,
+              color: AppTheme.accent,
+            ),
           ),
         ),
         error: (e, _) => PanelMessage(
@@ -91,17 +104,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _header(hosts.length),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(24, 0, 24, 10),
-                child: SizedBox(
-                  width: 420,
-                  child: SearchField(
-                    hint: 'Cari host, alamat, atau tag…',
-                    onChanged: (v) => setState(() => _search = v),
-                  ),
-                ),
-              ),
-              if (allTags.isNotEmpty) _tagBar(allTags),
+              _filterBar(allTags),
               Expanded(
                 child: filtered.isEmpty
                     ? PanelMessage(
@@ -109,6 +112,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
                         message: 'Tak ada host yang cocok dengan filter.',
                         actionLabel: 'Reset filter',
                         onAction: () => setState(() {
+                          _searchField.clear(); // teks di kolom ikut kosong
                           _search = '';
                           _activeTags.clear();
                         }),
@@ -127,12 +131,15 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
       padding: const EdgeInsets.fromLTRB(24, 22, 24, 14),
       child: Row(
         children: [
-          Text('Hosts',
-              style: TextStyle(
-                  color: AppTheme.textPrimary,
-                  fontSize: 22,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.4)),
+          Text(
+            'Hosts',
+            style: TextStyle(
+              color: AppTheme.textPrimary,
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.4,
+            ),
+          ),
           const SizedBox(width: 10),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
@@ -140,35 +147,33 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
               color: AppTheme.surfaceInput,
               borderRadius: BorderRadius.circular(AppTheme.rPill),
             ),
-            child: Text('$total',
-                style: TextStyle(
-                    color: AppTheme.textMuted,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600)),
+            child: Text(
+              '$total',
+              style: TextStyle(
+                color: AppTheme.textMuted,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
           ),
           const Spacer(),
-          ToolButton(
-            icon: Icons.terminal_rounded,
-            label: 'Terminal Lokal',
-            onTap: widget.onNewLocal,
-          ),
-          const SizedBox(width: 8),
           ToolButton(
             icon: Icons.code_rounded,
             label: 'Snippets',
             onTap: () => showSnippetsDialog(context),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 2),
           ToolButton(
             icon: Icons.download_outlined,
             label: 'Import',
+            tooltip: 'Import dari ~/.ssh/config',
             onTap: () => showSshConfigImport(context),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 2),
           ToolButton(
             icon: Icons.add_rounded,
             label: 'Host baru',
-            color: AppTheme.accent,
+            primary: true,
             onTap: () => showHostEditor(context),
           ),
         ],
@@ -176,26 +181,47 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
     );
   }
 
-  Widget _tagBar(List<String> tags) {
+  /// Baris filter: kolom cari (lebar tetap) + chip tag di sebelahnya. Chip
+  /// melipat ke baris berikutnya bila banyak.
+  Widget _filterBar(List<String> tags) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          FilterTab(
-            label: 'Semua',
-            active: _activeTags.isEmpty,
-            onTap: () => setState(() => _activeTags.clear()),
-          ),
-          for (final t in tags)
-            FilterTab(
-              label: t,
-              active: _activeTags.contains(t),
-              onTap: () => setState(() {
-                if (!_activeTags.remove(t)) _activeTags.add(t);
-              }),
+          SizedBox(
+            width: 300,
+            child: SearchField(
+              hint: 'Cari host, alamat, atau tag…',
+              controller: _searchField,
+              focusNode: widget.searchFocusNode,
+              onChanged: (v) => setState(() => _search = v),
             ),
+          ),
+          if (tags.isNotEmpty) ...[
+            const SizedBox(width: 12),
+            Expanded(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  FilterTab(
+                    label: 'Semua',
+                    active: _activeTags.isEmpty,
+                    onTap: () => setState(() => _activeTags.clear()),
+                  ),
+                  for (final t in tags)
+                    FilterTab(
+                      label: t,
+                      active: _activeTags.contains(t),
+                      onTap: () => setState(() {
+                        if (!_activeTags.remove(t)) _activeTags.add(t);
+                      }),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -222,7 +248,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
                   width: cardW,
                   child: _HostGridCard(
                     host: h,
-                    online: widget.onlineHostIds.contains(h.id),
+                    status: widget.hostLinks[h.id] ?? HostLink.idle,
                     onConnect: () => widget.onConnect(h),
                     onOpenSftp: () => widget.onOpenSftp(h),
                     onOpenInfo: () => widget.onOpenInfo(h),
@@ -260,17 +286,26 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
               borderRadius: BorderRadius.circular(AppTheme.rXl),
               border: Border.all(color: AppTheme.border),
             ),
-            child: Icon(Icons.dns_outlined, size: 32, color: AppTheme.textFaint),
+            child: Icon(
+              Icons.dns_outlined,
+              size: 32,
+              color: AppTheme.textFaint,
+            ),
           ),
           const SizedBox(height: 20),
-          Text('Belum ada host tersimpan',
-              style: TextStyle(
-                  color: AppTheme.textPrimary,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600)),
+          Text(
+            'Belum ada host tersimpan',
+            style: TextStyle(
+              color: AppTheme.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
           const SizedBox(height: 6),
-          Text('Tambahkan server untuk mulai, atau import dari ~/.ssh/config.',
-              style: TextStyle(color: AppTheme.textMuted, fontSize: 13)),
+          Text(
+            'Tambahkan server untuk mulai, atau import dari ~/.ssh/config.',
+            style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+          ),
           const SizedBox(height: 22),
           Row(
             mainAxisSize: MainAxisSize.min,
@@ -280,8 +315,10 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
                 style: OutlinedButton.styleFrom(
                   foregroundColor: AppTheme.textPrimary,
                   side: BorderSide(color: AppTheme.border),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
                 ),
                 icon: const Icon(Icons.download_outlined, size: 16),
                 label: const Text('Import config'),
@@ -292,8 +329,10 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
                 style: FilledButton.styleFrom(
                   backgroundColor: AppTheme.accent,
                   foregroundColor: AppTheme.onAccent,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
                 ),
                 icon: const Icon(Icons.add_rounded, size: 16),
                 label: const Text('Host Baru'),
@@ -309,8 +348,10 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: Text('Hapus host?',
-            style: TextStyle(color: AppTheme.textPrimary, fontSize: 16)),
+        title: Text(
+          'Hapus host?',
+          style: TextStyle(color: AppTheme.textPrimary, fontSize: 16),
+        ),
         content: Text(
           'Host "${host.label}" dan rahasianya akan dihapus permanen.',
           style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
@@ -337,7 +378,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
 class _HostGridCard extends StatefulWidget {
   const _HostGridCard({
     required this.host,
-    required this.online,
+    required this.status,
     required this.onConnect,
     required this.onOpenSftp,
     required this.onOpenInfo,
@@ -352,7 +393,7 @@ class _HostGridCard extends StatefulWidget {
   });
 
   final SshHost host;
-  final bool online;
+  final HostLink status;
   final VoidCallback onConnect;
   final VoidCallback onOpenSftp;
   final VoidCallback onOpenInfo;
@@ -386,7 +427,8 @@ class _HostGridCardState extends State<_HostGridCard> {
           color: AppTheme.surface,
           borderRadius: BorderRadius.circular(AppTheme.rLg),
           border: Border.all(
-              color: _hover ? AppTheme.borderStrong : AppTheme.border),
+            color: _hover ? AppTheme.borderStrong : AppTheme.border,
+          ),
           boxShadow: _hover ? AppTheme.softShadow(AppTheme.current) : null,
         ),
         child: Material(
@@ -412,13 +454,16 @@ class _HostGridCardState extends State<_HostGridCard> {
                               color: hostOsColor(host).withValues(alpha: 0.15),
                               borderRadius: BorderRadius.circular(AppTheme.rMd),
                             ),
-                            child: Icon(hostOsIcon(host),
-                                size: 20, color: hostOsColor(host)),
+                            child: Icon(
+                              hostOsIcon(host),
+                              size: 20,
+                              color: hostOsColor(host),
+                            ),
                           ),
                           Positioned(
                             right: -3,
                             bottom: -3,
-                            child: OnlineBadge(online: widget.online),
+                            child: HostStatusBadge(status: widget.status),
                           ),
                         ],
                       ),
@@ -442,8 +487,11 @@ class _HostGridCardState extends State<_HostGridCard> {
                                 ),
                                 if (host.jumpHostId != null) ...[
                                   const SizedBox(width: 6),
-                                  Icon(Icons.alt_route,
-                                      size: 13, color: AppTheme.violet),
+                                  Icon(
+                                    Icons.alt_route,
+                                    size: 13,
+                                    color: AppTheme.violet,
+                                  ),
                                 ],
                               ],
                             ),
@@ -451,19 +499,21 @@ class _HostGridCardState extends State<_HostGridCard> {
                             Row(
                               children: [
                                 Icon(
-                                    isKey
-                                        ? Icons.vpn_key_rounded
-                                        : Icons.password_rounded,
-                                    size: 11,
-                                    color: AppTheme.textFaint),
+                                  isKey
+                                      ? Icons.vpn_key_rounded
+                                      : Icons.password_rounded,
+                                  size: 11,
+                                  color: AppTheme.textFaint,
+                                ),
                                 const SizedBox(width: 5),
                                 Flexible(
                                   child: Text(
                                     host.subtitle,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                        color: AppTheme.textMuted,
-                                        fontSize: 11.5),
+                                      color: AppTheme.textMuted,
+                                      fontSize: 11.5,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -475,7 +525,12 @@ class _HostGridCardState extends State<_HostGridCard> {
                     ],
                   ),
                   const Spacer(),
-                  _tagRow(host.tags),
+                  Row(
+                    children: [
+                      Expanded(child: _tagRow(host.tags)),
+                      _quickActions(),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -489,12 +544,14 @@ class _HostGridCardState extends State<_HostGridCard> {
     if (tags.isEmpty) return const SizedBox.shrink();
     final shown = tags.take(3).toList();
     final extra = tags.length - shown.length;
+    // Tinggi tetap + runSpacing besar: chip yang tak muat di baris pertama
+    // jatuh ke baris kedua yang sepenuhnya terpotong (tidak terlihat separuh).
     return SizedBox(
-      height: 22,
+      height: 24,
       child: ClipRect(
         child: Wrap(
           spacing: 6,
-          runSpacing: 6,
+          runSpacing: 12,
           clipBehavior: Clip.hardEdge,
           children: [
             for (final t in shown) _tagChip(t),
@@ -505,11 +562,15 @@ class _HostGridCardState extends State<_HostGridCard> {
                   borderRadius: BorderRadius.circular(AppTheme.rPill),
                   border: Border.all(color: AppTheme.border),
                 ),
-                child: Text('+$extra',
-                    style: TextStyle(
-                        color: AppTheme.textFaint,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600)),
+                child: Text(
+                  '+$extra',
+                  style: TextStyle(
+                    color: AppTheme.textFaint,
+                    fontSize: 11,
+                    height: 1.25,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
               ),
           ],
         ),
@@ -533,8 +594,36 @@ class _HostGridCardState extends State<_HostGridCard> {
           style: TextStyle(
             color: AppTheme.textMuted,
             fontSize: 11,
+            height: 1.25,
             fontWeight: FontWeight.w600,
           ),
+        ),
+      ),
+    );
+  }
+
+  /// Aksi yang paling sering dipakai, muncul saat kursor di atas kartu —
+  /// supaya SFTP & Info Server satu klik, tanpa membuka menu "⋯".
+  Widget _quickActions() {
+    return IgnorePointer(
+      ignoring: !_hover,
+      child: AnimatedOpacity(
+        opacity: _hover ? 1 : 0,
+        duration: AppTheme.fast,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _QuickAction(
+              icon: Icons.folder_outlined,
+              tooltip: 'SFTP (file)',
+              onTap: widget.onOpenSftp,
+            ),
+            _QuickAction(
+              icon: Icons.monitor_heart_outlined,
+              tooltip: 'Info Server',
+              onTap: widget.onOpenInfo,
+            ),
+          ],
         ),
       ),
     );
@@ -549,8 +638,11 @@ class _HostGridCardState extends State<_HostGridCard> {
         padding: EdgeInsets.zero,
         position: PopupMenuPosition.under,
         constraints: const BoxConstraints(minWidth: 180),
-        icon:
-            Icon(Icons.more_horiz_rounded, size: 18, color: AppTheme.textMuted),
+        icon: Icon(
+          Icons.more_horiz_rounded,
+          size: 18,
+          color: AppTheme.textMuted,
+        ),
         onSelected: (v) {
           switch (v) {
             case 'terminal':
@@ -592,8 +684,12 @@ class _HostGridCardState extends State<_HostGridCard> {
     );
   }
 
-  PopupMenuItem<String> _item(String value, IconData icon, String label,
-      {bool danger = false}) {
+  PopupMenuItem<String> _item(
+    String value,
+    IconData icon,
+    String label, {
+    bool danger = false,
+  }) {
     final color = danger ? AppTheme.danger : AppTheme.textMuted;
     return PopupMenuItem<String>(
       value: value,
@@ -602,11 +698,42 @@ class _HostGridCardState extends State<_HostGridCard> {
         children: [
           Icon(icon, size: 16, color: color),
           const SizedBox(width: 10),
-          Text(label,
-              style: TextStyle(
-                  color: danger ? AppTheme.danger : AppTheme.textPrimary,
-                  fontSize: 13)),
+          Text(
+            label,
+            style: TextStyle(
+              color: danger ? AppTheme.danger : AppTheme.textPrimary,
+              fontSize: 13,
+            ),
+          ),
         ],
+      ),
+    );
+  }
+}
+
+/// Tombol ikon kecil di kartu host (aksi cepat).
+class _QuickAction extends StatelessWidget {
+  const _QuickAction({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppTheme.rSm),
+        child: Padding(
+          padding: const EdgeInsets.all(5),
+          child: Icon(icon, size: 16, color: AppTheme.textMuted),
+        ),
       ),
     );
   }

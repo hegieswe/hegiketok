@@ -257,12 +257,18 @@ class _ServiceCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Pill('${s.active} (${s.sub})', color: _statusColor),
+              // "failed (failed)" → cukup "failed".
+              Pill(
+                s.sub.isEmpty || s.sub == s.active
+                    ? s.active
+                    : '${s.active} (${s.sub})',
+                color: _statusColor,
+              ),
             ],
           ),
           const SizedBox(height: 12),
-          Row(
-            children: [
+          ActionRow(
+            leading: [
               if (s.isActive) ...[
                 ToolButton(
                     icon: Icons.stop_rounded,
@@ -282,7 +288,8 @@ class _ServiceCard extends StatelessWidget {
                   icon: Icons.article_outlined,
                   label: 'Logs',
                   onTap: () => _showLogs(context)),
-              const Spacer(),
+            ],
+            trailing: [
               if (s.canToggleEnable)
                 s.isEnabled
                     ? ToolButton(

@@ -3,9 +3,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
 import '../../models/ssh_host.dart';
+import '../../session/link_state.dart';
 import '../../theme/app_theme.dart';
 import 'host_editor.dart';
 import 'host_os.dart';
+import 'host_status_badge.dart';
 import 'ssh_config_import.dart';
 
 export 'host_os.dart' show hostOsIcon, hostOsColor;
@@ -22,11 +24,16 @@ class HostSidebar extends ConsumerWidget {
     required this.onOpenCron,
     required this.onOpenUsers,
     required this.onOpenTmux,
-    this.onlineHostIds = const {},
+    this.hostLinks = const {},
+    this.activeHostId,
   });
 
-  /// Id host yang sedang punya sesi/tab terbuka → ditandai online (hijau).
-  final Set<String> onlineHostIds;
+  /// Keadaan koneksi host yang punya tab terbuka. Host yang tidak ada di sini
+  /// = menganggur (tanpa sesi).
+  final Map<String, HostLink> hostLinks;
+
+  /// Host milik tab yang sedang aktif — disorot agar jelas "sedang di mana".
+  final String? activeHostId;
 
   final void Function(SshHost host) onConnect;
   final void Function(SshHost host) onOpenSftp;
@@ -106,7 +113,8 @@ class HostSidebar extends ConsumerWidget {
                       itemCount: hosts.length,
                       itemBuilder: (_, i) => _HostTile(
                         host: hosts[i],
-                        online: onlineHostIds.contains(hosts[i].id),
+                        status: hostLinks[hosts[i].id] ?? HostLink.idle,
+                        active: hosts[i].id == activeHostId,
                         onConnect: () => onConnect(hosts[i]),
                         onOpenSftp: () => onOpenSftp(hosts[i]),
                         onOpenInfo: () => onOpenInfo(hosts[i]),
@@ -217,7 +225,8 @@ class HostSidebar extends ConsumerWidget {
 class _HostTile extends StatefulWidget {
   const _HostTile({
     required this.host,
-    required this.online,
+    required this.status,
+    required this.active,
     required this.onConnect,
     required this.onOpenSftp,
     required this.onOpenInfo,
@@ -231,7 +240,8 @@ class _HostTile extends StatefulWidget {
   });
 
   final SshHost host;
-  final bool online;
+  final HostLink status;
+  final bool active;
   final VoidCallback onConnect;
   final VoidCallback onOpenSftp;
   final VoidCallback onOpenInfo;
@@ -262,10 +272,15 @@ class _HostTileState extends State<_HostTile> {
         child: AnimatedContainer(
           duration: AppTheme.fast,
           decoration: BoxDecoration(
-            color: _hover ? AppTheme.surfaceInput : Colors.transparent,
+            // Host milik tab aktif disorot; hover memberi isyarat lebih halus.
+            color: widget.active
+                ? AppTheme.accentSoft
+                : (_hover ? AppTheme.surfaceInput : Colors.transparent),
             borderRadius: BorderRadius.circular(AppTheme.rMd),
             border: Border.all(
-                color: _hover ? AppTheme.border : Colors.transparent),
+                color: widget.active
+                    ? AppTheme.accent.withValues(alpha: 0.35)
+                    : (_hover ? AppTheme.border : Colors.transparent)),
           ),
           child: Material(
             color: Colors.transparent,
@@ -276,7 +291,7 @@ class _HostTileState extends State<_HostTile> {
                 padding: const EdgeInsets.fromLTRB(10, 9, 6, 9),
                 child: Row(
                   children: [
-                    _avatar(host, widget.online),
+                    _avatar(host, widget.status),
                     const SizedBox(width: 11),
                     Expanded(
                       child: Column(
@@ -353,10 +368,11 @@ class _HostTileState extends State<_HostTile> {
           children: [
             for (final t in shown)
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                 decoration: BoxDecoration(
-                  color: AppTheme.surfaceHigh,
+                  color: AppTheme.surfaceInput,
                   borderRadius: BorderRadius.circular(AppTheme.rPill),
+                  border: Border.all(color: AppTheme.border),
                 ),
                 child: Text(t,
                     style: TextStyle(
@@ -366,10 +382,11 @@ class _HostTileState extends State<_HostTile> {
               ),
             if (extra > 0)
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                 decoration: BoxDecoration(
-                  color: AppTheme.surfaceHigh,
+                  color: AppTheme.surfaceInput,
                   borderRadius: BorderRadius.circular(AppTheme.rPill),
+                  border: Border.all(color: AppTheme.border),
                 ),
                 child: Text('+$extra',
                     style: TextStyle(
@@ -383,7 +400,7 @@ class _HostTileState extends State<_HostTile> {
     );
   }
 
-  Widget _avatar(SshHost host, bool online) {
+  Widget _avatar(SshHost host, HostLink status) {
     final c = hostOsColor(host);
     return Stack(
       clipBehavior: Clip.none,
@@ -400,7 +417,7 @@ class _HostTileState extends State<_HostTile> {
         Positioned(
           right: -3,
           bottom: -3,
-          child: OnlineBadge(online: online),
+          child: HostStatusBadge(status: status),
         ),
       ],
     );
@@ -472,38 +489,6 @@ class _HostTileState extends State<_HostTile> {
                   color: danger ? AppTheme.danger : AppTheme.textPrimary,
                   fontSize: 13)),
         ],
-      ),
-    );
-  }
-}
-
-/// Lencana status koneksi untuk sebuah host: hijau = online (ada sesi terbuka),
-/// merah = offline (tak ada tab terbuka). Dipakai di sidebar & grid.
-class OnlineBadge extends StatelessWidget {
-  const OnlineBadge({super.key, required this.online, this.size = 11});
-
-  final bool online;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = online ? AppTheme.success : AppTheme.danger;
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: c,
-        shape: BoxShape.circle,
-        border: Border.all(color: AppTheme.surface, width: 2),
-        boxShadow: online
-            ? [
-                BoxShadow(
-                  color: c.withValues(alpha: 0.6),
-                  blurRadius: 5,
-                  spreadRadius: 0.5,
-                ),
-              ]
-            : null,
       ),
     );
   }

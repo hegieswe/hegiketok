@@ -11,6 +11,9 @@ class TerminalThemePreset {
   Color get background => theme.background;
   Color get foreground => theme.foreground;
 
+  /// true bila latarnya terang (tema untuk mode terang).
+  bool get isLight => background.computeLuminance() > 0.5;
+
   /// Warna contoh untuk pratinjau kartu tema.
   List<Color> get swatches => [
         theme.red,
@@ -73,8 +76,11 @@ TerminalTheme _mk({
   );
 }
 
-/// Katalog tema bawaan. Yang pertama adalah default.
+/// Tema bawaan saat app dalam mode gelap (juga entri pertama katalog).
 const kDefaultThemeName = 'HegiKetok Dark';
+
+/// Tema bawaan saat app dalam mode terang.
+const kDefaultLightThemeName = 'HegiKetok Light';
 
 final List<TerminalThemePreset> kTerminalThemes = [
   TerminalThemePreset(
@@ -167,11 +173,59 @@ final List<TerminalThemePreset> kTerminalThemes = [
       bm: 'c678dd', bc: '56b6c2', bw: 'ffffff',
     ),
   ),
+  // ── Tema terang ────────────────────────────────────────────────────────
+  TerminalThemePreset(
+    'HegiKetok Light',
+    _mk(
+      bg: 'ffffff', fg: '1f2328', cur: '0969da', sel: '0969da',
+      bl: '24292f', r: 'cf222e', g: '116329', y: '9a6700', b: '0969da',
+      m: '8250df', c: '1b7c83', w: '6e7781',
+      bbl: '57606a', br: 'a40e26', bgr: '1a7f37', by: '7d4e00', bb: '218bff',
+      bm: 'a475f9', bc: '3192aa', bw: '8c959f',
+    ),
+  ),
+  TerminalThemePreset(
+    'Solarized Light',
+    _mk(
+      bg: 'fdf6e3', fg: '657b83', cur: '586e75', sel: '93a1a1',
+      bl: '073642', r: 'dc322f', g: '859900', y: 'b58900', b: '268bd2',
+      m: 'd33682', c: '2aa198', w: 'eee8d5',
+      bbl: '002b36', br: 'cb4b16', bgr: '586e75', by: '657b83', bb: '839496',
+      bm: '6c71c4', bc: '93a1a1', bw: 'fdf6e3',
+    ),
+  ),
+  TerminalThemePreset(
+    'Catppuccin Latte',
+    _mk(
+      bg: 'eff1f5', fg: '4c4f69', cur: 'dc8a78', sel: '7c7f93',
+      bl: '5c5f77', r: 'd20f39', g: '40a02b', y: 'df8e1d', b: '1e66f5',
+      m: 'ea76cb', c: '179299', w: 'acb0be',
+      bbl: '6c6f85', br: 'd20f39', bgr: '40a02b', by: 'df8e1d', bb: '1e66f5',
+      bm: 'ea76cb', bc: '179299', bw: 'bcc0cc',
+    ),
+  ),
+  TerminalThemePreset(
+    'One Light',
+    _mk(
+      bg: 'fafafa', fg: '383a42', cur: '526fff', sel: '526fff',
+      bl: '383a42', r: 'e45649', g: '50a14f', y: 'c18401', b: '4078f2',
+      m: 'a626a4', c: '0184bc', w: 'a0a1a7',
+      bbl: '4f525e', br: 'e06c75', bgr: '98c379', by: 'e5c07b', bb: '61afef',
+      bm: 'c678dd', bc: '56b6c2', bw: 'ffffff',
+    ),
+  ),
 ];
 
-TerminalThemePreset themeByName(String name) {
-  return kTerminalThemes.firstWhere(
-    (t) => t.name == name,
-    orElse: () => kTerminalThemes.first,
-  );
+/// Preset bernama [name]. Nama yang tidak dikenal (mis. tema yang sudah
+/// dihapus) jatuh ke [fallback], atau tema bawaan gelap.
+TerminalThemePreset themeByName(String name, {String? fallback}) {
+  for (final t in kTerminalThemes) {
+    if (t.name == name) return t;
+  }
+  if (fallback != null) {
+    for (final t in kTerminalThemes) {
+      if (t.name == fallback) return t;
+    }
+  }
+  return kTerminalThemes.first;
 }
