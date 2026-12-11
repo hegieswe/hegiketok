@@ -32,9 +32,19 @@ String _status({
   },
 });
 
+class _OpenPipeProcess extends _HungProcess {
+  _OpenPipeProcess() {
+    _exit.complete(0);
+  }
+  final _out = StreamController<List<int>>();
+  @override
+  Stream<List<int>> get stdout => _out.stream;
+}
+
 class _HungProcess implements Process {
   final kills = <ProcessSignal>[];
   final _exit = Completer<int>();
+  Completer<int> get exitCompleter => _exit;
   @override
   int get pid => 42;
   @override
@@ -160,6 +170,22 @@ void main() {
       );
       expect(r.exitCode, 124);
       expect(proc.kills, [ProcessSignal.sigterm, ProcessSignal.sigkill]);
+    });
+
+    test('exit selesai tapi stdout tak pernah tertutup -> kembali dalam grace',
+        () async {
+      final proc = _OpenPipeProcess();
+      final sw = Stopwatch()..start();
+      final r = await runKilling(
+        'x',
+        const [],
+        timeout: const Duration(seconds: 5),
+        grace: const Duration(milliseconds: 50),
+        start: (e, a, {environment, includeParentEnvironment = true}) async =>
+            proc,
+      );
+      expect(r.exitCode, 0);
+      expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
     });
 
     test('timeout -> Platform.environment', () async {
