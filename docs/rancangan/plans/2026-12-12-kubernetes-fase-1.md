@@ -32,7 +32,7 @@
 
 ---
 
-### Tugas 1: Lab Kubernetes lokal (k3d) yang terisolasi
+### Task 1: Lab Kubernetes lokal (k3d) yang terisolasi
 
 **Files:**
 - Create: `testlab/k8s/cluster.sh`, `testlab/k8s/seed/*.yaml`, `testlab/k8s/README.md`
@@ -47,7 +47,7 @@
 - [ ] **Step 4:** Verifikasi: `./testlab/lab.sh k8s-up && ./testlab/lab.sh k8s-status` → server versi tampil, 3 node Ready, `load` 500 pod Running, `shop/crasher` CrashLoopBackOff, `limited` → list pods OK & list namespaces Forbidden, `via-bastion` → versi tampil. `git check-ignore testlab/kube/config` → diabaikan.
 - [ ] **Step 5:** Siapkan commit (`git add testlab .gitignore`).
 
-### Tugas 2: Kubeconfig — penemuan dan parsing
+### Task 2: Kubeconfig — penemuan dan parsing
 
 **Files:**
 - Create: `lib/src/kube/kubeconfig.dart`
@@ -71,7 +71,7 @@
 - [ ] **Step 4:** Tes → PASS; `flutter analyze` bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 3: Environment shell login & kredensial plugin `exec`
+### Task 3: Environment shell login & kredensial plugin `exec`
 
 **Files:**
 - Create: `lib/src/kube/shell_env.dart`, `lib/src/kube/kube_credentials.dart`
@@ -92,7 +92,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 4: Transport — TLS, proxy, dan terowongan SSH
+### Task 4: Transport — TLS, proxy, dan terowongan SSH
 
 **Files:**
 - Create: `lib/src/kube/kube_transport.dart`, `lib/src/kube/socks5.dart`
@@ -113,7 +113,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 5: KubeClient — permintaan, discovery, galat
+### Task 5: KubeClient — permintaan, discovery, galat
 
 **Files:**
 - Create: `lib/src/kube/kube_client.dart`, `lib/src/kube/kube_errors.dart`, `test/support/fake_kube_api.dart`
@@ -135,7 +135,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 6: LIST bertahap, WATCH, dan ResourceStore
+### Task 6: LIST bertahap, WATCH, dan ResourceStore
 
 **Files:**
 - Create: `lib/src/kube/resource_store.dart`
@@ -155,7 +155,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 7: Pengaturan cluster, tingkat perlindungan, dan tabel akses
+### Task 7: Pengaturan cluster, tingkat perlindungan, dan tabel akses
 
 **Files:**
 - Create: `lib/src/kube/cluster_settings.dart`, `lib/src/kube/protection.dart`
@@ -178,7 +178,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 8: Sesi cluster — koneksi & deteksi namespace
+### Task 8: Sesi cluster — koneksi & deteksi namespace
 
 **Files:**
 - Create: `lib/src/kube/cluster_session.dart`
@@ -196,7 +196,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 9: Katalog tipe & kolom tabel
+### Task 9: Katalog tipe & kolom tabel
 
 **Files:**
 - Create: `lib/src/kube/resource_catalog.dart`, `lib/src/kube/resource_columns.dart`
@@ -218,7 +218,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 10: Tampilan YAML & penyamaran Secret
+### Task 10: Tampilan YAML & penyamaran Secret
 
 **Files:**
 - Create: `lib/src/kube/kube_yaml.dart`
@@ -236,7 +236,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 11: Beranda — daftar cluster Kubernetes
+### Task 11: Beranda — daftar cluster Kubernetes
 
 **Files:**
 - Create: `lib/src/features/kube/kube_home.dart`, `lib/src/features/kube/cluster_settings_dialog.dart`
@@ -253,7 +253,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 12: Tab cluster — navigasi, namespace, tabel langsung
+### Task 12: Tab cluster — navigasi, namespace, tabel langsung
 
 **Files:**
 - Create: `lib/src/features/kube/cluster_tab.dart`, `lib/src/features/kube/cluster_view.dart`, `lib/src/features/kube/resource_table.dart`, `lib/src/features/kube/namespace_picker.dart`, `lib/src/features/kube/protection_banner.dart`
@@ -270,7 +270,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 13: Panel detail resource
+### Task 13: Panel detail resource
 
 **Files:**
 - Create: `lib/src/features/kube/resource_detail.dart`, `lib/src/kube/relations.dart`
@@ -289,7 +289,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 14: Ringkasan cluster
+### Task 14: Ringkasan cluster
 
 **Files:**
 - Create: `lib/src/features/kube/cluster_overview.dart`, `lib/src/kube/overview.dart`
@@ -305,7 +305,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 15: Palet, mode hanya-baca global, pengaturan
+### Task 15: Palet, mode hanya-baca global, pengaturan
 
 **Files:**
 - Modify: `lib/src/features/workspace/workspace_screen.dart` (perintah palet "Buka cluster: <konteks>"; sakelar mode hanya-baca global di bilah atas — ikon gembok dengan tooltip, aktif = pita kuning "Mode hanya-baca" di bilah atas), `lib/src/features/settings/settings_panel.dart` (bagian "Kubernetes": berkas kubeconfig tambahan, mode hanya-baca global)
@@ -320,7 +320,7 @@
 - [ ] **Step 4:** Tes → PASS; analyze bersih.
 - [ ] **Step 5:** Siapkan commit.
 
-### Tugas 16: Integrasi ke lab, tinjauan visual, dokumentasi
+### Task 16: Integrasi ke lab, tinjauan visual, dokumentasi
 
 **Files:**
 - Create: `test/support/kube_lab.dart`, `test/kube/lab_integration_test.dart`
