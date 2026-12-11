@@ -267,6 +267,36 @@ class FakeKubeApi {
   /// Semua permintaan dengan path berawalan [pathPrefix] dijawab 403.
   void forbid(String pathPrefix) => _forbidden.add(pathPrefix);
 
+  final _overrides =
+      <
+        String,
+        ({
+          Object body,
+          int status,
+          String contentType,
+          Map<String, String> headers,
+        })
+      >{};
+
+  /// Jawaban tetap untuk [path] persis (semua metode): [body] berupa
+  /// `String` dikirim apa adanya, selain itu di-encode JSON. Untuk menguji
+  /// balasan aneh (HTML proxy/WAF, pengalihan SSO, JSON salah bentuk).
+  void override(
+    String path,
+    Object body, {
+    int status = 200,
+    String contentType = 'application/json',
+    Map<String, String> headers = const {},
+  }) => _overrides[path] = (
+    body: body,
+    status: status,
+    contentType: contentType,
+    headers: headers,
+  );
+
+  /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
+  bool breakAggregatedApis = false;
+
   // --- Status ------------------------------------------------------------
 
   final _types = <KubeResourceType>[];
@@ -355,6 +385,16 @@ class FakeKubeApi {
         return;
       }
       final path = req.uri.path;
+      final o = _overrides[path];
+      if (o != null) {
+        res.statusCode = o.status;
+        o.headers.forEach(res.headers.set);
+        res.headers.set(HttpHeaders.contentTypeHeader, o.contentType);
+        final b = o.body;
+        res.write(b is String ? b : jsonEncode(b));
+        await res.close();
+        return;
+      }
       if (_forbidden.any(path.startsWith)) {
         await _forbid(req);
         return;
@@ -432,7 +472,7 @@ class FakeKubeApi {
       'POST' => 'create',
       'PUT' => 'update',
       'PATCH' => 'patch',
-      'DELETE' => 'delete',
+      'DELETE' => p?.name == null ? 'deletecollection' : 'delete',
       _ => req.method.toLowerCase(),
     };
     final plural = p?.type.plural ?? '';
@@ -579,7 +619,9 @@ class FakeKubeApi {
       return true;
     }
     if (path == '/apis') {
-      if (wantsAggregated) {
+      if (wantsAggregated && breakAggregatedApis) {
+        await _status(req.response, 503, 'ServiceUnavailable', 'rusak (tes)');
+      } else if (wantsAggregated) {
         await _json(req.response, contentType: _aggregatedType, {
           'kind': 'APIGroupDiscoveryList',
           'apiVersion': 'apidiscovery.k8s.io/v2',
@@ -699,16 +741,39 @@ class FakeKubeApi {
     return _status(res, 410, 'Expired', 'too old resource version: 1 ($_rv)');
   }
 
+  final _snapshots = <int, ({List<Map<String, dynamic>> items, String rv})>{};
+  int _snapshotSeq = 0;
+
+  int _snapshot(String? cont, List<Map<String, dynamic>> items, String rv) {
+    if (cont != null && cont.isNotEmpty) {
+      return int.parse(utf8.decode(base64.decode(cont)).split(':')[0]);
+    }
+    final id = ++_snapshotSeq;
+    _snapshots[id] = (items: items, rv: rv);
+    return id;
+  }
+
   Future<void> _list(HttpRequest req, KubeResourceType type, String? ns) async {
     final q = req.uri.queryParameters;
     final cont = q['continue'];
     if (expireResourceVersion && cont != null && cont.isNotEmpty) {
       return _expired(req.response);
     }
-    final all = _matching(type, ns).toList();
+    // Seperti API server asli: halaman lanjutan dibaca dari snapshot yang
+    // sama (resourceVersion sama), tidak terpengaruh perubahan di antaranya.
+    List<Map<String, dynamic>> all;
+    String rv;
     var offset = 0;
     if (cont != null && cont.isNotEmpty) {
-      offset = int.tryParse(utf8.decode(base64.decode(cont))) ?? 0;
+      final parts = utf8.decode(base64.decode(cont)).split(':');
+      final snap = _snapshots[int.parse(parts[0])];
+      if (snap == null) return _expired(req.response);
+      all = snap.items;
+      rv = snap.rv;
+      offset = int.parse(parts[1]);
+    } else {
+      all = _matching(type, ns).toList();
+      rv = resourceVersion;
     }
     final limit = int.tryParse(q['limit'] ?? '') ?? 0;
     final end = limit > 0 && offset + limit < all.length
@@ -720,8 +785,11 @@ class FakeKubeApi {
         'kind': '${type.kind}List',
         'apiVersion': type.apiVersion,
         'metadata': {
-          'resourceVersion': resourceVersion,
-          if (more) 'continue': base64.encode(utf8.encode('$end')),
+          'resourceVersion': rv,
+          if (more)
+            'continue': base64.encode(
+              utf8.encode('${_snapshot(cont, all, rv)}:$end'),
+            ),
           if (more) 'remainingItemCount': all.length - end,
         },
         'items': all.sublist(offset.clamp(0, all.length), end),

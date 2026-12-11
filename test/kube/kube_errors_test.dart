@@ -70,11 +70,15 @@ void main() {
       expect(f.hint, contains('tls-server-name'));
     });
 
-    test('KubeTransportException dipetakan sesuai isinya', () {
-      final tls = describeKubeError(
-        KubeTransportException(
-          'Sertifikat TLS proxy p:3128 tidak bisa diverifikasi.',
-        ),
+    test('KubeTransportException dipetakan dari kind, bukan teks', () {
+      KubeFailure f(String msg, KubeTransportErrorKind kind, {String? hint}) =>
+          describeKubeError(
+            KubeTransportException(msg, hint: hint, kind: kind),
+          );
+
+      final tls = f(
+        'Sertifikat TLS proxy p:3128 tidak bisa diverifikasi.',
+        KubeTransportErrorKind.tls,
       );
       expect(tls.kind, KubeFailureKind.tls);
       expect(
@@ -82,19 +86,96 @@ void main() {
         'Sertifikat TLS proxy p:3128 tidak bisa diverifikasi.',
       );
 
-      final down = describeKubeError(
-        KubeTransportException(
-          'Tidak bisa tersambung ke proxy p:3128 (refused).',
-          hint: 'Periksa alamat proxy.',
-        ),
+      final down = f(
+        'Tidak bisa tersambung ke proxy p:3128 (refused).',
+        KubeTransportErrorKind.unreachable,
+        hint: 'Periksa alamat proxy.',
       );
       expect(down.kind, KubeFailureKind.unreachable);
       expect(down.hint, 'Periksa alamat proxy.');
 
-      final cfg = describeKubeError(
-        KubeTransportException('Skema proxy "ftp" tidak didukung.'),
+      // Jabat tangan TLS proxy yang macet = tak terjangkau, bukan TLS.
+      expect(
+        f(
+          'Proxy p tidak menyelesaikan jabat tangan TLS dalam 15 detik.',
+          KubeTransportErrorKind.unreachable,
+        ).kind,
+        KubeFailureKind.unreachable,
       );
-      expect(cfg.kind, KubeFailureKind.other);
+      // Nama buatan pengguna (mis. cluster "tls-sertifikat") tidak mengubah
+      // jenisnya.
+      expect(
+        f(
+          'Berkas CA cluster "tls-sertifikat-proxy" tidak bisa dibaca.',
+          KubeTransportErrorKind.config,
+        ).kind,
+        KubeFailureKind.other,
+      );
+      expect(
+        f(
+          'Skema proxy "ftp" tidak didukung.',
+          KubeTransportErrorKind.config,
+        ).kind,
+        KubeFailureKind.other,
+      );
+      final pa = f(
+        'Proxy p:3128 meminta autentikasi (HTTP 407).',
+        KubeTransportErrorKind.proxyAuth,
+        hint: 'Tambahkan user:pass ke URL proxy.',
+      );
+      expect(pa.kind, KubeFailureKind.auth);
+      expect(pa.hint, 'Tambahkan user:pass ke URL proxy.');
+    });
+
+    test('403 bukan Status (HTML proxy/WAF) → tanpa hint RBAC, tanpa HTML', () {
+      final f = describeKubeError(
+        KubeApiException(
+          403,
+          text: '<html><body><h1>Access denied by WAF</h1></body></html>',
+        ),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.forbidden);
+      expect(f.full, isNot(contains('<')));
+      expect(f.full, isNot(contains('RBAC')));
+      expect(f.hint, contains('proxy'));
+    });
+
+    test('5xx berbody HTML → pesan tanpa HTML', () {
+      final f = describeKubeError(
+        KubeApiException(502, text: '<!DOCTYPE html><html>Bad gateway</html>'),
+      );
+      expect(f.kind, KubeFailureKind.server);
+      expect(f.full, isNot(contains('<')));
+    });
+
+    test('3xx (pengalihan ke SSO) → pesan sendiri, hanya host', () {
+      final f = describeKubeError(
+        KubeApiException(
+          302,
+          location: 'https://sso.acme.io/login?state=RAHASIA',
+        ),
+        context: _ctx,
+      );
+      expect(f.kind, KubeFailureKind.auth);
+      expect(f.status, 302);
+      expect(f.message, contains('sso.acme.io'));
+      expect(f.full, isNot(contains('RAHASIA')));
+      expect(f.message, contains('login'));
+    });
+
+    test('TypeError (JSON tak sesuai bentuk) → other yang terbaca', () {
+      Object? err;
+      try {
+        // ignore: unused_local_variable
+        final s = (<String, dynamic>{'a': 1})['a'] as String;
+      } catch (e) {
+        err = e;
+      }
+      final f = describeKubeError(err!, context: _ctx);
+      expect(f.kind, KubeFailureKind.other);
+      expect(f.message, contains('format'));
+      expect(f.message, isNot(contains('subtype')));
     });
 
     test('KubeAuthException → auth dengan hint aslinya', () {

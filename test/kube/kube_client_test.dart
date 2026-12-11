@@ -23,6 +23,37 @@ Map<String, dynamic> _pod(String ns, String name) => {
   'status': {'phase': 'Running'},
 };
 
+/// Provider exec palsu: tiap jalan menghasilkan `tok-<n>`.
+({KubeCredentialProvider creds, int Function() runs}) _rotatingExec({
+  Duration delay = Duration.zero,
+}) {
+  var runs = 0;
+  final creds = KubeCredentialProvider(
+    _execUser,
+    env: () async => {},
+    run: (exe, args, {environment}) async {
+      runs++;
+      final n = runs;
+      if (delay > Duration.zero) await Future<void>.delayed(delay);
+      return ProcessResult(
+        1,
+        0,
+        jsonEncode({
+          'kind': 'ExecCredential',
+          'status': {'token': 'tok-$n'},
+        }),
+        '',
+      );
+    },
+  );
+  return (creds: creds, runs: () => runs);
+}
+
+const _execUser = KubeUser(
+  name: 'u',
+  exec: KubeExecConfig(command: 'fake-login'),
+);
+
 void main() {
   late FakeKubeApi api;
   final clients = <KubeClient>[];
@@ -31,12 +62,18 @@ void main() {
     KubeUser user = const KubeUser(name: 'u', token: 'tok-1'),
     KubeCredentialProvider? credentials,
     Uri? server,
+    RawDialer? dial,
+    Duration requestTimeout = const Duration(seconds: 30),
   }) {
     final ctx = _context(server ?? api.url, user);
     final c = KubeClient(
       context: ctx,
-      transport: KubeTransport(cluster: ctx.cluster, dial: directDialer()),
+      transport: KubeTransport(
+        cluster: ctx.cluster,
+        dial: dial ?? directDialer(),
+      ),
       credentials: credentials ?? KubeCredentialProvider(user),
+      requestTimeout: requestTimeout,
     );
     clients.add(c);
     return c;
@@ -226,6 +263,161 @@ void main() {
     );
 
     test(
+      'POST diulang utuh setelah 401 (can() dengan token berganti)',
+      () async {
+        final e = _rotatingExec();
+        api.requiredToken = 'tok-2';
+        final c = client(user: _execUser, credentials: e.creds);
+        expect(await c.can('get', FakeKubeApi.pods, namespace: 'a'), isTrue);
+        expect(e.runs(), 2);
+        expect(api.accessReviews.single['verb'], 'get');
+        expect(api.authorizations, ['Bearer tok-1', 'Bearer tok-2']);
+      },
+    );
+
+    test('401 paralel → plugin login hanya dijalankan ulang sekali', () async {
+      final e = _rotatingExec(delay: const Duration(milliseconds: 30));
+      api.requiredToken = 'tok-2';
+      api.latency = const Duration(milliseconds: 20);
+      final c = client(user: _execUser, credentials: e.creds);
+      final results = await Future.wait([
+        for (var i = 0; i < 5; i++) c.getJson('/api/v1/namespaces'),
+      ]);
+      expect(results, hasLength(5));
+      expect(e.runs(), 2);
+    });
+
+    test('kredensial lambat tidak memakan batas waktu permintaan', () async {
+      final e = _rotatingExec(delay: const Duration(milliseconds: 300));
+      final c = client(
+        user: _execUser,
+        credentials: e.creds,
+        requestTimeout: const Duration(milliseconds: 150),
+      );
+      expect((await c.version()).major, 1);
+    });
+
+    test(
+      'timeout saat dial → tidak ada permintaan terkirim sesudahnya',
+      () async {
+        final c = client(
+          requestTimeout: const Duration(milliseconds: 100),
+          dial: (host, port) async {
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+            return Socket.connect(host, port);
+          },
+        );
+        await expectLater(
+          c.version(),
+          throwsA(
+            isA<KubeFailure>()
+                .having((f) => f.kind, 'kind', KubeFailureKind.unreachable)
+                .having((f) => f.message, 'message', contains('merespons')),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(api.requestCount('/version'), 0);
+      },
+    );
+
+    test(
+      'timeout menunggu respons → koneksi diputus, 401 telat diabaikan',
+      () async {
+        final e = _rotatingExec();
+        api.requiredToken = 'tok-9';
+        api.latency = const Duration(milliseconds: 300);
+        final c = client(
+          user: _execUser,
+          credentials: e.creds,
+          requestTimeout: const Duration(milliseconds: 100),
+        );
+        await expectLater(
+          c.version(),
+          throwsA(
+            isA<KubeFailure>().having(
+              (f) => f.kind,
+              'kind',
+              KubeFailureKind.unreachable,
+            ),
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        // Tidak ada invalidate/ulang setelah batas waktu lewat.
+        expect(e.runs(), 1);
+        expect(api.requestCount('/version'), 1);
+        // Klien tetap bisa dipakai.
+        api
+          ..latency = Duration.zero
+          ..requiredToken = null;
+        expect((await c.version()).major, 1);
+      },
+    );
+
+    test(
+      'version()/discover() berbentuk aneh → KubeFailure, bukan TypeError',
+      () async {
+        api.override('/version', {'major': 1, 'gitVersion': 5});
+        await expectLater(
+          client().version(),
+          throwsA(
+            isA<KubeFailure>().having(
+              (f) => f.kind,
+              'kind',
+              KubeFailureKind.other,
+            ),
+          ),
+        );
+        api
+          ..aggregatedDiscovery = false
+          ..override('/apis', {'kind': 'APIGroupList', 'groups': 'x'});
+        await expectLater(client().discover(), throwsA(isA<KubeFailure>()));
+      },
+    );
+
+    test('aggregated /apis gagal → jatuh ke discovery per-group', () async {
+      api.breakAggregatedApis = true;
+      final d = await client().discover();
+      expect(d.byPlural('apps', 'deployments'), isNotNull);
+      expect(api.requestCount('/apis/apps/v1'), 1);
+    });
+
+    test('403 HTML dari proxy → tanpa HTML, tanpa hint RBAC', () async {
+      api.override(
+        '/api/v1/namespaces',
+        '<html><body>Blocked by WAF</body></html>',
+        status: 403,
+        contentType: 'text/html',
+      );
+      await expectLater(
+        client().getJson('/api/v1/namespaces'),
+        throwsA(
+          isA<KubeFailure>()
+              .having((f) => f.kind, 'kind', KubeFailureKind.forbidden)
+              .having((f) => f.full, 'full', isNot(contains('<')))
+              .having((f) => f.full, 'full', isNot(contains('RBAC'))),
+        ),
+      );
+    });
+
+    test('302 ke SSO → tidak diikuti, pesan login', () async {
+      api.override(
+        '/version',
+        '',
+        status: 302,
+        headers: {'location': 'https://sso.acme.io/auth?state=xyz'},
+      );
+      await expectLater(
+        client().version(),
+        throwsA(
+          isA<KubeFailure>()
+              .having((f) => f.status, 'status', 302)
+              .having((f) => f.message, 'message', contains('sso.acme.io')),
+        ),
+      );
+      expect(api.requestCount('/auth'), 0);
+    });
+
+    test(
       '403 → KubeFailure forbidden dengan verb/resource/namespace',
       () async {
         api.forbid('/api/v1/namespaces/team-a/secrets');
@@ -317,6 +509,52 @@ void main() {
 
       final ns = await c.getJson('/api/v1/namespaces/b/pods');
       expect(ns['items'], hasLength(600));
+    });
+
+    test(
+      'continue = snapshot stabil; semua halaman satu resourceVersion',
+      () async {
+        api.addObjects(FakeKubeApi.pods, [
+          for (var i = 0; i < 5; i++) _pod('a', 'p$i'),
+        ]);
+        final c = client();
+        final p1 = await c.getJson('/api/v1/pods', query: {'limit': '2'});
+        // Perubahan di antara halaman tidak menggeser snapshot.
+        api.emit(FakeKubeApi.pods, _pod('a', 'p0'), event: 'DELETED');
+        api.emit(FakeKubeApi.pods, _pod('a', 'p9'));
+        final names = [
+          for (final p in p1['items'] as List) p['metadata']['name'],
+        ];
+        final rvs = {p1['metadata']['resourceVersion']};
+        var cont = p1['metadata']['continue'] as String?;
+        while (cont != null) {
+          final p = await c.getJson(
+            '/api/v1/pods',
+            query: {'limit': '2', 'continue': cont},
+          );
+          names.addAll([
+            for (final o in p['items'] as List) o['metadata']['name'],
+          ]);
+          rvs.add(p['metadata']['resourceVersion']);
+          cont = p['metadata']['continue'] as String?;
+        }
+        expect(names, ['p0', 'p1', 'p2', 'p3', 'p4']);
+        expect(rvs, hasLength(1));
+        expect(rvs.single, isNot(api.resourceVersion));
+      },
+    );
+
+    test('DELETE koleksi terlarang → deletecollection', () async {
+      api.forbid('/api/v1/namespaces/a/pods');
+      final http = HttpClient();
+      addTearDown(() => http.close(force: true));
+      final req = await http.deleteUrl(
+        api.url.replace(path: '/api/v1/namespaces/a/pods'),
+      );
+      final res = await req.close();
+      expect(res.statusCode, 403);
+      final body = jsonDecode(await res.transform(utf8.decoder).join());
+      expect(body['message'], contains('cannot deletecollection'));
     });
 
     test('expireResourceVersion → 410 sekali', () async {

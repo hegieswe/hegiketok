@@ -146,8 +146,15 @@ class KubeClient {
   final KubeTransport transport;
   final KubeCredentialProvider credentials;
 
-  /// Batas waktu satu permintaan biasa (bukan watch/stream).
+  /// Batas waktu satu permintaan biasa (bukan watch/stream). Tidak termasuk
+  /// waktu memperoleh kredensial (plugin exec punya batasnya sendiri).
   final Duration requestTimeout;
+
+  /// Batas waktu per group-version saat discovery jalur lama.
+  static const groupDiscoveryTimeout = Duration(seconds: 10);
+
+  /// Batas waktu memperoleh kredensial (plugin exec 120 dtk + cadangan).
+  static const credentialTimeout = Duration(seconds: 130);
 
   /// Kredensial terakhir yang sudah di-invalidate karena 401, agar beberapa
   /// permintaan paralel yang sama-sama kena 401 tidak memicu login berulang.
@@ -161,7 +168,7 @@ class KubeClient {
     Map<String, String>? query,
   }) => _json('GET', path, query: query);
 
-  Future<KubeVersion> version() async {
+  Future<KubeVersion> version() => _parsing(() async {
     final j = await _json('GET', '/version');
     final git = (j['gitVersion'] as String?) ?? '';
     int num(Object? v) =>
@@ -177,16 +184,34 @@ class KubeClient {
       }
     }
     return KubeVersion(gitVersion: git, major: major, minor: minor);
+  });
+
+  /// Jalankan [f]; galat bentuk JSON (TypeError dsb.) menjadi [KubeFailure].
+  Future<T> _parsing<T>(Future<T> Function() f) async {
+    try {
+      return await f();
+    } on KubeFailure {
+      rethrow;
+    } catch (e) {
+      throw describeKubeError(e, context: context);
+    }
   }
 
-  Future<KubeDiscovery> discover() async {
+  Future<KubeDiscovery> discover() => _parsing(() async {
     final core = await _json('GET', '/api', accept: _aggregatedAccept);
     if (core['kind'] == 'APIGroupDiscoveryList') {
-      final groups = await _json('GET', '/apis', accept: _aggregatedAccept);
-      if (groups['kind'] == 'APIGroupDiscoveryList') {
+      Map<String, dynamic>? groups;
+      try {
+        groups = await _json('GET', '/apis', accept: _aggregatedAccept);
+      } on KubeFailure catch (e) {
+        // Mis. proxy yang tersandung header Accept aggregated: coba jalur
+        // lama. Kredensial yang ditolak tetap dilempar.
+        if (e.kind == KubeFailureKind.auth) rethrow;
+      }
+      if (groups?['kind'] == 'APIGroupDiscoveryList') {
         final types = <KubeResourceType>[];
         final names = <String>{};
-        for (final list in [core, groups]) {
+        for (final list in [core, groups!]) {
           for (final g in (list['items'] as List? ?? const [])) {
             _parseAggregated(g as Map<String, dynamic>, types, names);
           }
@@ -195,7 +220,7 @@ class KubeClient {
       }
     }
     return _discoverLegacy();
-  }
+  });
 
   void _parseAggregated(
     Map<String, dynamic> g,
@@ -244,7 +269,11 @@ class KubeClient {
     final unavailable = <String>[];
     final lists = await Future.wait([
       for (final (g, v) in preferred)
-        _json('GET', '/apis/$g/$v').then<Map<String, dynamic>?>(
+        _json(
+          'GET',
+          '/apis/$g/$v',
+          timeout: groupDiscoveryTimeout,
+        ).then<Map<String, dynamic>?>(
           (j) => j,
           onError: (Object e) {
             // API agregasi yang mati (mis. metrics-server) tidak boleh
@@ -323,30 +352,28 @@ class KubeClient {
     Map<String, String>? query,
     List<int>? body,
     String accept = 'application/json',
+    Duration? timeout,
   }) async {
-    final open = <HttpClientRequest>[];
+    _Deadline? deadline;
     try {
-      final res = await _send(
+      final (res, d) = await _send(
         method,
         path,
         query: query,
         body: body,
         accept: accept,
-        track: open.add,
-      ).timeout(requestTimeout);
-      final bytes = await _readAll(res).timeout(requestTimeout);
+        timeout: timeout ?? requestTimeout,
+      );
+      deadline = d;
+      final bytes = await d.guard(_readAll(res));
+      d.cancel();
       final j = await decodeKubeJson(bytes);
       if (j is! Map<String, dynamic>) {
         throw const FormatException('bukan objek JSON');
       }
       return j;
     } catch (e) {
-      // Batas waktu habis: putuskan permintaan yang masih menggantung.
-      if (e is TimeoutException) {
-        for (final r in open) {
-          r.abort(e);
-        }
-      }
+      deadline?.cancel();
       throw describeKubeError(e, context: context);
     }
   }
@@ -363,37 +390,52 @@ class KubeClient {
     );
   }
 
+  /// Kredensial dengan batas waktunya sendiri — di luar batas waktu
+  /// permintaan, agar login lewat browser tidak dianggap "server diam".
+  Future<KubeCredential> _credential() => credentials.get().timeout(
+    credentialTimeout,
+    onTimeout: () => throw KubeAuthException(
+      'Plugin login tidak selesai dalam '
+      '${credentialTimeout.inSeconds} detik.',
+      hint: 'Selesaikan login (mis. di browser), lalu coba lagi.',
+    ),
+  );
+
   /// Kirim permintaan; 401 → invalidate kredensial lalu ulang sekali.
   /// Status non-2xx dilempar sebagai [KubeApiException] (body sudah dibaca).
-  Future<HttpClientResponse> _send(
+  ///
+  /// Setiap percobaan punya [_Deadline] sendiri (dimulai SETELAH kredensial
+  /// didapat). Bila waktunya habis, permintaan diputus dan semua kelanjutan
+  /// yang datang terlambat (koneksi, respons, 401) diabaikan/diputus — tidak
+  /// ada yang terkirim atau diulang setelah batas waktu. Pemanggil memakai
+  /// deadline yang dikembalikan untuk membaca body (stream boleh tidak).
+  Future<(HttpClientResponse, _Deadline)> _send(
     String method,
     String path, {
     Map<String, String>? query,
     List<int>? body,
     String accept = 'application/json',
     String contentType = 'application/json',
-    void Function(HttpClientRequest)? track,
+    required Duration timeout,
   }) async {
     final uri = _uri(path, query);
     for (var attempt = 0; ; attempt++) {
-      final cred = await credentials.get();
-      final req = await _http.openUrl(method, uri);
-      track?.call(req);
-      req.followRedirects = false;
-      req.headers.set(HttpHeaders.acceptHeader, accept);
-      req.headers.set(HttpHeaders.userAgentHeader, 'HegiKetok');
-      final token = cred.token;
-      if (token != null && token.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      final cred = await _credential();
+      final d = _Deadline(timeout);
+      final HttpClientResponse res;
+      try {
+        res = await d.guard(
+          _attempt(d, method, uri, cred, accept, body, contentType),
+        );
+      } catch (_) {
+        d.cancel();
+        rethrow;
       }
-      if (body != null) {
-        req.headers.set(HttpHeaders.contentTypeHeader, contentType);
-        req.contentLength = body.length;
-        req.add(body);
-      }
-      final res = await req.close();
       if (res.statusCode == 401 && attempt == 0) {
-        await res.drain<void>().catchError((_) {});
+        await d.guard(res.drain<void>()).catchError((_) {});
+        d.cancel();
+        // Batas waktu habis saat membuang body 401: jangan login ulang.
+        if (d.expired) throw d.error;
         if (!identical(cred, _rejected)) {
           _rejected = cred;
           credentials.invalidate();
@@ -401,19 +443,50 @@ class KubeClient {
         continue;
       }
       if (res.statusCode < 200 || res.statusCode > 299) {
-        throw await _apiError(res, _requestInfo(method, path, query));
+        final err = await _apiError(res, d, _requestInfo(method, path, query));
+        d.cancel();
+        throw err;
       }
-      return res;
+      return (res, d);
     }
+  }
+
+  Future<HttpClientResponse> _attempt(
+    _Deadline d,
+    String method,
+    Uri uri,
+    KubeCredential cred,
+    String accept,
+    List<int>? body,
+    String contentType,
+  ) async {
+    final req = await _http.openUrl(method, uri);
+    if (!d.attach(req)) throw d.error;
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.acceptHeader, accept);
+    req.headers.set(HttpHeaders.userAgentHeader, 'HegiKetok');
+    final token = cred.token;
+    if (token != null && token.isNotEmpty) {
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+    }
+    if (body != null) {
+      req.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      req.contentLength = body.length;
+      req.add(body);
+    }
+    final res = await req.close();
+    if (d.expired) throw d.error;
+    return res;
   }
 
   Future<KubeApiException> _apiError(
     HttpClientResponse res,
+    _Deadline d,
     KubeRequestInfo info,
   ) async {
     List<int> bytes;
     try {
-      bytes = await _readAll(res).timeout(requestTimeout);
+      bytes = await d.guard(_readAll(res));
     } catch (_) {
       bytes = const [];
     }
@@ -434,6 +507,7 @@ class KubeClient {
       status: status,
       text: text,
       request: info,
+      location: res.headers.value(HttpHeaders.locationHeader),
     );
   }
 
@@ -444,6 +518,72 @@ class KubeClient {
     }
     return b.takeBytes();
   }
+}
+
+/// Batas waktu satu percobaan permintaan. Saat habis: permintaan yang
+/// terpasang di-abort, dan permintaan yang baru terbuka sesudahnya langsung
+/// di-abort ([attach] → false) sehingga tidak ada yang terkirim terlambat.
+class _Deadline {
+  _Deadline(this.limit) {
+    _timer = Timer(limit, _expire);
+  }
+
+  final Duration limit;
+  late final Timer _timer;
+  HttpClientRequest? _req;
+  final _waiters = <void Function()>{};
+  bool expired = false;
+
+  TimeoutException get error =>
+      TimeoutException('Permintaan melewati batas waktu', limit);
+
+  void _expire() {
+    expired = true;
+    _req?.abort(error);
+    for (final w in List.of(_waiters)) {
+      w();
+    }
+    _waiters.clear();
+  }
+
+  /// Pasang [req]; false (dan langsung di-abort) bila waktu sudah habis.
+  bool attach(HttpClientRequest req) {
+    if (expired) {
+      req.abort(error);
+      return false;
+    }
+    _req = req;
+    return true;
+  }
+
+  /// Tunggu [f] paling lama sampai batas waktu, lalu [TimeoutException].
+  /// Kelanjutan [f] yang terlambat dibereskan lewat [expired]/abort.
+  Future<T> guard<T>(Future<T> f) {
+    if (expired) {
+      f.ignore();
+      return Future.error(error);
+    }
+    final c = Completer<T>();
+    void fire() {
+      if (!c.isCompleted) c.completeError(error);
+    }
+
+    _waiters.add(fire);
+    f.then(
+      (v) {
+        _waiters.remove(fire);
+        if (!c.isCompleted) c.complete(v);
+      },
+      onError: (Object e, StackTrace st) {
+        _waiters.remove(fire);
+        if (!c.isCompleted) c.completeError(e, st);
+      },
+    );
+    return c.future;
+  }
+
+  /// Selesai (atau diserahkan ke pengelola stream): hentikan pengatur waktu.
+  void cancel() => _timer.cancel();
 }
 
 /// Turunkan verb RBAC + resource/namespace/nama dari permintaan, untuk pesan

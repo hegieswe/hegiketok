@@ -83,7 +83,13 @@ class KubeRequestInfo {
 
 /// Respons HTTP non-2xx dari API server.
 class KubeApiException implements Exception {
-  KubeApiException(this.statusCode, {this.status, this.text, this.request});
+  KubeApiException(
+    this.statusCode, {
+    this.status,
+    this.text,
+    this.request,
+    this.location,
+  });
 
   final int statusCode;
 
@@ -95,8 +101,25 @@ class KubeApiException implements Exception {
 
   final KubeRequestInfo? request;
 
+  /// Header `Location` untuk respons 3xx (hanya host-nya yang ditampilkan).
+  final String? location;
+
   String? get reason => status?['reason'] as String?;
-  String? get serverMessage => status?['message'] as String? ?? text;
+
+  /// true bila body tampak seperti halaman HTML (proxy, WAF, gerbang SSO).
+  bool get isHtml {
+    final t = text?.trimLeft().toLowerCase();
+    return t != null && t.startsWith('<');
+  }
+
+  /// Pesan dari server: pesan `Status`, atau teks polos (bukan HTML).
+  String? get serverMessage {
+    final m = status?['message'];
+    if (m is String) return m;
+    if (isHtml) return null;
+    final t = text?.trim();
+    return t == null || t.isEmpty ? null : t;
+  }
 
   @override
   String toString() =>
@@ -177,6 +200,14 @@ KubeFailure describeKubeError(Object error, {KubeContext? context}) {
     );
   }
 
+  if (error is TypeError) {
+    return KubeFailure(
+      KubeFailureKind.other,
+      'Balasan $where tidak sesuai format yang dikenali.',
+      hint: 'Pastikan alamat server di kubeconfig benar-benar API Kubernetes.',
+    );
+  }
+
   if (error is FormatException) {
     return KubeFailure(
       KubeFailureKind.other,
@@ -192,25 +223,12 @@ KubeFailure describeKubeError(Object error, {KubeContext? context}) {
 }
 
 KubeFailure _fromTransport(KubeTransportException e) {
-  final t = e.message.toLowerCase();
-  final KubeFailureKind kind;
-  if (t.contains('tls') || t.contains('sertifikat')) {
-    kind = KubeFailureKind.tls;
-  } else if (t.contains('tidak didukung') ||
-      t.contains('tidak valid') ||
-      t.contains('tidak bisa dibaca')) {
-    // Masalah konfigurasi (skema/alamat proxy), bukan jaringan.
-    kind = KubeFailureKind.other;
-  } else if (t.contains('tersambung') ||
-      t.contains('proxy') ||
-      t.contains('bastion') ||
-      t.contains('terowongan') ||
-      t.contains('kanal') ||
-      t.contains('koneksi')) {
-    kind = KubeFailureKind.unreachable;
-  } else {
-    kind = KubeFailureKind.other;
-  }
+  final kind = switch (e.kind) {
+    KubeTransportErrorKind.unreachable => KubeFailureKind.unreachable,
+    KubeTransportErrorKind.tls => KubeFailureKind.tls,
+    KubeTransportErrorKind.proxyAuth => KubeFailureKind.auth,
+    KubeTransportErrorKind.config => KubeFailureKind.other,
+  };
   return KubeFailure(kind, e.message, hint: e.hint);
 }
 
@@ -239,6 +257,23 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
       ? 'di tingkat cluster'
       : 'di namespace "$namespace"';
 
+  if (code >= 300 && code < 400) {
+    final to = Uri.tryParse(e.location ?? '')?.host;
+    return KubeFailure(
+      KubeFailureKind.auth,
+      to == null || to.isEmpty
+          ? 'API server mengalihkan permintaan (HTTP $code) — biasanya ke '
+                'halaman login SSO.'
+          : 'API server mengalihkan permintaan ke $to (HTTP $code) — '
+                'biasanya halaman login SSO.',
+      hint:
+          'Alamat server di kubeconfig mungkin menunjuk ke gerbang login web, '
+          'bukan API Kubernetes. Pakai alamat API yang benar atau login lewat '
+          'plugin `exec`.',
+      status: code,
+    );
+  }
+
   switch (code) {
     case 401:
       final clusterName = context?.cluster.name;
@@ -258,6 +293,17 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
         status: code,
       );
     case 403:
+      if (e.status == null) {
+        // Bukan Status Kubernetes: ditolak proxy/WAF di depan API server.
+        return KubeFailure(
+          KubeFailureKind.forbidden,
+          'Akses ditolak (HTTP 403), bukan oleh Kubernetes.',
+          hint:
+              'Kemungkinan proxy, firewall, atau WAF di depan API server yang '
+              'menolak. Periksa proxy/VPN atau hubungi admin jaringan.',
+          status: code,
+        );
+      }
       final target = what.isEmpty ? 'sumber daya ini' : what;
       final full = resource == null
           ? null

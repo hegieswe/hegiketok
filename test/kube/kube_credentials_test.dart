@@ -266,6 +266,45 @@ void main() {
   });
 
   group('KubeCredentialProvider exec', () {
+    test('batas waktu plugin exec 120 dtk; timeout disebut sebagai login',
+        () async {
+      expect(kExecPluginTimeout, const Duration(seconds: 120));
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: () async => {},
+        run: (exe, args, {environment}) async =>
+            ProcessResult(1, 124, '', 'timeout'),
+      );
+      await expectLater(
+        p.get(),
+        throwsA(
+          isA<KubeAuthException>()
+              .having((e) => e.message, 'message', contains('tidak selesai'))
+              .having((e) => e.message, 'message', contains('aws'))
+              .having((e) => e.message, 'message', isNot(contains('API'))),
+        ),
+      );
+    });
+
+    test('defaultExecRunner memakai batas waktunya sendiri', () async {
+      final hung = _HungProcess();
+      final r = await defaultExecRunner(
+        '/bin/fake',
+        const [],
+        environment: const {},
+        timeout: const Duration(milliseconds: 20),
+        start: (exe, args, {environment, includeParentEnvironment = true}) async {
+          // ignore: unawaited_futures
+          Future<void>.delayed(
+            const Duration(milliseconds: 50),
+            () => hung.exitCompleter.complete(-15),
+          );
+          return hung;
+        },
+      );
+      expect(r.exitCode, 124);
+    });
+
     final shellEnv = {'PATH': '/shell/bin', 'HOME': '/h', 'AWS_PROFILE': 'x'};
     Future<Map<String, String>> env() async => shellEnv;
 
