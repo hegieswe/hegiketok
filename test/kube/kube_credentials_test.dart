@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,26 @@ String _status({
     'expirationTimestamp': ?exp,
   },
 });
+
+class _HungProcess implements Process {
+  final kills = <ProcessSignal>[];
+  final _exit = Completer<int>();
+  @override
+  int get pid => 42;
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  IOSink get stdin => throw UnimplementedError();
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    kills.add(signal);
+    return true;
+  }
+}
 
 void main() {
   const execCfg = KubeExecConfig(
@@ -88,6 +109,57 @@ void main() {
         run: (e, a, {environment}) async => throw const ProcessException('x', []),
       );
       expect(env, Platform.environment);
+    });
+
+    test('gagal tidak di-memo; panggilan berikut mencoba lagi', () async {
+      var n = 0;
+      Future<ProcessResult> run(String e, List<String> a, {environment}) async {
+        n++;
+        return n == 1
+            ? ProcessResult(1, 1, '', 'boom')
+            : _ok('$kEnvBegin\nA=1\u0000$kEnvEnd\n');
+      }
+
+      final first = await loginShellEnvironment(
+        shell: '/bin/sh',
+        run: run,
+        retryAfter: Duration.zero,
+      );
+      expect(first, Platform.environment);
+      final second = await loginShellEnvironment(
+        shell: '/bin/sh',
+        run: run,
+        retryAfter: Duration.zero,
+      );
+      expect(second, {'A': '1'});
+      expect(n, 2);
+    });
+
+    test('backoff: tidak mencoba ulang sebelum retryAfter', () async {
+      var n = 0;
+      Future<ProcessResult> run(String e, List<String> a, {environment}) async {
+        n++;
+        return ProcessResult(1, 1, '', 'boom');
+      }
+
+      await loginShellEnvironment(shell: '/bin/sh', run: run);
+      await loginShellEnvironment(shell: '/bin/sh', run: run);
+      expect(n, 1);
+    });
+
+    test('runKilling: timeout mematikan proses (SIGTERM lalu SIGKILL)',
+        () async {
+      final proc = _HungProcess();
+      final r = await runKilling(
+        'x',
+        const [],
+        timeout: const Duration(milliseconds: 20),
+        grace: const Duration(milliseconds: 20),
+        start: (e, a, {environment, includeParentEnvironment = true}) async =>
+            proc,
+      );
+      expect(r.exitCode, 124);
+      expect(proc.kills, [ProcessSignal.sigterm, ProcessSignal.sigkill]);
     });
 
     test('timeout -> Platform.environment', () async {
@@ -335,6 +407,28 @@ void main() {
       expect(n, 1);
       expect(r[0].token, 'abc');
       expect(r[1].token, 'abc');
+    });
+
+    test('invalidate saat eksekusi berjalan: hasil basi tidak di-cache',
+        () async {
+      var n = 0;
+      final gate = Completer<void>();
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: execCfg),
+        env: env,
+        run: (e, a, {environment}) async {
+          n++;
+          if (n == 1) await gate.future;
+          return _ok(_status(token: 'v$n'));
+        },
+      );
+      final stale = p.get();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      p.invalidate();
+      gate.complete();
+      expect((await stale).token, 'v1');
+      expect((await p.get()).token, 'v2');
+      expect(n, 2);
     });
 
     test('kegagalan tidak di-cache', () async {
