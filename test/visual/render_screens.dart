@@ -665,6 +665,70 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  Future<void> openOverview(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('kube.nav.overview')));
+    await pumpUntil(
+        tester,
+        () =>
+            find.byKey(const Key('kube.overview.pods')).evaluate().isNotEmpty &&
+            find.text('Memuat…').evaluate().isEmpty,
+        reason: 'ringkasan');
+    await pumpReal(tester, 15);
+  }
+
+  scene('kube ringkasan sehat', (tester, theme) async {
+    late FakeKubeApi api;
+    await tester.runAsync(() async => api = await FakeKubeApi.start());
+    api.addObjects(FakeKubeApi.pods, [
+      for (var i = 0; i < 12; i++) pod('web-$i'),
+    ]);
+    seedNodes(api, problems: false);
+    await pumpCluster(tester, theme, api, waitRows: false);
+    await pumpUntil(tester, () => find.text('web-1').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await openOverview(tester);
+    await shoot(tester, 'kube-overview-healthy-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube ringkasan bermasalah', (tester, theme) async {
+    final api = await labApi(tester);
+    seedNodes(api);
+    seedWarnings(api);
+    await pumpCluster(tester, theme, api, height: 900);
+    await openOverview(tester);
+    await shoot(tester, 'kube-overview-problems-$theme');
+    await tester.tap(
+        find.byKey(const Key('kube.overview.pod.default/worker-crash')));
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-overview-detail-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube ringkasan akses terbatas', (tester, theme) async {
+    final api = await labApi(tester);
+    seedNodes(api, metrics: false);
+    api
+      ..forbid('/api/v1/nodes')
+      ..forbid('/api/v1/namespaces/default/events')
+      ..accessPolicy =
+          (a) => a['namespace'] == 'default' && a['resource'] != 'nodes';
+    await pumpCluster(tester, theme, api, namespace: 'default');
+    await openOverview(tester);
+    await shoot(tester, 'kube-overview-limited-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube ringkasan jendela terkecil', (tester, theme) async {
+    final api = await labApi(tester);
+    seedNodes(api);
+    seedWarnings(api);
+    await pumpCluster(tester, theme, api, width: 800, height: 520);
+    await openOverview(tester);
+    await shoot(tester, 'kube-overview-min-$theme');
+    await closeCluster(tester, api);
+  });
+
   scene('kube cluster jendela terkecil', (tester, theme) async {
     final api = await labApi(tester);
     await pumpCluster(tester, theme, api,
