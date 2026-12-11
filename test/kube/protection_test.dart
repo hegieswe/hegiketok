@@ -117,4 +117,16 @@ void main() {
       expect(looksLikeProduction(ctx('liver')), isFalse);
     });
   });
+
+  test('keketatan: hanya-baca > produksi > hati-hati', () {
+    const r = ProtectionLevel.readOnly,
+        p = ProtectionLevel.production,
+        c = ProtectionLevel.careful;
+    for (final (a, b, want) in [
+      (c, c, c), (c, p, p), (p, c, p), (p, p, p), //
+      (r, c, r), (c, r, r), (r, p, r), (p, r, r), (r, r, r),
+    ]) {
+      expect(stricterProtection(a, b), want, reason: '$a vs $b');
+    }
+  });
 }

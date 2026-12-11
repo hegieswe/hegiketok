@@ -633,10 +633,8 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   }
 
   Widget _protectionBadge(ClusterSettings s) => KubeBadge(
-    s.protection == ProtectionLevel.production && !s.protectionConfirmed
-        ? '${s.protection.label} (disarankan)'
-        : s.protection.label,
-    color: protectionColor(s.protection),
+    protectionBadgeText(s),
+    color: protectionBadgeColor(s),
     icon: protectionIcon(s.protection),
   );
 

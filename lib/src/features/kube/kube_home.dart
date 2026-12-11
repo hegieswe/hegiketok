@@ -439,17 +439,20 @@ class _KubeCardState extends State<_KubeCard> {
 
   List<Widget> _chips(KubeContext ctx, ClusterSettings s) {
     final level = s.protection;
-    final suggested =
-        level == ProtectionLevel.production && !s.protectionConfirmed;
     return [
       KubeBadge(
-        suggested ? '${level.label} (disarankan)' : level.label,
-        color: protectionColor(level),
+        protectionBadgeText(s),
+        color: protectionBadgeColor(s),
         icon: protectionIcon(level),
       ),
       if (widget.bastionLabel != null)
         KubeBadge('via ${widget.bastionLabel}',
             color: AppTheme.violet, icon: Icons.alt_route),
+      if (widget.bastionLabel != null &&
+          s.serverChanged &&
+          s.apiServerViaBastion != null)
+        KubeBadge('alamat API lama diabaikan',
+            color: AppTheme.warning, icon: Icons.warning_amber_rounded),
       if (ctx.cluster.insecureSkipTlsVerify)
         KubeBadge('tidak aman: TLS tidak diverifikasi',
             color: AppTheme.warning, icon: Icons.warning_amber_rounded),

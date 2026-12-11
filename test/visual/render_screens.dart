@@ -778,6 +778,33 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  scene('kube server berubah', (tester, theme) async {
+    const entry = '{"protection":"careful","protectionConfirmed":true,'
+        '"sshHostId":"bastion","apiServerViaBastion":"10.30.0.10:6443",'
+        '"server":"https://lama.example.com:6443"}';
+    await pumpApp(tester,
+        theme: theme,
+        overrides: _kubeOverrides(_kubeLoad),
+        prefs: {
+          _kubeKey('/Users/demo/.kube/config', 'dev-cluster'): entry,
+          _kubeKey('/Users/demo/kube/acme-prod.yaml', 'acme-prod'): entry,
+        });
+    await openKube(tester);
+    await shoot(tester, 'kube-server-changed-home-$theme');
+    await tester.tap(find.byTooltip('Pengaturan cluster').first);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'kube-server-changed-dialog-$theme');
+    await tester.pumpWidget(const SizedBox()); // app baru, prefs baru
+
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api, prefs: {
+      _kubeKey('/tes/config', 'hegilab'):
+          '{"protection":"careful","server":"https://lama.example.com:6443"}',
+    });
+    await shoot(tester, 'kube-server-changed-tab-$theme');
+    await closeCluster(tester, api);
+  });
+
   scene('kube palet memuat', (tester, theme) async {
     await pumpApp(tester, theme: theme, overrides: [
       kubeconfigLoaderProvider

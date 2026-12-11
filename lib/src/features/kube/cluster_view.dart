@@ -675,12 +675,21 @@ class _ClusterViewState extends State<ClusterView> {
     final level = widget.settings.protection;
     final prod = level == ProtectionLevel.production;
     final banner =
-        ProtectionBanner.needed(level, globalReadOnly: widget.globalReadOnly)
+        ProtectionBanner.needed(
+          level,
+          globalReadOnly: widget.globalReadOnly,
+          serverChanged: widget.settings.serverChanged,
+        )
         ? ProtectionBanner(
             level: level,
             contextName: _session.context.name,
             globalReadOnly: widget.globalReadOnly,
             suggested: prod && !widget.settings.protectionConfirmed,
+            serverChanged: widget.settings.serverChanged,
+            ignoredApiAddress:
+                widget.settings.serverChanged &&
+                widget.settings.sshHostId != null &&
+                widget.settings.apiServerViaBastion != null,
             onOpenSettings: widget.onOpenSettings,
           )
         : null;

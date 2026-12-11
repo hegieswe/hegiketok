@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
 import '../../kube/cluster_session.dart' show parseHostPort;
+import '../../kube/cluster_settings.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
 import '../../kube/protection.dart';
@@ -31,6 +32,19 @@ Color protectionColor(ProtectionLevel l) => switch (l) {
       ProtectionLevel.careful => AppTheme.textMuted,
       ProtectionLevel.production => AppTheme.danger,
     };
+
+/// Teks lencana tingkat, termasuk alasan bila belum ditinjau.
+String protectionBadgeText(ClusterSettings s) => s.serverChanged
+    ? '${s.protection.label} (server berubah)'
+    : s.protection == ProtectionLevel.production && !s.protectionConfirmed
+    ? '${s.protection.label} (disarankan)'
+    : s.protection.label;
+
+/// Warna lencana: server berubah menonjol juga di tingkat selain Produksi.
+Color protectionBadgeColor(ClusterSettings s) =>
+    s.serverChanged && s.protection != ProtectionLevel.production
+    ? AppTheme.warning
+    : protectionColor(s.protection);
 
 IconData protectionIcon(ProtectionLevel l) => switch (l) {
       ProtectionLevel.readOnly => Icons.visibility_outlined,
@@ -90,6 +104,9 @@ class _ClusterSettingsDialogState
   bool _saving = false;
   String? _saveError;
 
+  /// Server saat pengaturan terakhir ditinjau, bila kini berbeda.
+  String? _oldServer;
+
   @override
   void initState() {
     super.initState();
@@ -97,6 +114,9 @@ class _ClusterSettingsDialogState
     _level = s.protection;
     _confirmed = s.protectionConfirmed;
     _sshHostId = s.sshHostId;
+    if (s.serverChanged) {
+      _oldServer = kubeServerLabel(Uri.tryParse(s.server!) ?? Uri());
+    }
     _apiVia.text = s.apiServerViaBastion ?? '';
   }
 
@@ -116,10 +136,11 @@ class _ClusterSettingsDialogState
         .forContext(widget.ctx)
         .copyWith(
           protection: _level,
-          protectionConfirmed: _confirmed,
           sshHostId: _sshHostId,
           apiServerViaBastion: _sshHostId == null || api.isEmpty ? null : api,
-        );
+        )
+        // Menyimpan = meninjau, untuk server yang berlaku sekarang.
+        .reviewedFor(widget.ctx);
     setState(() {
       _saving = true;
       _saveError = null;
@@ -194,6 +215,13 @@ class _ClusterSettingsDialogState
                           style:
                               TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
                         ),
+                        if (_oldServer != null && _apiVia.text.isNotEmpty)
+                          FieldWarning(
+                            'Alamat ini dipilih untuk server lama '
+                            '($_oldServer) dan diabaikan sampai Anda '
+                            'menyimpan. Kosongkan bila tidak berlaku untuk '
+                            'server baru.',
+                          ),
                       ],
                       const SizedBox(height: 24),
                       const SectionLabel('Berkas kubeconfig'),
@@ -310,8 +338,13 @@ class _ClusterSettingsDialogState
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              '${_level.label} disarankan karena nama atau alamat cluster ini '
-              'mirip produksi. Tinjau lalu konfirmasi.',
+              _oldServer != null
+                  ? 'Server konteks ini berubah dari $_oldServer ke '
+                        '${_serverLabel(widget.ctx)} sejak tingkatnya '
+                        'dipilih. Tinjau tingkat perlindungannya, lalu '
+                        'simpan.'
+                  : '${_level.label} disarankan karena nama atau alamat '
+                        'cluster ini mirip produksi. Tinjau lalu konfirmasi.',
               style: TextStyle(color: AppTheme.textPrimary, fontSize: 12),
             ),
           ),

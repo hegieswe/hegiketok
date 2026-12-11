@@ -12,8 +12,8 @@ final clusterSettingsRepositoryProvider = Provider<ClusterSettingsRepository>(
   (ref) => ClusterSettingsRepository(ref.watch(sharedPrefsProvider)),
 );
 
-/// Pengaturan per cluster. State = cache yang diubah; setiap [save]
-/// memicu rebuild pendengar.
+/// Pengaturan per cluster. State = yang disimpan selama app berjalan, hanya
+/// untuk memicu rebuild pendengar; baca lewat [ClusterSettingsNotifier.forContext].
 final clusterSettingsProvider =
     NotifierProvider<ClusterSettingsNotifier, Map<String, ClusterSettings>>(
         ClusterSettingsNotifier.new);
@@ -25,8 +25,9 @@ class ClusterSettingsNotifier extends Notifier<Map<String, ClusterSettings>> {
   @override
   Map<String, ClusterSettings> build() => const {};
 
-  ClusterSettings forContext(KubeContext ctx) =>
-      state[ctx.key] ?? _repo.forContext(ctx);
+  /// Selalu lewat repo: tingkat yang berlaku bergantung pada server [ctx],
+  /// bukan hanya pada yang tersimpan.
+  ClusterSettings forContext(KubeContext ctx) => _repo.forContext(ctx);
 
   Future<void> save(ClusterSettings s) async {
     await _repo.save(s);
