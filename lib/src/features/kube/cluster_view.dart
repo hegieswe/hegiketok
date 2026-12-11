@@ -7,6 +7,7 @@ import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
+import '../../kube/list_permissions.dart';
 import '../../kube/protection.dart';
 import '../../kube/resource_catalog.dart';
 import '../../kube/resource_store.dart';
@@ -19,9 +20,6 @@ import 'resource_table.dart';
 
 /// Lama tab boleh tersembunyi sebelum watch-nya dijeda (spec §7.2.1).
 const kHiddenPauseAfter = Duration(minutes: 3);
-
-/// Banyak SelfSubjectAccessReview yang berjalan bersamaan.
-const _permConcurrency = 6;
 
 String _hhmm(DateTime t) {
   final l = t.toLocal();
@@ -40,6 +38,7 @@ class ClusterView extends StatefulWidget {
     required this.settings,
     this.globalReadOnly = false,
     this.onOpenSettings,
+    this.hiddenPauseAfter = kHiddenPauseAfter,
   });
 
   final ClusterSession session;
@@ -50,6 +49,9 @@ class ClusterView extends StatefulWidget {
 
   /// Buka dialog pengaturan cluster (tingkat perlindungan, bastion).
   final VoidCallback? onOpenSettings;
+
+  /// Lama tersembunyi sebelum watch dijeda (dipersingkat di tes).
+  final Duration hiddenPauseAfter;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -69,9 +71,8 @@ class _ClusterViewState extends State<ClusterView> {
 
   ResourceStore? _store;
 
-  /// Hasil SelfSubjectAccessReview `list`: kunci `grup/plural|namespace`.
-  final _perm = <String, bool>{};
-  int _permGen = 0;
+  /// Izin `list` untuk koneksi saat ini (satu per koneksi).
+  ListPermissions? _perm;
 
   final _filter = TextEditingController();
   final _filterFocus = FocusNode(debugLabel: 'kube-filter');
@@ -95,7 +96,7 @@ class _ClusterViewState extends State<ClusterView> {
       old.session.removeListener(_onSession);
       _dropStore(old.session);
       _discovery = null;
-      _perm.clear();
+      _dropPermissions();
       widget.session.addListener(_onSession);
       _onSession();
     }
@@ -114,7 +115,7 @@ class _ClusterViewState extends State<ClusterView> {
     } else {
       // Tab tidak tampil lama: hentikan watch (koneksi ditutup), objek
       // dipertahankan; saat tampil lagi LIST ulang lalu WATCH.
-      _hiddenTimer = Timer(kHiddenPauseAfter, () {
+      _hiddenTimer = Timer(widget.hiddenPauseAfter, () {
         _hiddenTimer = null;
         _store?.pause();
       });
@@ -127,6 +128,7 @@ class _ClusterViewState extends State<ClusterView> {
     _hiddenTimer?.cancel();
     _session.removeListener(_onSession);
     _dropStore(_session);
+    _dropPermissions();
     _filter.dispose();
     _filterFocus.dispose();
     super.dispose();
@@ -140,7 +142,7 @@ class _ClusterViewState extends State<ClusterView> {
     if (d != null && !identical(d, _discovery)) {
       _discovery = d;
       _store = null; // store koneksi lama sudah dibuang sesi
-      _perm.clear();
+      _dropPermissions();
       unawaited(_initBrowser(d));
     } else if (d == null && _discovery != null) {
       _discovery = null;
@@ -170,7 +172,7 @@ class _ClusterViewState extends State<ClusterView> {
       _ns = keep ?? ns;
     });
     _openStore();
-    unawaited(_checkPermissions());
+    _checkPermissions();
   }
 
   /// Pilihan awal: namespace konteks bila ada; selain itu semua namespace
@@ -241,13 +243,10 @@ class _ClusterViewState extends State<ClusterView> {
     }
     setState(() => _ns = ns);
     _openStore();
-    unawaited(_checkPermissions());
+    _checkPermissions();
   }
 
   // --- Izin ----------------------------------------------------------------
-
-  static String _permKey(KubeResourceType t, String? ns) =>
-      '${t.group}/${t.plural}|${ns ?? '*'}';
 
   List<String?> get _targets {
     final ns = _ns;
@@ -255,50 +254,39 @@ class _ClusterViewState extends State<ClusterView> {
     return ns.toList()..sort();
   }
 
-  Future<void> _checkPermissions() async {
+  void _checkPermissions() {
     final client = _session.client;
     if (client == null) return;
-    final gen = ++_permGen;
-    final jobs = <(KubeResourceType, String?)>[];
-    for (final s in _nav) {
-      for (final e in s.entries) {
-        final targets = e.type.namespaced ? _targets : const <String?>[null];
-        for (final t in targets) {
-          if (!_perm.containsKey(_permKey(e.type, t))) jobs.add((e.type, t));
-        }
-      }
-    }
-    var next = 0;
-    Future<void> worker() async {
-      while (next < jobs.length) {
-        if (gen != _permGen || !mounted || _session.disposed) return;
-        final (type, ns) = jobs[next++];
-        bool allowed;
-        try {
-          allowed = await client.can('list', type, namespace: ns);
-        } catch (_) {
-          // Tidak tahu → jangan menonaktifkan; galat LIST (bila ada) tetap
-          // tampil dengan alasannya.
-          allowed = true;
-        }
-        _perm[_permKey(type, ns)] = allowed;
-      }
-    }
+    final perm = _perm ??= ListPermissions(
+      (type, ns) => client.can('list', type, namespace: ns),
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+    final targets = _targets;
+    perm.request([
+      for (final s in _nav)
+        for (final e in s.entries)
+          for (final ns in e.type.namespaced ? targets : const <String?>[null])
+            (e.type, ns),
+    ]);
+  }
 
-    await Future.wait([for (var i = 0; i < _permConcurrency; i++) worker()]);
-    if (mounted && gen == _permGen) setState(() {});
+  void _dropPermissions() {
+    _perm?.dispose();
+    _perm = null;
   }
 
   /// Alasan entri navigasi nonaktif, atau null bila boleh dibuka.
   String? _deniedReason(NavEntry e) {
     final t = e.type;
     if (!t.namespaced) {
-      return _perm[_permKey(t, null)] == false
+      return _perm?.denied(t, null) ?? false
           ? 'Tidak ada izin list ${t.plural} di tingkat cluster'
           : null;
     }
     final targets = _targets;
-    if (!targets.every((ns) => _perm[_permKey(t, ns)] == false)) return null;
+    if (!targets.every((ns) => _perm?.denied(t, ns) ?? false)) return null;
     final where = targets.first == null
         ? 'di semua namespace'
         : 'di ${targets.join(', ')}';
@@ -387,7 +375,13 @@ class _ClusterViewState extends State<ClusterView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Jendela sempit: navigasi lebih ramping agar tabel tetap lega.
-          _navPane(width: c.maxWidth < 760 ? 168 : 212),
+          _navPane(
+            width: c.maxWidth < 600
+                ? 152
+                : c.maxWidth < 760
+                ? 168
+                : 212,
+          ),
           Expanded(child: _main()),
         ],
       ),
@@ -451,7 +445,9 @@ class _ClusterViewState extends State<ClusterView> {
               ),
             ],
             const SizedBox(height: 18),
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
               children: [
                 OutlinedButton.icon(
                   onPressed: () => unawaited(_session.connect()),
@@ -462,8 +458,7 @@ class _ClusterViewState extends State<ClusterView> {
                   icon: const Icon(Icons.refresh_rounded, size: 15),
                   label: const Text('Coba lagi'),
                 ),
-                if (widget.onOpenSettings != null) ...[
-                  const SizedBox(width: 8),
+                if (widget.onOpenSettings != null)
                   TextButton.icon(
                     onPressed: widget.onOpenSettings,
                     style: TextButton.styleFrom(
@@ -472,7 +467,6 @@ class _ClusterViewState extends State<ClusterView> {
                     icon: const Icon(Icons.tune_rounded, size: 15),
                     label: const Text('Pengaturan cluster'),
                   ),
-                ],
               ],
             ),
           ],

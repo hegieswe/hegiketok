@@ -7,11 +7,38 @@ import '../../kube/kube_client.dart';
 import '../../kube/resource_columns.dart';
 import '../../theme/app_theme.dart';
 import '../../util/search.dart';
+import 'row_sorter.dart';
 
 /// Tinggi tetap satu baris tabel (ListView `itemExtent`).
 const kResourceRowHeight = 30.0;
 const _headerHeight = 34.0;
 const _hPad = 14.0;
+
+/// Ruang di luar kolom: padding kiri-kanan + garis keparahan.
+const _hExtra = _hPad * 2 + 6;
+
+/// Lebar minimum kolom panjang saat ruang sempit, per tahap: tahap pertama
+/// masih nyaman dibaca, tahap kedua menjaga Status tetap terlihat.
+const _shrinkTiers = <Map<String, double>>[
+  {
+    'Nama': 180,
+    'Namespace': 110,
+    'Node': 100,
+    'Peran': 100,
+    'Alasan': 120,
+    'Objek': 170,
+    'Pesan': 240,
+  },
+  {
+    'Nama': 132,
+    'Namespace': 72,
+    'Status': 110,
+    'Node': 80,
+    'Alasan': 100,
+    'Objek': 130,
+    'Pesan': 200,
+  },
+];
 
 /// Warna untuk tingkat keparahan status.
 Color severityColor(RowSeverity s) => switch (s) {
@@ -31,52 +58,6 @@ String objectKey(Map<String, dynamic> o) {
 String? _namespaceOf(Map<String, dynamic> o) {
   final m = o['metadata'];
   return m is Map ? m['namespace'] as String? : null;
-}
-
-/// Bandingkan secara "alami": deret angka dibandingkan sebagai bilangan
-/// (`pod-2` < `pod-10`, `3` < `14`), sisanya tanpa peduli huruf besar.
-int naturalCompare(String a, String b) {
-  var i = 0, j = 0;
-  while (i < a.length && j < b.length) {
-    final ca = a.codeUnitAt(i), cb = b.codeUnitAt(j);
-    final da = ca >= 48 && ca <= 57, db = cb >= 48 && cb <= 57;
-    if (da && db) {
-      var ei = i, ej = j;
-      while (ei < a.length && _isDigit(a.codeUnitAt(ei))) {
-        ei++;
-      }
-      while (ej < b.length && _isDigit(b.codeUnitAt(ej))) {
-        ej++;
-      }
-      final na = BigInt.parse(a.substring(i, ei));
-      final nb = BigInt.parse(b.substring(j, ej));
-      final c = na.compareTo(nb);
-      if (c != 0) return c;
-      i = ei;
-      j = ej;
-      continue;
-    }
-    final la = String.fromCharCode(ca).toLowerCase();
-    final lb = String.fromCharCode(cb).toLowerCase();
-    final c = la.compareTo(lb);
-    if (c != 0) return c;
-    i++;
-    j++;
-  }
-  return (a.length - i).compareTo(b.length - j);
-}
-
-bool _isDigit(int c) => c >= 48 && c <= 57;
-
-final _ageRe = RegExp(r'^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$');
-
-/// Detik dari teks umur `3d` / `2h5m` / `40s`; null bila bukan umur.
-int? parseAge(String s) {
-  if (s.isEmpty) return null;
-  final m = _ageRe.firstMatch(s);
-  if (m == null) return null;
-  int g(int i) => int.tryParse(m[i] ?? '') ?? 0;
-  return g(1) * 86400 + g(2) * 3600 + g(3) * 60 + g(4);
 }
 
 /// Tabel virtual objek Kubernetes: kepala kolom bisa diurutkan, baris
@@ -128,6 +109,11 @@ class _ResourceTableState extends State<ResourceTable> {
   bool? _rowsAsc;
   List<Map<String, dynamic>> _rows = const [];
 
+  /// Pengurut untuk kolom & arah aktif; null = urutan store.
+  RowSorter? _sorter;
+
+  final _vertical = ScrollController();
+  final _horizontal = ScrollController();
   final _listKey = GlobalKey(debugLabel: 'kube.table');
   int _laidOutCount = -1;
 
@@ -140,8 +126,16 @@ class _ResourceTableState extends State<ResourceTable> {
       _ascending = true;
       _selectedKey = null;
       _haystack = Expando();
+      _sorter = null;
       _rowsFor = null;
     }
+  }
+
+  @override
+  void dispose() {
+    _vertical.dispose();
+    _horizontal.dispose();
+    super.dispose();
   }
 
   String _hay(Map<String, dynamic> o) => _haystack[o] ??= [
@@ -165,44 +159,13 @@ class _ResourceTableState extends State<ResourceTable> {
               if (matchesAllTokens(_hay(o), q)) o,
           ];
     final sc = _sortColumn;
-    if (sc != null && sc < _columns.length) {
-      rows = _sorted(rows, _columns[sc]);
-    }
+    final sorter = _sorter;
+    if (sorter != null) rows = sorter.sort(rows);
     _rowsFor = items;
     _rowsQuery = q;
     _rowsSort = sc;
     _rowsAsc = _ascending;
     return _rows = rows;
-  }
-
-  List<Map<String, dynamic>> _sorted(
-    List<Map<String, dynamic>> rows,
-    ResourceColumn col,
-  ) {
-    final isAge = col.title == 'Umur' || col.title == 'Terakhir';
-    final keyed = [
-      for (var i = 0; i < rows.length; i++) (col.cell(rows[i]), i, rows[i]),
-    ];
-    int cmp(
-      (String, int, Map<String, dynamic>) a,
-      (String, int, Map<String, dynamic>) b,
-    ) {
-      int c;
-      if (isAge) {
-        // Kosong selalu di akhir urutan naik.
-        final x = parseAge(a.$1) ?? 1 << 62;
-        final y = parseAge(b.$1) ?? 1 << 62;
-        c = x.compareTo(y);
-      } else {
-        c = naturalCompare(a.$1, b.$1);
-      }
-      if (!_ascending) c = -c;
-      // Stabil: urutan store (nama, namespace) sebagai pemecah seri.
-      return c != 0 ? c : a.$2.compareTo(b.$2);
-    }
-
-    keyed.sort(cmp);
-    return [for (final k in keyed) k.$3];
   }
 
   void _sortBy(int i) {
@@ -213,6 +176,7 @@ class _ResourceTableState extends State<ResourceTable> {
         _sortColumn = i;
         _ascending = true;
       }
+      _sorter = RowSorter(_columns[i], ascending: _ascending);
     });
   }
 
@@ -252,17 +216,11 @@ class _ResourceTableState extends State<ResourceTable> {
     final statusCol = _columns.indexWhere((c) => c.title == 'Status');
     return LayoutBuilder(
       builder: (context, cons) {
-        final base =
-            _columns.fold<double>(0, (s, c) => s + c.width) + _hPad * 2 + 6;
-        final width = math.max(cons.maxWidth, base);
-        final extra = width - base;
-        final flex = _flexColumn;
-        final widths = [
-          for (var i = 0; i < _columns.length; i++)
-            _columns[i].width + (i == flex ? extra : 0),
-        ];
+        final widths = _widths(cons.maxWidth);
+        final width = widths.fold<double>(_hExtra, (s, w) => s + w);
         final table = SizedBox(
           width: width,
+          height: cons.maxHeight,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -274,6 +232,11 @@ class _ResourceTableState extends State<ResourceTable> {
                         key: const Key('kube.table'),
                         child: ListView.builder(
                           key: _listKey,
+                          controller: _vertical,
+                          // Baris terakhir tidak tertutup scrollbar mendatar.
+                          padding: EdgeInsets.only(
+                            bottom: width > cons.maxWidth ? 12 : 0,
+                          ),
                           itemExtent: kResourceRowHeight,
                           itemCount: rows.length,
                           itemBuilder: (context, i) =>
@@ -284,14 +247,81 @@ class _ResourceTableState extends State<ResourceTable> {
             ],
           ),
         );
-        if (width <= cons.maxWidth) return table;
-        return SingleChildScrollView(
-          key: const Key('kube.table.h'),
-          scrollDirection: Axis.horizontal,
-          child: SizedBox(height: cons.maxHeight, child: table),
+        // Scrollbar vertikal di LUAR gulir mendatar: selalu di tepi kanan
+        // yang terlihat, walau tabel lebih lebar daripada panelnya.
+        return _scrollbar(
+          key: const Key('kube.table.vbar'),
+          controller: _vertical,
+          axis: Axis.vertical,
+          visible: rows.isNotEmpty,
+          padding: const EdgeInsets.only(top: _headerHeight),
+          child: _scrollbar(
+            controller: _horizontal,
+            axis: Axis.horizontal,
+            visible: width > cons.maxWidth,
+            child: ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context)
+                  .copyWith(scrollbars: false),
+              child: SingleChildScrollView(
+                key: const Key('kube.table.h'),
+                controller: _horizontal,
+                scrollDirection: Axis.horizontal,
+                child: table,
+              ),
+            ),
+          ),
         );
       },
     );
+  }
+
+  Widget _scrollbar({
+    Key? key,
+    required ScrollController controller,
+    required Axis axis,
+    required bool visible,
+    EdgeInsets padding = EdgeInsets.zero,
+    required Widget child,
+  }) => RawScrollbar(
+    key: key,
+    controller: controller,
+    thumbVisibility: visible,
+    interactive: visible,
+    notificationPredicate: (n) => n.metrics.axis == axis,
+    padding: padding,
+    thickness: 7,
+    radius: const Radius.circular(4),
+    crossAxisMargin: 2,
+    minThumbLength: 28,
+    thumbColor: AppTheme.textFaint.withValues(alpha: 0.6),
+    child: child,
+  );
+
+  /// Lebar kolom untuk ruang [available]. Longgar: kolom lentur mengambil
+  /// sisanya. Sempit: kolom panjang menyusut bertahap sampai batas wajar;
+  /// bila tetap tidak muat, tabel bergulir mendatar.
+  List<double> _widths(double available) {
+    final widths = [for (final c in _columns) c.width];
+    var missing = widths.fold<double>(_hExtra, (s, w) => s + w) - available;
+    if (missing <= 0) {
+      widths[_flexColumn] -= missing;
+      return widths;
+    }
+    for (final minimums in _shrinkTiers) {
+      final slack = [
+        for (var i = 0; i < widths.length; i++)
+          math.max(0.0, widths[i] - (minimums[_columns[i].title] ?? widths[i])),
+      ];
+      final total = slack.fold<double>(0, (s, w) => s + w);
+      if (total <= 0) continue;
+      final take = math.min(missing, total);
+      for (var i = 0; i < widths.length; i++) {
+        widths[i] -= slack[i] * take / total;
+      }
+      missing -= take;
+      if (missing <= 0) break;
+    }
+    return widths;
   }
 
   Widget _noMatch() => Center(
