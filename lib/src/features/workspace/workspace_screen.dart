@@ -9,6 +9,7 @@ import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
+import '../../kube/protection.dart';
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
 import '../../session/link_state.dart';
@@ -25,6 +26,8 @@ import '../hosts/host_sidebar.dart';
 import '../hosts/hosts_home.dart';
 import '../hosts/ssh_config_import.dart';
 import '../kube/cluster_tab.dart';
+import '../kube/global_read_only.dart';
+import '../kube/resource_summary.dart' show kubeToast;
 import '../server_info/server_info_tab.dart';
 import '../snippets/snippets_dialog.dart';
 import '../services/service_tab.dart';
@@ -362,6 +365,37 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     _addTab(ClusterTab(session));
   }
 
+  /// Ubah mode hanya-baca global; lihat [changeGlobalReadOnly].
+  Future<void> _setGlobalReadOnly(bool value) {
+    final settings = ref.read(clusterSettingsProvider.notifier);
+    return changeGlobalReadOnly(
+      context,
+      ref,
+      value,
+      openProduction: [
+        for (final t in _tabs.whereType<ClusterTab>())
+          if (settings.forContext(t.session.context).protection ==
+              ProtectionLevel.production)
+            t.session.context.name,
+      ],
+    );
+  }
+
+  /// Baca ulang kubeconfig dari palet (beranda Kubernetes tidak terjangkau
+  /// selagi ada tab terbuka).
+  Future<void> _reloadKubeconfig() async {
+    await ref.read(kubeconfigProvider.notifier).reload();
+    if (!mounted) return;
+    final load = ref.read(kubeconfigProvider);
+    kubeToast(
+      context,
+      load.hasError
+          ? 'Kubeconfig gagal dibaca: ${load.error}'
+          : 'Kubeconfig dibaca ulang: '
+                '${load.requireValue.contexts.length} cluster.',
+    );
+  }
+
   void _close(int index) {
     final tab = _tabs[index];
     _unbindHost(tab); // host jadi offline bila ini tab terakhirnya
@@ -463,6 +497,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       context,
       onConnectHost: _openSavedHost,
       hostLinks: _hostLinks,
+      onOpenCluster: _openCluster,
+      openClusterKeys: {
+        for (final t in _tabs.whereType<ClusterTab>()) t.session.context.key,
+      },
       commands: [
         PaletteCommand(
           icon: Icons.terminal_rounded,
@@ -529,6 +567,12 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
           label: 'Import ~/.ssh/config',
           keywords: 'impor',
           run: () => showSshConfigImport(context),
+        ),
+        PaletteCommand(
+          icon: Icons.refresh_rounded,
+          label: 'Muat ulang daftar cluster',
+          keywords: 'kubernetes k8s kubeconfig reload baca',
+          run: _reloadKubeconfig,
         ),
         PaletteCommand(
           icon: Icons.history_rounded,
@@ -635,9 +679,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       MediaQuery.platformBrightnessOf(context);
     }
     if (_tabs.isNotEmpty && _active < _tabs.length) _shown.add(_tabs[_active]);
+    final globalReadOnly = ref.watch(globalReadOnlyProvider);
     return Scaffold(
       key: _scaffoldKey,
-      endDrawer: const SettingsPanel(),
+      endDrawer: SettingsPanel(onGlobalReadOnlyChanged: _setGlobalReadOnly),
       body: Column(
         children: [
           _TitleBar(
@@ -645,6 +690,8 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
             sidebarToggleEnabled: _tabs.isNotEmpty,
             splitEnabled: _canSplitActive,
             themeMode: mode,
+            globalReadOnly: globalReadOnly,
+            onGlobalReadOnlyChanged: _setGlobalReadOnly,
             onToggleSidebar: _toggleSidebar,
             onOpenPalette: _openPalette,
             onNewLocal: _openLocal,
@@ -736,6 +783,8 @@ class _TitleBar extends StatelessWidget {
     required this.sidebarToggleEnabled,
     required this.splitEnabled,
     required this.themeMode,
+    required this.globalReadOnly,
+    required this.onGlobalReadOnlyChanged,
     required this.onToggleSidebar,
     required this.onOpenPalette,
     required this.onNewLocal,
@@ -750,6 +799,8 @@ class _TitleBar extends StatelessWidget {
   final bool sidebarToggleEnabled;
   final bool splitEnabled;
   final ThemeMode themeMode;
+  final bool globalReadOnly;
+  final ValueChanged<bool> onGlobalReadOnlyChanged;
   final VoidCallback onToggleSidebar;
   final VoidCallback onOpenPalette;
   final VoidCallback onNewLocal;
@@ -763,9 +814,21 @@ class _TitleBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       height: 50,
+      // Mode hanya-baca global: seluruh bilah jadi pita kuning.
       decoration: BoxDecoration(
-        color: AppTheme.surface,
-        border: Border(bottom: BorderSide(color: AppTheme.border)),
+        color: globalReadOnly
+            ? Color.alphaBlend(
+                AppTheme.warning.withValues(alpha: 0.12),
+                AppTheme.surface,
+              )
+            : AppTheme.surface,
+        border: Border(
+          bottom: BorderSide(
+            color: globalReadOnly
+                ? AppTheme.warning.withValues(alpha: 0.55)
+                : AppTheme.border,
+          ),
+        ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Row(
@@ -787,13 +850,27 @@ class _TitleBar extends StatelessWidget {
           ],
           // Lencana "local-first" hanya hiasan → disembunyikan di jendela
           // sempit supaya tombol-tombol di kanan tetap muat.
-          BrandLogo(showTag: MediaQuery.sizeOf(context).width >= 980),
+          // Label "Mode hanya-baca" di jendela sempit memakai tempat nama app.
+          if (globalReadOnly && MediaQuery.sizeOf(context).width < 900)
+            const BrandMark()
+          else
+            BrandLogo(showTag: MediaQuery.sizeOf(context).width >= 980),
           // Tengah: pintu masuk palet perintah — supaya ⌘K ketemu tanpa
-          // harus tahu pintasannya. Disembunyikan bila jendela terlalu sempit.
+          // harus tahu pintasannya. Jendela sempit: tinggal ikonnya.
           Expanded(
             child: LayoutBuilder(
               builder: (context, c) => c.maxWidth < 190
-                  ? const SizedBox.shrink()
+                  ? Center(
+                      child: _GhostIcon(
+                        key: const Key('workspace.paletteButton'),
+                        icon: Icons.search_rounded,
+                        tooltip: withShortcut(
+                          _kPaletteTooltip,
+                          WorkspaceCommand.palette,
+                        ),
+                        onTap: onOpenPalette,
+                      ),
+                    )
                   : Center(child: _PaletteButton(onTap: onOpenPalette)),
             ),
           ),
@@ -835,6 +912,10 @@ class _TitleBar extends StatelessWidget {
               onTap: onSplitDown,
             ),
           ],
+          _ReadOnlySwitch(
+            active: globalReadOnly,
+            onChanged: onGlobalReadOnlyChanged,
+          ),
           _GhostIcon(
             icon: switch (themeMode) {
               ThemeMode.dark => Icons.dark_mode_outlined,
@@ -860,6 +941,80 @@ class _TitleBar extends StatelessWidget {
   }
 }
 
+/// Sakelar mode hanya-baca global. Mati: ikon gembok terbuka. Aktif: label
+/// kuning "Mode hanya-baca" (bersama latar kuning bilah atas).
+class _ReadOnlySwitch extends StatelessWidget {
+  const _ReadOnlySwitch({required this.active, required this.onChanged});
+
+  final bool active;
+  final ValueChanged<bool> onChanged;
+
+  static const _key = Key('workspace.globalReadOnly');
+
+  @override
+  Widget build(BuildContext context) {
+    if (!active) {
+      return _GhostIcon(
+        key: _key,
+        icon: Icons.lock_open_rounded,
+        tooltip:
+            'Aktifkan mode hanya-baca untuk semua cluster Kubernetes\n'
+            '(sesi SSH tidak terpengaruh)',
+        onTap: () => onChanged(true),
+      );
+    }
+    final c = AppTheme.warning;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Tooltip(
+        message:
+            'Mode hanya-baca aktif di semua cluster Kubernetes: aksi '
+            'pengubah,\nshell ke container, dan terminal kubectl '
+            'dinonaktifkan.\nSesi SSH tidak terpengaruh. Klik untuk '
+            'mematikan.',
+        child: Semantics(
+          button: true,
+          toggled: true,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: _key,
+              onTap: () => onChanged(false),
+              borderRadius: BorderRadius.circular(AppTheme.rSm),
+              child: Container(
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                decoration: BoxDecoration(
+                  color: c.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(AppTheme.rSm),
+                  border: Border.all(color: c.withValues(alpha: 0.6)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.lock_rounded, size: 14, color: c),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Mode hanya-baca',
+                      style: TextStyle(
+                        color: c,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+const _kPaletteTooltip = 'Cari host, buka cluster, atau jalankan perintah';
+
 /// Tombol "kolom cari" di tengah bilah atas yang membuka palet perintah.
 class _PaletteButton extends StatefulWidget {
   const _PaletteButton({required this.onTap});
@@ -877,7 +1032,7 @@ class _PaletteButtonState extends State<_PaletteButton> {
   Widget build(BuildContext context) {
     return Tooltip(
       message: withShortcut(
-        'Cari host atau jalankan perintah',
+        _kPaletteTooltip,
         WorkspaceCommand.palette,
       ),
       child: MouseRegion(
@@ -907,7 +1062,7 @@ class _PaletteButtonState extends State<_PaletteButton> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Cari host atau perintah…',
+                    'Cari host, cluster, atau perintah…',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: AppTheme.textFaint, fontSize: 12.5),
@@ -945,6 +1100,7 @@ class _PaletteButtonState extends State<_PaletteButton> {
 
 class _GhostIcon extends StatelessWidget {
   const _GhostIcon({
+    super.key,
     required this.icon,
     required this.onTap,
     required this.tooltip,

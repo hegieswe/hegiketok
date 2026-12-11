@@ -115,7 +115,11 @@ class ClusterSettingsRepository {
 
   bool get globalReadOnly => _prefs.getBool(_globalKey) ?? false;
 
+  /// Melempar bila penyimpanan menolak — pemanggil wajib memberi tahu
+  /// pengguna, bukan menganggapnya tersimpan.
   Future<void> setGlobalReadOnly(bool v) async {
-    await _prefs.setBool(_globalKey, v);
+    if (!await _prefs.setBool(_globalKey, v)) {
+      throw StateError('Mode hanya-baca global tidak bisa disimpan.');
+    }
   }
 }

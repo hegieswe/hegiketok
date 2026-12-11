@@ -1,14 +1,22 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
+import '../../kube/cluster_settings.dart';
+import '../../kube/kube_providers.dart';
+import '../../kube/kubeconfig.dart';
+import '../../kube/protection.dart';
 import '../../models/ssh_host.dart';
 import '../../session/link_state.dart';
 import '../../theme/app_theme.dart';
 import '../../util/search.dart';
 import '../hosts/host_sidebar.dart' show hostOsColor, hostOsIcon;
 import '../hosts/host_status_badge.dart';
+import '../kube/cluster_settings_dialog.dart';
+import '../kube/kube_home.dart' show KubeBadge;
 
 /// Satu aksi statis di command palette (mis. "Terminal Lokal").
 class PaletteCommand {
@@ -39,11 +47,18 @@ bool paletteMatches(String haystack, String query) =>
 ///
 /// Sepenuhnya bisa dipakai dari keyboard: ketik untuk menyaring, ↑/↓ memilih,
 /// Enter menjalankan, Esc menutup.
+///
+/// Dengan [onOpenCluster], konteks Kubernetes ikut ditawarkan. Kubeconfig
+/// (berkas lokal) baru dibaca saat palet pertama kali dibuka, di latar
+/// belakang; tidak ada cluster yang dihubungi sampai salah satunya dipilih.
+/// [openClusterKeys] = konteks yang sudah punya tab.
 Future<void> showCommandPalette(
   BuildContext context, {
   required void Function(SshHost host) onConnectHost,
   required List<PaletteCommand> commands,
   Map<String, HostLink> hostLinks = const {},
+  void Function(KubeContext ctx)? onOpenCluster,
+  Set<String> openClusterKeys = const {},
 }) {
   return showDialog<void>(
     context: context,
@@ -52,17 +67,47 @@ Future<void> showCommandPalette(
       onConnectHost: onConnectHost,
       commands: commands,
       hostLinks: hostLinks,
+      onOpenCluster: onOpenCluster,
+      openClusterKeys: openClusterKeys,
     ),
   );
 }
 
-/// Satu baris yang bisa dipilih: host ATAU perintah.
+/// Konteks Kubernetes yang siap ditampilkan sebagai baris palet.
+class _Cluster {
+  const _Cluster(this.ctx, this.settings, this.file);
+
+  final KubeContext ctx;
+  final ClusterSettings settings;
+
+  /// Label berkas asal (pembeda konteks bernama sama).
+  final String file;
+
+  String get label => 'Buka cluster: ${ctx.name}';
+  String get server => kubeServerLabel(ctx.cluster.server);
+
+  String get haystack =>
+      '$label ${ctx.cluster.name} $server $file ${ctx.namespace ?? ''} '
+      '${settings.protection.label} kubernetes k8s kube konteks';
+}
+
+/// Satu baris yang bisa dipilih: host, perintah, ATAU cluster.
 class _Entry {
-  const _Entry.host(SshHost this.host) : command = null;
-  const _Entry.command(PaletteCommand this.command) : host = null;
+  const _Entry.host(SshHost this.host) : command = null, cluster = null;
+  const _Entry.command(PaletteCommand this.command)
+    : host = null,
+      cluster = null;
+  const _Entry.cluster(_Cluster this.cluster) : host = null, command = null;
 
   final SshHost? host;
   final PaletteCommand? command;
+  final _Cluster? cluster;
+
+  String get section => host != null
+      ? 'HOST'
+      : command != null
+      ? 'AKSI'
+      : 'CLUSTER KUBERNETES';
 }
 
 class _CommandPalette extends ConsumerStatefulWidget {
@@ -70,8 +115,12 @@ class _CommandPalette extends ConsumerStatefulWidget {
     required this.onConnectHost,
     required this.commands,
     required this.hostLinks,
+    required this.onOpenCluster,
+    required this.openClusterKeys,
   });
 
+  final void Function(KubeContext ctx)? onOpenCluster;
+  final Set<String> openClusterKeys;
   final void Function(SshHost host) onConnectHost;
   final List<PaletteCommand> commands;
   final Map<String, HostLink> hostLinks;
@@ -91,13 +140,39 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   int _selected = 0;
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.onOpenCluster != null) {
+      // Pembacaan sebelumnya gagal → coba lagi tiap palet dibuka; saat ada
+      // tab lain, palet satu-satunya jalan untuk membuka cluster.
+      if (ref.read(kubeconfigProvider).hasError) {
+        unawaited(ref.read(kubeconfigProvider.notifier).reload());
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _ctrl.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
-  List<_Entry> _entries(List<SshHost> hosts) {
+  List<_Cluster> _clusters(KubeconfigLoad? load) {
+    if (load == null) return const [];
+    ref.watch(clusterSettingsProvider);
+    final settings = ref.read(clusterSettingsProvider.notifier);
+    final files = contextFileLabels(load.contexts);
+    return [
+      for (final c in load.contexts)
+        _Cluster(c, settings.forContext(c), files[c.key]!),
+    ];
+  }
+
+  /// Cluster ditaruh PALING BAWAH: mereka bisa datang belakangan, dan baris
+  /// yang sudah tampil (juga pilihan saat itu) tidak boleh bergeser di bawah
+  /// kursor atau tombol Enter.
+  List<_Entry> _entries(List<SshHost> hosts, List<_Cluster> clusters) {
     final q = _q.trim();
     return [
       for (final h in hosts)
@@ -108,6 +183,8 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
           _Entry.host(h),
       for (final c in widget.commands)
         if (paletteMatches('${c.label} ${c.keywords}', q)) _Entry.command(c),
+      for (final c in clusters)
+        if (paletteMatches(c.haystack, q)) _Entry.cluster(c),
     ];
   }
 
@@ -116,6 +193,8 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     final host = entry.host;
     if (host != null) {
       widget.onConnectHost(host);
+    } else if (entry.cluster != null) {
+      widget.onOpenCluster!(entry.cluster!.ctx);
     } else {
       entry.command!.run();
     }
@@ -148,10 +227,12 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   @override
   Widget build(BuildContext context) {
     final hosts = ref.watch(hostsProvider).asData?.value ?? const <SshHost>[];
-    final entries = _entries(hosts);
+    final kube = widget.onOpenCluster == null
+        ? null
+        : ref.watch(kubeconfigProvider);
+    final entries = _entries(hosts, _clusters(kube?.value));
     final count = entries.length;
     final selected = count == 0 ? -1 : _selected.clamp(0, count - 1);
-    final hostCount = entries.where((e) => e.host != null).length;
 
     return Align(
       alignment: const Alignment(0, -0.45),
@@ -197,7 +278,10 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                   Divider(height: 1, color: AppTheme.border),
                   Flexible(
                     child: count == 0
-                        ? _empty()
+                        ? _empty(
+                            loading:
+                                kube != null && !kube.hasValue && !kube.hasError,
+                          )
                         : SingleChildScrollView(
                             controller: _scroll,
                             padding: const EdgeInsets.symmetric(vertical: 6),
@@ -205,9 +289,10 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 for (var i = 0; i < count; i++) ...[
-                                  if (i == 0 && hostCount > 0)
-                                    _sectionLabel('HOST'),
-                                  if (i == hostCount) _sectionLabel('AKSI'),
+                                  if (i == 0 ||
+                                      entries[i].section !=
+                                          entries[i - 1].section)
+                                    _sectionLabel(entries[i].section),
                                   _row(entries[i], i, i == selected),
                                 ],
                               ],
@@ -215,7 +300,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                           ),
                   ),
                   Divider(height: 1, color: AppTheme.border),
-                  _footer(count),
+                  _footer(count, kube),
                 ],
               ),
             ),
@@ -241,7 +326,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
               decoration: InputDecoration(
                 border: InputBorder.none,
                 isDense: true,
-                hintText: 'Cari host atau perintah…',
+                hintText: 'Cari host, cluster, atau perintah…',
                 hintStyle: TextStyle(color: AppTheme.textFaint, fontSize: 15),
               ),
               onChanged: (v) => setState(() {
@@ -258,15 +343,22 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     );
   }
 
-  Widget _empty() => Padding(
+  /// [loading]: daftar cluster masih dibaca — jangan bilang "tidak ada".
+  Widget _empty({required bool loading}) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.search_off_rounded, size: 26, color: AppTheme.textFaint),
+        Icon(
+          loading ? Icons.hub_outlined : Icons.search_off_rounded,
+          size: 26,
+          color: AppTheme.textFaint,
+        ),
         const SizedBox(height: 10),
         Text(
-          'Tidak ada hasil untuk "${_q.trim()}"',
+          loading
+              ? 'Memuat daftar cluster…'
+              : 'Tidak ada hasil untuk "${_q.trim()}"',
           textAlign: TextAlign.center,
           style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
         ),
@@ -274,7 +366,47 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     ),
   );
 
-  Widget _footer(int count) {
+  /// Keadaan daftar cluster di kaki palet (tanpa menggeser baris): sedang
+  /// dibaca, gagal, atau ada berkas yang bermasalah.
+  Widget _kubeNote(AsyncValue<KubeconfigLoad>? kube) {
+    final String text;
+    String? detail;
+    if (kube == null) {
+      return const SizedBox.shrink();
+    } else if (kube.hasError) {
+      text = 'Kubeconfig gagal dibaca';
+      detail = '${kube.error}';
+    } else if (!kube.hasValue) {
+      text = 'Memuat cluster…';
+    } else {
+      final problems = kube.requireValue.problems;
+      if (problems.isEmpty) return const SizedBox.shrink();
+      text = '${problems.length} berkas kubeconfig bermasalah';
+      detail = [
+        for (final p in problems) '${fileNameOf(p.path)}: ${p.message}',
+      ].join('\n');
+    }
+    final row = Row(
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        if (detail != null) ...[
+          Icon(Icons.warning_amber_rounded, size: 13, color: AppTheme.warning),
+          const SizedBox(width: 5),
+        ],
+        Flexible(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: AppTheme.textMuted, fontSize: 11),
+          ),
+        ),
+      ],
+    );
+    return detail == null ? row : Tooltip(message: detail, child: row);
+  }
+
+  Widget _footer(int count, AsyncValue<KubeconfigLoad>? kube) {
     Widget hint(String key, String label) => Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -291,7 +423,9 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
           hint('↑↓', 'pilih'),
           const SizedBox(width: 14),
           hint('⏎', 'buka'),
-          const Spacer(),
+          const SizedBox(width: 14),
+          Expanded(child: _kubeNote(kube)),
+          const SizedBox(width: 14),
           Text(
             count == 0 ? '' : '$count hasil',
             style: TextStyle(color: AppTheme.textFaint, fontSize: 11),
@@ -317,6 +451,12 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   Widget _row(_Entry entry, int index, bool selected) {
     final host = entry.host;
     final command = entry.command;
+    final cluster = entry.cluster;
+    final subtitle =
+        host?.subtitle ??
+        (cluster == null ? null : '${cluster.file}  ·  ${cluster.server}');
+    final open =
+        cluster != null && widget.openClusterKeys.contains(cluster.ctx.key);
     return Padding(
       key: selected ? _selectedKey : null,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
@@ -340,6 +480,8 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
               children: [
                 if (host != null)
                   _hostIcon(host)
+                else if (cluster != null)
+                  _clusterIcon(cluster)
                 else
                   SizedBox(
                     width: 28,
@@ -357,7 +499,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        host?.label ?? command!.label,
+                        host?.label ?? cluster?.label ?? command!.label,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: AppTheme.textPrimary,
@@ -367,9 +509,9 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                               : FontWeight.w500,
                         ),
                       ),
-                      if (host != null)
+                      if (subtitle != null)
                         Text(
-                          host.subtitle,
+                          subtitle,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: AppTheme.textMuted,
@@ -379,7 +521,22 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                     ],
                   ),
                 ),
-                if (host != null && selected) ...[
+                if (cluster != null) ...[
+                  const SizedBox(width: 8),
+                  if (open) ...[
+                    Text(
+                      'Sudah terbuka',
+                      style: TextStyle(color: AppTheme.textFaint, fontSize: 11),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  // Selalu tampil (bukan hanya saat terpilih): cluster
+                  // produksi harus dikenali sebelum dibuka.
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 180),
+                    child: _protectionBadge(cluster.settings),
+                  ),
+                ] else if (host != null && selected) ...[
                   const SizedBox(width: 8),
                   Text(
                     'Sambungkan',
@@ -396,6 +553,30 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _protectionBadge(ClusterSettings s) => KubeBadge(
+    s.protection == ProtectionLevel.production && !s.protectionConfirmed
+        ? '${s.protection.label} (disarankan)'
+        : s.protection.label,
+    color: protectionColor(s.protection),
+    icon: protectionIcon(s.protection),
+  );
+
+  Widget _clusterIcon(_Cluster cluster) {
+    final level = cluster.settings.protection;
+    final color = level == ProtectionLevel.careful
+        ? AppTheme.accent
+        : protectionColor(level);
+    return Container(
+      width: 28,
+      height: 28,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Icon(Icons.hub_outlined, size: 15, color: color),
     );
   }
 

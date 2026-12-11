@@ -42,6 +42,8 @@ class GlobalReadOnlyNotifier extends Notifier<bool> {
   @override
   bool build() => ref.read(clusterSettingsRepositoryProvider).globalReadOnly;
 
+  /// Berlaku seketika di semua tab, lalu disimpan. Melempar bila gagal
+  /// disimpan (keadaan di memori tetap [v]).
   Future<void> set(bool v) async {
     state = v;
     await ref.read(clusterSettingsRepositoryProvider).setGlobalReadOnly(v);

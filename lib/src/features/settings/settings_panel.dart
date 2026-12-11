@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/kube_providers.dart';
 import '../../theme/app_theme.dart';
+import '../kube/cluster_settings_dialog.dart' show showKubeconfigFilesDialog;
 import '../ssh/known_hosts_dialog.dart';
 import '../updates/update_checker.dart';
 import '../updates/update_ui.dart';
@@ -14,7 +16,11 @@ import 'terminal_themes.dart';
 /// Panel pengaturan (drawer kanan): mode tema aplikasi, terminal (ukuran
 /// font + tema dengan pratinjau), keamanan, data, pintasan, dan pembaruan.
 class SettingsPanel extends ConsumerWidget {
-  const SettingsPanel({super.key});
+  const SettingsPanel({super.key, required this.onGlobalReadOnlyChanged});
+
+  /// Ubah mode hanya-baca global. Diberikan workspace, yang tahu cluster mana
+  /// yang sedang terbuka (mematikan bisa butuh konfirmasi).
+  final ValueChanged<bool> onGlobalReadOnlyChanged;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -134,6 +140,20 @@ class SettingsPanel extends ConsumerWidget {
                         notifier.setTheme(name, forMode: brightness),
                   ),
                   const SizedBox(height: 24),
+                  _sectionLabel('KUBERNETES'),
+                  const SizedBox(height: 10),
+                  _SwitchTile(
+                    icon: Icons.lock_outline_rounded,
+                    title: 'Mode hanya-baca global',
+                    subtitle:
+                        'Nonaktifkan aksi pengubah di semua cluster. Sesi '
+                        'SSH tidak terpengaruh.',
+                    value: ref.watch(globalReadOnlyProvider),
+                    onChanged: onGlobalReadOnlyChanged,
+                  ),
+                  const SizedBox(height: 8),
+                  const _KubeconfigFilesTile(),
+                  const SizedBox(height: 24),
                   _sectionLabel('KEAMANAN'),
                   const SizedBox(height: 10),
                   _SettingsTile(
@@ -204,6 +224,38 @@ class SettingsPanel extends ConsumerWidget {
       letterSpacing: 0.9,
     ),
   );
+}
+
+/// Pintu ke dialog berkas kubeconfig tambahan. Hanya membaca daftar path
+/// dari pengaturan app — tidak membuka berkas kubeconfig-nya.
+class _KubeconfigFilesTile extends ConsumerStatefulWidget {
+  const _KubeconfigFilesTile();
+
+  @override
+  ConsumerState<_KubeconfigFilesTile> createState() =>
+      _KubeconfigFilesTileState();
+}
+
+class _KubeconfigFilesTileState extends ConsumerState<_KubeconfigFilesTile> {
+  @override
+  Widget build(BuildContext context) {
+    final n = ref
+        .read(clusterSettingsRepositoryProvider)
+        .extraKubeconfigFiles()
+        .length;
+    return _SettingsTile(
+      key: const Key('settings.kubeconfigFiles'),
+      icon: Icons.description_outlined,
+      title: 'Berkas kubeconfig',
+      subtitle: n == 0
+          ? 'Hanya kubeconfig bawaan'
+          : 'Kubeconfig bawaan + $n berkas tambahan',
+      onTap: () async {
+        await showKubeconfigFilesDialog(context);
+        if (mounted) setState(() {}); // jumlah berkas bisa berubah
+      },
+    );
+  }
 }
 
 /// Daftar pintasan keyboard (ringkas, dua kolom: aksi — tombol).
@@ -396,6 +448,7 @@ class _SwitchTile extends StatelessWidget {
 
 class _SettingsTile extends StatelessWidget {
   const _SettingsTile({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,

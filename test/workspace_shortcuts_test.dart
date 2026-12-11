@@ -30,7 +30,7 @@ WorkspaceShortcut? _match(
       alt: alt,
     );
 
-const _palette = 'Cari host atau perintah…';
+const _palette = 'Cari host, cluster, atau perintah…';
 
 /// Sesi contoh: tiga tab SSH "tersambung" untuk host berbeda.
 class _Tabs {

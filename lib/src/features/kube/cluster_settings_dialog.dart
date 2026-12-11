@@ -469,6 +469,35 @@ String fileNameOf(String path) {
   return i < 0 ? path : path.substring(i + 1);
 }
 
+/// Label berkas asal tiap konteks (kunci: [KubeContext.key]): nama berkas
+/// saja, ditambah folder induk secukupnya bila ada konteks bernama sama dari
+/// berkas yang nama berkasnya juga sama.
+Map<String, String> contextFileLabels(List<KubeContext> contexts) {
+  String tail(String path, int n) {
+    final parts = path.split('/');
+    return parts.length <= n
+        ? path
+        : parts.sublist(parts.length - n).join('/');
+  }
+
+  return {
+    for (final c in contexts)
+      c.key: () {
+        final others = [
+          for (final o in contexts)
+            if (o.name == c.name && o.sourcePath != c.sourcePath) o.sourcePath,
+        ];
+        final depth = c.sourcePath.split('/').length;
+        var n = 1;
+        while (n < depth &&
+            others.any((p) => tail(p, n) == tail(c.sourcePath, n))) {
+          n++;
+        }
+        return tail(c.sourcePath, n);
+      }(),
+  };
+}
+
 // ─────────────────────────── Berkas kubeconfig ───────────────────────────
 
 /// Dialog kecil daftar berkas kubeconfig tambahan: tambah (pemilih berkas)
