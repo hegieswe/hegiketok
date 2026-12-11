@@ -66,6 +66,7 @@ void main() {
       final rs = await get(FakeKubeApi.replicaSets, 'web-1');
       expect(show(ownersOf(rs, d)), ['apps/deployments:default/web']);
       expect(ownersOf(rs, d).single.relation, 'Pemilik');
+      expect(ownersOf(rs, d).single.uid, 'dep-1');
 
       rs['metadata']['ownerReferences'] = [
         {'apiVersion': 'contoh.dev/v1', 'kind': 'Deployment', 'name': 'web'},
@@ -111,6 +112,17 @@ void main() {
         },
       }, d);
       expect(show(refs), ['/nodes:/node-1']);
+      expect(
+        unresolvedOwnersOf({
+          'metadata': {
+            'ownerReferences': [
+              {'apiVersion': 'v1', 'kind': 'Node', 'name': 'node-1'},
+              {'apiVersion': 'hilang.dev/v1', 'kind': 'Foo', 'name': 'f'},
+            ],
+          },
+        }, d),
+        [(apiVersion: 'hilang.dev/v1', kind: 'Foo', name: 'f')],
+      );
       expect(ownersOf({'metadata': null}, d), isEmpty);
       expect(ownersOf({}, d), isEmpty);
     });
@@ -222,6 +234,90 @@ void main() {
         ['/pods:default/c-1-x'],
       );
     });
+
+    test('CronJob: Job dengan label dari template lama tetap muncul', () async {
+      await start();
+      api.emit(FakeKubeApi.cronJobs, {
+        'metadata': {'name': 'c', 'namespace': 'default', 'uid': 'cron-1'},
+        'spec': {
+          'jobTemplate': {
+            'metadata': {
+              'labels': {'helm.sh/chart': 'c-2.0.0'},
+            },
+          },
+        },
+      });
+      api.addObjects(FakeKubeApi.jobs, [
+        for (final (name, chart) in [('c-lama', '1.0.0'), ('c-baru', '2.0.0')])
+          {
+            'metadata': {
+              'name': name,
+              'namespace': 'default',
+              'labels': {'helm.sh/chart': 'c-$chart'},
+              'ownerReferences': [
+                {
+                  'apiVersion': 'batch/v1',
+                  'kind': 'CronJob',
+                  'name': 'c',
+                  'uid': 'cron-1',
+                },
+              ],
+            },
+          },
+      ]);
+      final o = await get(FakeKubeApi.cronJobs, 'c');
+      api.requestUris.clear();
+      expect(show(await childrenOf(client, d, o)).toSet(), {
+        'batch/jobs:default/c-1',
+        'batch/jobs:default/c-lama',
+        'batch/jobs:default/c-baru',
+      });
+      expect(api.requestUris.single.path, contains('/namespaces/default/'));
+    });
+
+    test(
+      'DeploymentConfig: RC dan Pod dari selector lama tetap muncul',
+      () async {
+        await start();
+        const rcs = KubeResourceType(
+          group: '',
+          version: 'v1',
+          kind: 'ReplicationController',
+          plural: 'replicationcontrollers',
+          namespaced: true,
+          verbs: ['get', 'list'],
+        );
+        Map<String, dynamic> owned(
+          String name,
+          String uid,
+          String kind,
+          String owner,
+        ) => {
+          'metadata': {
+            'name': name,
+            'namespace': 'default',
+            'uid': uid,
+            'labels': {'versi': 'lama'},
+            'ownerReferences': [
+              {'apiVersion': 'v1', 'kind': kind, 'name': 'x', 'uid': owner},
+            ],
+          },
+        };
+        api.addObjects(rcs, [owned('dc-1', 'rc-1', 'DeploymentConfig', 'dc')]);
+        api.addObjects(FakeKubeApi.pods, [
+          owned('dc-1-x', 'p', 'ReplicationController', 'rc-1'),
+        ]);
+        final refs = await childrenOf(client, await client.discover(), {
+          'apiVersion': 'apps.openshift.io/v1',
+          'kind': 'DeploymentConfig',
+          'metadata': {'name': 'dc', 'namespace': 'default', 'uid': 'dc'},
+          'spec': {
+            'selector': {'versi': 'baru'},
+          },
+        });
+        expect(refs.map((r) => r.name), ['dc-1', 'dc-1-x']);
+      },
+    );
 
     test('kind sama di grup lain bukan Deployment', () async {
       await start();

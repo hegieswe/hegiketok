@@ -1,6 +1,8 @@
 /// Tampilan YAML untuk objek Kubernetes: emitter, pembuang noise, dan
-/// penyamaran nilai Secret. Dart murni, tanpa dependensi.
+/// penyamaran nilai Secret. Dart murni, tanpa dependensi luar.
 library;
+
+import 'dart:convert';
 
 const String kMaskedValue = '••••••';
 const String _lastApplied = 'kubectl.kubernetes.io/last-applied-configuration';
@@ -55,10 +57,11 @@ Map<String, dynamic> maskSecret(Map<String, dynamic> secret) {
   if (md is Map) {
     final m = Map<String, dynamic>.of(md.cast<String, dynamic>());
     final ann = m['annotations'];
-    if (ann is Map) {
+    if (ann is Map && ann.isNotEmpty) {
+      final values = _secretValues(secret);
       m['annotations'] = {
         for (final e in ann.entries)
-          e.key: _carriesSecret(e.key, e.value, secret['data'])
+          e.key: _carriesSecret(e.key, e.value, values)
               ? kMaskedValue
               : e.value,
       };
@@ -75,16 +78,57 @@ const _wholeObjectAnnotations = {
   'objectset.rio.cattle.io/applied',
 };
 
-final _dataField = RegExp(r'"(data|stringData)\\*"\s*:');
+/// Kunci `data:`/`stringData:` dalam JSON atau YAML, juga yang ter-escape di
+/// dalam string lain.
+final _dataField = RegExp(
+  r"""(?:^|\\n|[\s"'{,])(?:data|stringData)\\*["']?\s*:""",
+  multiLine: true,
+);
 
-/// Anotasi yang memuat isi Secret: dikenal namanya, berbentuk salinan objek,
-/// atau mengandung nilai `data` apa adanya.
-bool _carriesSecret(Object? key, Object? value, Object? data) {
+/// Nilai lebih pendek dari ini hanya dicocokkan utuh: potongan pendek ada di
+/// mana-mana.
+const _minPartial = 4;
+
+/// Semua bentuk nilai [secret] yang tidak boleh lolos lewat anotasi: base64
+/// apa adanya, teks terdekode (dengan/tanpa baris baru di ujung), dan bentuk
+/// ter-escape JSON. Hanya untuk dicocokkan; tidak pernah ditampilkan.
+Set<String> _secretValues(Map<String, dynamic> secret) {
+  final out = <String>{};
+  void add(String v) {
+    for (final t in {v, v.trim()}) {
+      if (t.isEmpty) continue;
+      final quoted = jsonEncode(t);
+      out
+        ..add(t)
+        ..add(quoted.substring(1, quoted.length - 1));
+    }
+  }
+
+  final data = secret['data'];
+  if (data is Map) {
+    for (final v in data.values.whereType<String>()) {
+      add(v);
+      try {
+        add(utf8.decode(base64.decode(v)));
+      } on FormatException {
+        // Biner atau base64 rusak: cukup bentuk mentahnya.
+      }
+    }
+  }
+  final plain = secret['stringData'];
+  if (plain is Map) plain.values.whereType<String>().forEach(add);
+  return out;
+}
+
+/// Anotasi yang memuat isi Secret: dikenal namanya, berbentuk salinan objek
+/// (JSON/YAML), atau mengandung salah satu [values].
+bool _carriesSecret(Object? key, Object? value, Set<String> values) {
   if (_wholeObjectAnnotations.contains(key)) return true;
+  // Nilai anotasi yang sah selalu string.
   if (value is! String) return false;
   if (_dataField.hasMatch(value)) return true;
-  return data is Map &&
-      data.values.any((v) => v is String && v.length >= 8 && value.contains(v));
+  return values.contains(value.trim()) ||
+      values.any((v) => v.length >= _minPartial && value.contains(v));
 }
 
 /// Salinan [obj] yang aman ditampilkan dan disalin: `apiVersion`/`kind`

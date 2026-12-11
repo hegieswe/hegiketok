@@ -52,6 +52,7 @@ class ResourceDetail extends StatefulWidget {
     this.backLabel,
     this.onClose,
     this.deleted = false,
+    this.replaced = false,
     this.onReopen,
     this.paused = false,
   });
@@ -68,6 +69,10 @@ class ResourceDetail extends StatefulWidget {
 
   /// Objek sudah tidak ada di cluster; [object] adalah isi terakhirnya.
   final bool deleted;
+
+  /// [object] bukan objek yang dirujuk asalnya, melainkan objek lain bernama
+  /// sama yang dibuat kemudian.
+  final bool replaced;
 
   /// Buka objek baru bernama sama yang dibuat setelah yang ini dihapus.
   final VoidCallback? onReopen;
@@ -120,7 +125,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.deleted) _deletedBand(),
+          if (widget.deleted || widget.replaced) _band(),
           _tabs(),
           Expanded(
             child: switch (_tab) {
@@ -166,7 +171,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
     );
   }
 
-  Widget _deletedBand() => Container(
+  Widget _band() => Container(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
     decoration: BoxDecoration(
       color: AppTheme.warning.withValues(alpha: 0.10),
@@ -176,11 +181,20 @@ class _ResourceDetailState extends State<ResourceDetail> {
     ),
     child: Row(
       children: [
-        Icon(Icons.delete_outline_rounded, size: 15, color: AppTheme.warning),
+        Icon(
+          widget.deleted
+              ? Icons.delete_outline_rounded
+              : Icons.swap_horiz_rounded,
+          size: 15,
+          color: AppTheme.warning,
+        ),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
-            widget.onReopen == null
+            !widget.deleted
+                ? 'Objek aslinya sudah diganti. Yang tampil adalah objek lain '
+                      'dengan nama yang sama.'
+                : widget.onReopen == null
                 ? 'Objek ini sudah dihapus dari cluster. Yang tampil adalah '
                       'isi terakhir yang diketahui.'
                 : 'Objek ini sudah dihapus, lalu dibuat lagi dengan nama yang '
@@ -756,8 +770,11 @@ class _RelationsTabState extends State<_RelationsTab> {
     final owners = d == null
         ? const <RelatedRef>[]
         : ownersOf(widget.object, d);
+    final unknown = d == null
+        ? const <({String apiVersion, String kind, String name})>[]
+        : unresolvedOwnersOf(widget.object, d);
     final groups = _groups ?? const <RelationGroup>[];
-    if (owners.isEmpty && groups.isEmpty) {
+    if (owners.isEmpty && unknown.isEmpty && groups.isEmpty) {
       if (_failure != null) {
         return _failureBox('Gagal memuat relasi', _failure!, _load);
       }
@@ -769,8 +786,15 @@ class _RelationsTabState extends State<_RelationsTab> {
     }
     // Baris dibuat malas: satu Service bisa memilih ratusan Pod.
     final rows = <Widget Function()>[
-      if (owners.isNotEmpty) () => _title('Pemilik', null, first: true),
+      if (owners.isNotEmpty || unknown.isNotEmpty)
+        () => _title('Pemilik', null, first: true),
       for (final r in owners) () => _ref(r),
+      for (final o in unknown)
+        () => _blocked(
+          Icons.help_outline_rounded,
+          '${o.kind} ${o.name}: tidak bisa dibuka, jenis ${o.kind} '
+          '(${o.apiVersion}) tidak tersedia di cluster ini.',
+        ),
       if (_failure != null) () => _stale(_failure!.full, _load),
       for (final g in groups) ...[
         () => _title(
@@ -782,9 +806,14 @@ class _RelationsTabState extends State<_RelationsTab> {
         if (g.failure != null)
           () => _unavailable(g.failure!)
         else if (g.refs.isEmpty)
-          () => _note('Tidak ada.'),
+          () => _note(
+            g.truncated
+                ? 'Tidak ditemukan di $kRelationScanLimit objek pertama yang '
+                      'dibaca; sisanya tidak diperiksa.'
+                : 'Tidak ada.',
+          ),
         for (final r in g.refs) () => _ref(r),
-        if (g.truncated)
+        if (g.truncated && g.refs.isNotEmpty)
           () => _note(
             'Hanya ${g.refs.length} yang ditampilkan; masih ada yang lain. '
             'Pakai tabel dan saringan untuk melihat semuanya.',
@@ -837,19 +866,24 @@ class _RelationsTabState extends State<_RelationsTab> {
   Widget _note(String text) =>
       Text(text, style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5));
 
-  Widget _unavailable(KubeFailure f) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Icon(
-        f.kind == KubeFailureKind.forbidden
-            ? Icons.lock_outline_rounded
-            : Icons.error_outline_rounded,
-        size: 14,
-        color: AppTheme.textFaint,
-      ),
-      const SizedBox(width: 8),
-      Expanded(child: _note('Tidak tersedia: ${f.full}')),
-    ],
+  Widget _unavailable(KubeFailure f) => _blocked(
+    f.kind == KubeFailureKind.forbidden
+        ? Icons.lock_outline_rounded
+        : Icons.error_outline_rounded,
+    'Tidak tersedia: ${f.full}',
+  );
+
+  /// Baris yang tidak bisa diklik, dengan alasannya.
+  Widget _blocked(IconData icon, String text) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 14, color: AppTheme.textFaint),
+        const SizedBox(width: 8),
+        Expanded(child: _note(text)),
+      ],
+    ),
   );
 
   Widget _ref(RelatedRef r) {

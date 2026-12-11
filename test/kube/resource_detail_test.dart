@@ -2,12 +2,15 @@
 // sendiri (ResourceDetail) maupun dibuka dari tabel di ClusterView. Semua lalu
 // lintas ke FakeKubeApi di 127.0.0.1; semua nilai rahasia palsu.
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/resource_detail.dart';
+import 'package:nexus_term/src/features/kube/resource_table.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
 import 'package:nexus_term/src/kube/relations.dart';
@@ -584,6 +587,88 @@ void main() {
     await finish(tester);
   });
 
+  testWidgets('panah/Enter dengan ⌘/Ctrl/Alt bukan milik tabel', (
+    tester,
+  ) async {
+    await start(tester);
+    await pumpView(tester);
+    await tester.tap(find.text('web-1-a'));
+    await tester.pump();
+    await esc(tester);
+    for (final m in [
+      LogicalKeyboardKey.metaLeft,
+      LogicalKeyboardKey.controlLeft,
+      LogicalKeyboardKey.altLeft,
+    ]) {
+      await tester.sendKeyDownEvent(m);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(m);
+      await tester.pump();
+      expect(panel, findsNothing);
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(inPanel(find.text('web-1-a')), findsOneWidget);
+    await finish(tester);
+  });
+
+  testWidgets('baris terpilih yang belum ada: digulir saat datang, kecuali '
+      'pengguna sudah menggulir atau menyaring', (tester) async {
+    size(tester, 812, 400);
+    final all = [
+      for (var i = 0; i < 100; i++) pod('p-${i.toString().padLeft(3, '0')}'),
+    ];
+    Future<void> table(
+      String? selected,
+      List<Map<String, dynamic>> items, [
+      String query = '',
+    ]) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: Scaffold(
+            body: ResourceTable(
+              type: FakeKubeApi.pods,
+              items: items,
+              selectedKey: selected,
+              query: query,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    double pixels() => Scrollable.of(
+      tester.element(find.byKey(const ValueKey('kube.cell.name')).first),
+    ).position.pixels;
+    final first = all.sublist(0, 50);
+
+    await table(null, first);
+    await table('default/p-090', first);
+    expect(pixels(), 0);
+    await table('default/p-090', all);
+    expect(find.text('p-090'), findsOneWidget);
+
+    // Roda tetikus selagi menunggu → tidak ditarik lagi.
+    await table('default/p-095', first);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    mouse.hover(tester.getCenter(find.byType(ResourceTable)));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -200)));
+    await tester.pump();
+    final at = pixels();
+    await table('default/p-095', all);
+    expect(pixels(), at);
+
+    // Saringan berubah selagi menunggu → tidak ditarik lagi.
+    await table('default/p-099', first);
+    await table('default/p-099', first, 'p-0');
+    final before = pixels();
+    await table('default/p-099', all, 'p-0');
+    expect(pixels(), before);
+  });
+
   testWidgets('jendela sempit: panel menutupi tabel, gulir tetap setelah '
       'ditutup', (tester) async {
     await start(tester);
@@ -602,6 +687,18 @@ void main() {
     expect(tester.takeException(), isNull);
     await esc(tester);
     expect(Scrollable.of(tester.element(cell.first)).position.pixels, 600);
+    // Keyboard langsung kembali ke tabel.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(panel, findsOneWidget);
+    expect(inPanel(find.text(name)), findsNothing);
+    await tester.tap(find.byKey(const Key('kube.detail.close')));
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(panel, findsOneWidget);
     await finish(tester);
   });
 
@@ -729,6 +826,70 @@ void main() {
     await tester.tap(find.byKey(const Key('kube.detail.back')));
     await tester.pump();
     expect(inPanel(find.text('web')), findsOneWidget);
+    await finish(tester);
+  });
+
+  testWidgets('Relasi: pemilik bertipe tak dikenal tampil dengan alasan; '
+      'pemilik yang sudah diganti diberi keterangan', (tester) async {
+    await start(tester);
+    final base = pod('anak');
+    final o = {
+      ...base,
+      'metadata': {
+        ...base['metadata'] as Map<String, dynamic>,
+        'ownerReferences': [
+          {
+            'apiVersion': 'hilang.dev/v1',
+            'kind': 'Foo',
+            'name': 'induk-foo',
+            'uid': 'foo-1',
+          },
+          {
+            'apiVersion': 'apps/v1',
+            'kind': 'ReplicaSet',
+            'name': 'web-1',
+            'uid': 'rs-lama',
+          },
+        ],
+      },
+    };
+    api.addObjects(FakeKubeApi.pods, [o]);
+    await pumpView(tester);
+    await tester.tap(find.text('anak'));
+    await tester.pump();
+    await tab(tester, 'relasi');
+    expect(inPanel(find.textContaining('induk-foo')), findsOneWidget);
+    expect(
+      inPanel(find.textContaining('(hilang.dev/v1) tidak tersedia')),
+      findsOneWidget,
+    );
+    await tester.tap(inPanel(find.textContaining('induk-foo')));
+    await tester.pump();
+    expect(inPanel(find.text('anak')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('kube.rel.apps/replicasets/web-1')));
+    await pumpUntil(
+      tester,
+      () => inPanel(find.textContaining('sudah diganti')).evaluate().isNotEmpty,
+      reason: 'keterangan diganti',
+    );
+    expect(inPanel(find.text('web-1')), findsOneWidget);
+    expect(find.textContaining('sudah dihapus'), findsNothing);
+    await finish(tester);
+  });
+
+  testWidgets('ConfigMap binaryData: ukuran asli, bukan panjang base64', (
+    tester,
+  ) async {
+    await start(tester);
+    await connect(tester);
+    await pumpDetail(tester, FakeKubeApi.configMaps, {
+      'metadata': {'name': 'cm', 'namespace': 'default', 'uid': 'cm-1'},
+      'data': {'teks': 'halo'},
+      'binaryData': {'biner': base64.encode(List.filled(100, 7))},
+    });
+    expect(find.text('4 karakter'), findsOneWidget);
+    expect(find.text('100 byte'), findsOneWidget);
     await finish(tester);
   });
 

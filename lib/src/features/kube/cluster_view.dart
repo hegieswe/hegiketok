@@ -36,12 +36,22 @@ class _OpenDetail {
     required this.namespace,
     required this.name,
     this.object,
+    this.expectedUid = '',
   });
 
   final NavEntry entry;
   Set<String> ns;
   final String namespace;
   final String name;
+
+  /// uid yang dirujuk objek asal; '' bila tidak diketahui.
+  String expectedUid;
+
+  /// Yang ditemukan bukan objek yang dirujuk, melainkan penggantinya.
+  bool get replaced {
+    final o = object;
+    return o != null && expectedUid.isNotEmpty && _uid(o) != expectedUid;
+  }
 
   /// Isi terakhir yang diketahui; null selagi diambil / gagal.
   Map<String, dynamic>? object;
@@ -383,7 +393,11 @@ class _ClusterViewState extends State<ClusterView> {
 
   void _closeDetail() {
     setState(_trail.clear);
-    if (!_typing) _tableFocus.requestFocus();
+    // Setelah frame: di jendela sempit tabel masih dikecualikan dari fokus
+    // sampai panelnya benar-benar hilang.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _detail == null && !_typing) _tableFocus.requestFocus();
+    });
   }
 
   /// Buka objek terkait: tabel ikut pindah ke tipe dan namespace-nya.
@@ -404,6 +418,7 @@ class _ClusterViewState extends State<ClusterView> {
         ns: inScope ? ns : {ref.namespace},
         namespace: ref.namespace,
         name: ref.name,
+        expectedUid: ref.uid,
       ),
     );
     _showDetail(query: '');
@@ -466,6 +481,7 @@ class _ClusterViewState extends State<ClusterView> {
     setState(() {
       d
         ..object = null
+        ..expectedUid = ''
         ..update(o);
     });
   }
@@ -500,6 +516,7 @@ class _ClusterViewState extends State<ClusterView> {
       backLabel: prev?.name,
       onClose: _closeDetail,
       deleted: d.deleted,
+      replaced: d.replaced,
       onReopen: d.replacement == null ? null : _reopen,
       paused: _paused,
     );
@@ -569,6 +586,12 @@ class _ClusterViewState extends State<ClusterView> {
     if (e is! KeyDownEvent) return false;
     if (!mounted || !_visible) return false;
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    // Laci (mis. pengaturan) terbuka di atas tab ini: tombolnya milik laci.
+    final scaffold = Scaffold.maybeOf(context);
+    if (scaffold != null &&
+        (scaffold.isEndDrawerOpen || scaffold.isDrawerOpen)) {
+      return false;
+    }
     final kb = HardwareKeyboard.instance;
     if (kb.isMetaPressed || kb.isControlPressed || kb.isAltPressed) {
       return false;

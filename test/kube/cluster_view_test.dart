@@ -638,6 +638,39 @@ void main() {
     await tester.runAsync(api.close);
   }
 
+  testWidgets('Esc dengan laci pengaturan terbuka tidak menutup panel detail', (
+    tester,
+  ) async {
+    await startApi(tester);
+    seedLab(api);
+    final ctx = fakeContext(api, namespace: 'default');
+    await pumpKubeWorkspace(tester, ctx);
+    await tester.tap(find.byKey(Key('kube-card.${ctx.key}')));
+    await pumpUntil(
+      tester,
+      () => find.text('worker-crash').evaluate().isNotEmpty,
+      reason: 'tabel',
+    );
+    await tester.tap(find.text('worker-crash'));
+    await tester.pump();
+    final panel = find.byKey(const Key('kube.detail'));
+    expect(panel, findsOneWidget);
+
+    final scaffold = tester.state<ScaffoldState>(find.byType(Scaffold).first);
+    scaffold.openEndDrawer();
+    await popoverSettle(tester);
+    expect(scaffold.isEndDrawerOpen, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await popoverSettle(tester);
+    expect(scaffold.isEndDrawerOpen, isFalse);
+    expect(panel, findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(panel, findsNothing);
+    await closeWorkspace(tester);
+  });
+
   testWidgets('gagal lewat bastion → ubah pengaturan → "Coba lagi" memakai '
       'rute baru', (tester) async {
     await startApi(tester);
