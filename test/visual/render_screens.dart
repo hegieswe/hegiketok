@@ -8,12 +8,15 @@
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/kube_providers.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 
@@ -31,6 +34,8 @@ Future<void> pumpApp(
   double width = 1280,
   double height = 800,
   bool settle = true,
+  List<Override> overrides = const [],
+  Map<String, Object> prefs = const {},
 }) async {
   // Mesin uji menggambar bayangan sebagai garis hitam pejal; untuk tinjauan
   // visual kita mau bayangan asli. WAJIB dikembalikan sebelum tes selesai
@@ -45,6 +50,8 @@ Future<void> pumpApp(
     height: height,
     pixelRatio: 2.0,
     settle: settle,
+    overrides: overrides,
+    initialPrefs: prefs,
     wrap: (app) => RepaintBoundary(key: shotBoundaryKey, child: app),
   );
 }
@@ -89,6 +96,60 @@ List<InitialWorkspaceTab> demoTabs() {
     InitialWorkspaceTab(TerminalTab(DemoLocalSession())),
   ];
 }
+
+KubeContext _kctx(String name, String path, String server,
+        {String? ns, bool insecure = false, String? authProvider}) =>
+    KubeContext(
+      sourcePath: path,
+      name: name,
+      namespace: ns,
+      cluster: KubeCluster(
+          name: name, server: Uri.parse(server), insecureSkipTlsVerify: insecure),
+      user: KubeUser(name: 'u', authProviderName: authProvider),
+    );
+
+/// Kubeconfig contoh (fiktif) untuk beranda Kubernetes.
+final _kubeLoad = KubeconfigLoad(
+  contexts: [
+    _kctx('dev-cluster', '/Users/demo/.kube/config', 'https://10.20.0.5:6443',
+        ns: 'team-a'),
+    _kctx('acme-prod', '/Users/demo/kube/acme-prod.yaml',
+        'https://api.acme.example.com'),
+    _kctx('staging-onprem', '/Users/demo/.kube/config',
+        'https://10.30.0.10:6443', ns: 'staging'),
+    _kctx('audit-readonly', '/Users/demo/.kube/config',
+        'https://audit.example.com:8443'),
+    _kctx('legacy-gke', '/Users/demo/kube/legacy.yaml',
+        'https://34.120.10.2', insecure: true, authProvider: 'gcp'),
+    _kctx('k3d-hegilab', '/Users/demo/.kube/config', 'https://127.0.0.1:6550'),
+  ],
+  problems: const [
+    KubeconfigProblem(
+      path: '/Users/demo/kube/rusak.yaml',
+      message: 'Berkas bukan YAML yang valid, periksa sintaksnya.',
+    ),
+  ],
+);
+
+String _kubeKey(String path, String name) =>
+    'kube.cluster.${Uri.encodeComponent('$path#$name')}';
+
+final _kubePrefs = <String, Object>{
+  _kubeKey('/Users/demo/.kube/config', 'staging-onprem'):
+      '{"protection":"careful","sshHostId":"bastion",'
+          '"apiServerViaBastion":"10.30.0.10:6443"}',
+  _kubeKey('/Users/demo/.kube/config', 'audit-readonly'):
+      '{"protection":"readOnly"}',
+  'kube.extraKubeconfigs': [
+    '/Users/demo/kube/acme-prod.yaml',
+    '/Users/demo/kube/legacy.yaml',
+  ],
+};
+
+List<Override> _kubeOverrides(KubeconfigLoad load) => [
+      kubeconfigLoaderProvider.overrideWithValue((_) async => load),
+      kubeconfigFilePickerProvider.overrideWithValue(() async => null),
+    ];
 
 void main() {
   setUpAll(() async {
@@ -361,5 +422,55 @@ void main() {
     );
     await settleBriefly(tester);
     await shoot(tester, 'terminal-menu-$theme');
+  });
+
+  // ── Kubernetes (kubeconfig contoh; tanpa berkas & jaringan) ─────────────
+  Future<void> openKube(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('home.view.kube')));
+    await tester.pumpAndSettle();
+  }
+
+  scene('kube beranda', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme,
+        overrides: _kubeOverrides(_kubeLoad),
+        prefs: _kubePrefs);
+    await openKube(tester);
+    await shoot(tester, 'kube-home-$theme');
+
+    await tester.tap(find.byTooltip('Pengaturan cluster').at(1)); // acme-prod
+    await tester.pumpAndSettle();
+    await shoot(tester, 'kube-settings-suggested-$theme');
+    await tester.tap(find.text('Batal'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Pengaturan cluster').at(2)); // bastion
+    await tester.pumpAndSettle();
+    await shoot(tester, 'kube-settings-bastion-$theme');
+    await tester.tap(find.text('Batal'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Berkas kubeconfig…'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'kube-files-$theme');
+  });
+
+  scene('kube kosong', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme, overrides: _kubeOverrides(const KubeconfigLoad()));
+    await openKube(tester);
+    await shoot(tester, 'kube-empty-$theme');
+  });
+
+  scene('kube jendela terkecil', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme,
+        width: 800,
+        height: 520,
+        overrides: _kubeOverrides(_kubeLoad),
+        prefs: _kubePrefs);
+    await shoot(tester, 'kube-min-ssh-$theme');
+    await openKube(tester);
+    await shoot(tester, 'kube-min-$theme');
   });
 }

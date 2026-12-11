@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/app.dart';
@@ -103,6 +104,8 @@ Future<void> pumpWorkspace(
   double pixelRatio = 1.0,
   bool settle = true,
   Widget Function(Widget app)? wrap,
+  List<Override> overrides = const [],
+  Map<String, Object> initialPrefs = const {},
 }) async {
   tester.view.devicePixelRatio = pixelRatio;
   tester.view.physicalSize = ui.Size(width * pixelRatio, height * pixelRatio);
@@ -111,6 +114,7 @@ Future<void> pumpWorkspace(
   SharedPreferences.setMockInitialValues({
     'themeMode': theme,
     'autoCheckUpdates': false,
+    ...initialPrefs,
   });
   late SharedPreferences prefs;
   await tester.runAsync(() async {
@@ -122,6 +126,7 @@ Future<void> pumpWorkspace(
       sharedPrefsProvider.overrideWithValue(prefs),
       hostRepositoryProvider.overrideWithValue(
           FakeHostRepository(hosts: hosts ?? sampleHosts())),
+      ...overrides,
     ],
     child: HegiKetokApp(
       home: WorkspaceScreen(

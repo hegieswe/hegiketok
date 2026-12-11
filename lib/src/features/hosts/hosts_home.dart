@@ -2,16 +2,35 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
+import '../../kube/kube_providers.dart';
+import '../../kube/kubeconfig.dart';
 import '../../models/ssh_host.dart';
 import '../../session/link_state.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../../util/search.dart';
+import '../kube/cluster_settings_dialog.dart';
+import '../kube/kube_home.dart';
 import '../snippets/snippets_dialog.dart';
 import 'host_editor.dart';
 import 'host_sidebar.dart' show hostOsIcon, hostOsColor;
 import 'host_status_badge.dart';
 import 'ssh_config_import.dart';
+
+/// Tampilan beranda: host SSH atau konteks Kubernetes.
+enum HomeView { ssh, kube }
+
+/// Tampilan beranda yang dipilih; diingat selama app berjalan (beranda
+/// dibangun ulang setiap kali semua tab ditutup).
+final homeViewProvider =
+    NotifierProvider<HomeViewNotifier, HomeView>(HomeViewNotifier.new);
+
+class HomeViewNotifier extends Notifier<HomeView> {
+  @override
+  HomeView build() => HomeView.ssh;
+
+  void set(HomeView v) => state = v;
+}
 
 /// Layar "home": grid semua host tersimpan ala Termius — kartu dengan ikon OS,
 /// nama, alamat, dan tag; plus pencarian & filter tag. Tampil saat tak ada
@@ -27,9 +46,14 @@ class HostsHome extends ConsumerStatefulWidget {
     required this.onOpenCron,
     required this.onOpenUsers,
     required this.onOpenTmux,
+    this.onOpenCluster,
     this.hostLinks = const {},
     this.searchFocusNode,
   });
+
+  /// Buka tab cluster untuk sebuah konteks kubeconfig. Bila null (belum
+  /// dirangkai), kartu konteks membuka pengaturan cluster.
+  final void Function(KubeContext ctx)? onOpenCluster;
 
   /// Keadaan koneksi host yang punya tab terbuka (yang lain = menganggur).
   final Map<String, HostLink> hostLinks;
@@ -74,6 +98,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
 
   @override
   Widget build(BuildContext context) {
+    if (ref.watch(homeViewProvider) == HomeView.kube) return _kubeView();
     final hostsAsync = ref.watch(hostsProvider);
 
     return Container(
@@ -96,7 +121,12 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
           message: '$e',
         ),
         data: (hosts) {
-          if (hosts.isEmpty) return _empty();
+          if (hosts.isEmpty) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [_header(0), Expanded(child: _empty())],
+            );
+          }
           final allTags = <String>{for (final h in hosts) ...h.tags}.toList()
             ..sort();
           final filtered = hosts.where(_matches).toList();
@@ -126,13 +156,105 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
     );
   }
 
-  Widget _header(int total) {
+  /// Beranda Kubernetes: kepala yang sama (sakelar + aksi kubeconfig), lalu
+  /// [KubeHome]. Kubeconfig baru dibaca di sini — tidak saat app mulai.
+  Widget _kubeView() {
+    final count = ref.watch(kubeconfigProvider).asData?.value.contexts.length;
+    return Container(
+      color: AppTheme.bg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _header(count, view: HomeView.kube),
+          Expanded(
+            child: KubeHome(
+              searchFocusNode: widget.searchFocusNode,
+              onOpen: widget.onOpenCluster ??
+                  (ctx) => showClusterSettingsDialog(context, ctx),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Kepala beranda: judul + sakelar di kiri, aksi di kanan. Bila tidak
+  /// muat (jendela sempit), kelompok aksi turun ke baris berikutnya —
+  /// tidak pernah meluber.
+  Widget _header(int? total, {HomeView view = HomeView.ssh}) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 22, 24, 14),
-      child: Row(
-        children: [
+      child: SizedBox(
+        width: double.infinity,
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 10,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ..._title(view == HomeView.ssh ? 'Hosts' : 'Kubernetes', total),
+                const SizedBox(width: 16),
+                _HomeViewSwitch(
+                  view: view,
+                  onChanged: (v) => ref.read(homeViewProvider.notifier).set(v),
+                ),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children:
+                  view == HomeView.ssh ? _sshActions() : _kubeActions(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _kubeActions() => [
+        ToolButton(
+          icon: Icons.refresh_rounded,
+          label: 'Muat ulang',
+          tooltip: 'Baca ulang semua berkas kubeconfig',
+          onTap: () => ref.read(kubeconfigProvider.notifier).reload(),
+        ),
+        const SizedBox(width: 2),
+        ToolButton(
+          icon: Icons.description_outlined,
+          label: 'Berkas kubeconfig…',
+          onTap: () => showKubeconfigFilesDialog(context),
+        ),
+      ];
+
+  List<Widget> _sshActions() => [
+        ToolButton(
+          icon: Icons.code_rounded,
+          label: 'Snippets',
+          onTap: () => showSnippetsDialog(context),
+        ),
+        const SizedBox(width: 2),
+        ToolButton(
+          icon: Icons.download_outlined,
+          label: 'Import',
+          tooltip: 'Import dari ~/.ssh/config',
+          onTap: () => showSshConfigImport(context),
+        ),
+        const SizedBox(width: 2),
+        ToolButton(
+          icon: Icons.add_rounded,
+          label: 'Host baru',
+          primary: true,
+          onTap: () => showHostEditor(context),
+        ),
+      ];
+
+  List<Widget> _title(String title, int? total) {
+    return [
           Text(
-            'Hosts',
+            title,
             style: TextStyle(
               color: AppTheme.textPrimary,
               fontSize: 22,
@@ -140,45 +262,25 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
               letterSpacing: -0.4,
             ),
           ),
-          const SizedBox(width: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            decoration: BoxDecoration(
-              color: AppTheme.surfaceInput,
-              borderRadius: BorderRadius.circular(AppTheme.rPill),
-            ),
-            child: Text(
-              '$total',
-              style: TextStyle(
-                color: AppTheme.textMuted,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+          if (total != null) ...[
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceInput,
+                borderRadius: BorderRadius.circular(AppTheme.rPill),
+              ),
+              child: Text(
+                '$total',
+                style: TextStyle(
+                  color: AppTheme.textMuted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-          ),
-          const Spacer(),
-          ToolButton(
-            icon: Icons.code_rounded,
-            label: 'Snippets',
-            onTap: () => showSnippetsDialog(context),
-          ),
-          const SizedBox(width: 2),
-          ToolButton(
-            icon: Icons.download_outlined,
-            label: 'Import',
-            tooltip: 'Import dari ~/.ssh/config',
-            onTap: () => showSshConfigImport(context),
-          ),
-          const SizedBox(width: 2),
-          ToolButton(
-            icon: Icons.add_rounded,
-            label: 'Host baru',
-            primary: true,
-            onTap: () => showHostEditor(context),
-          ),
-        ],
-      ),
-    );
+          ],
+    ];
   }
 
   /// Baris filter: kolom cari (lebar tetap) + chip tag di sebelahnya. Chip
@@ -734,6 +836,74 @@ class _QuickAction extends StatelessWidget {
           padding: const EdgeInsets.all(5),
           child: Icon(icon, size: 16, color: AppTheme.textMuted),
         ),
+      ),
+    );
+  }
+}
+
+/// Sakelar segmen "Server SSH | Kubernetes" di kepala beranda.
+class _HomeViewSwitch extends StatelessWidget {
+  const _HomeViewSwitch({required this.view, required this.onChanged});
+
+  final HomeView view;
+  final ValueChanged<HomeView> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget segment(HomeView v, IconData icon, String label) {
+      final selected = v == view;
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: Key('home.view.${v.name}'),
+          onTap: () => onChanged(v),
+          child: AnimatedContainer(
+            duration: AppTheme.fast,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: selected ? AppTheme.surface : Colors.transparent,
+              borderRadius: BorderRadius.circular(AppTheme.rSm - 2),
+              border: Border.all(
+                color: selected ? AppTheme.borderStrong : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: 14,
+                  color: selected ? AppTheme.accent : AppTheme.textFaint,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: selected ? AppTheme.textPrimary : AppTheme.textMuted,
+                    fontSize: 12,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceInput,
+        borderRadius: BorderRadius.circular(AppTheme.rSm),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          segment(HomeView.ssh, Icons.dns_outlined, 'Server SSH'),
+          segment(HomeView.kube, Icons.hub_outlined, 'Kubernetes'),
+        ],
       ),
     );
   }

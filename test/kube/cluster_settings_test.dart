@@ -109,4 +109,26 @@ void main() {
     expect(container.read(clusterSettingsProvider.notifier).forContext(c).protection,
         ProtectionLevel.production);
   });
+
+  test('copyWith bisa menghapus bastion dan alamat API', () {
+    const s = ClusterSettings(
+      contextKey: '/a#dev',
+      protection: ProtectionLevel.readOnly,
+      sshHostId: 'h1',
+      apiServerViaBastion: '10.0.0.5:6443',
+    );
+    final kept = s.copyWith(protection: ProtectionLevel.careful);
+    expect(kept.sshHostId, 'h1');
+    expect(kept.apiServerViaBastion, '10.0.0.5:6443');
+    expect(kept.protection, ProtectionLevel.careful);
+
+    final cleared = s.copyWith(sshHostId: null, apiServerViaBastion: null);
+    expect(cleared.sshHostId, isNull);
+    expect(cleared.apiServerViaBastion, isNull);
+    expect(cleared.protection, ProtectionLevel.readOnly);
+
+    final swapped = s.copyWith(sshHostId: 'h2');
+    expect(swapped.sshHostId, 'h2');
+    expect(swapped.apiServerViaBastion, '10.0.0.5:6443');
+  });
 }
