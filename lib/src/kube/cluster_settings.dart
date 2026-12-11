@@ -5,6 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'kubeconfig.dart';
 import 'protection.dart';
 
+const Object _keep = Object();
+
 /// Pengaturan per konteks. Tidak berisi rahasia.
 class ClusterSettings {
   const ClusterSettings({
@@ -24,17 +26,23 @@ class ClusterSettings {
   /// belum ditinjau pengguna.
   final bool protectionConfirmed;
 
+  /// Salinan dengan perubahan. Untuk [sshHostId] dan [apiServerViaBastion],
+  /// argumen yang tidak diberikan mempertahankan nilai lama, sedangkan
+  /// `null` eksplisit MENGHAPUSnya (mis. kembali ke koneksi langsung).
   ClusterSettings copyWith({
     ProtectionLevel? protection,
-    String? sshHostId,
-    String? apiServerViaBastion,
+    Object? sshHostId = _keep,
+    Object? apiServerViaBastion = _keep,
     bool? protectionConfirmed,
   }) =>
       ClusterSettings(
         contextKey: contextKey,
         protection: protection ?? this.protection,
-        sshHostId: sshHostId ?? this.sshHostId,
-        apiServerViaBastion: apiServerViaBastion ?? this.apiServerViaBastion,
+        sshHostId:
+            identical(sshHostId, _keep) ? this.sshHostId : sshHostId as String?,
+        apiServerViaBastion: identical(apiServerViaBastion, _keep)
+            ? this.apiServerViaBastion
+            : apiServerViaBastion as String?,
         protectionConfirmed: protectionConfirmed ?? this.protectionConfirmed,
       );
 
