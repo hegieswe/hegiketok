@@ -9,6 +9,7 @@ import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/list_permissions.dart';
 import '../../kube/protection.dart';
+import '../../kube/relations.dart';
 import '../../kube/resource_catalog.dart';
 import '../../kube/resource_store.dart';
 import '../../ssh/handshake_stepper.dart';
@@ -16,10 +17,67 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'namespace_picker.dart';
 import 'protection_banner.dart';
+import 'resource_detail.dart';
 import 'resource_table.dart';
 
 /// Lama tab boleh tersembunyi sebelum watch-nya dijeda (spec §7.2.1).
 const kHiddenPauseAfter = Duration(minutes: 3);
+
+/// Lebar area utama minimum agar panel detail berada di samping tabel; di
+/// bawahnya panel menutupi tabel.
+const kDetailSideMinWidth = 760.0;
+
+/// Satu objek yang dibuka di panel detail, beserta tampilan tabel saat itu
+/// (untuk "kembali").
+class _OpenDetail {
+  _OpenDetail({
+    required this.entry,
+    required this.ns,
+    required this.namespace,
+    required this.name,
+    this.object,
+  });
+
+  final NavEntry entry;
+  Set<String> ns;
+  final String namespace;
+  final String name;
+
+  /// Isi terakhir yang diketahui; null selagi diambil / gagal.
+  Map<String, dynamic>? object;
+
+  /// Objek BARU bernama sama (uid lain) setelah yang ini dihapus.
+  Map<String, dynamic>? replacement;
+  bool deleted = false;
+  KubeFailure? failure;
+
+  /// Pernah terlihat di store yang sedang tampil.
+  bool seen = false;
+
+  /// Teks saringan tabel saat objek lain dibuka dari sini.
+  String query = '';
+
+  String get key => '$namespace/$name';
+
+  static Object? _uid(Map<String, dynamic> o) {
+    final m = o['metadata'];
+    return m is Map ? m['uid'] : null;
+  }
+
+  /// Terapkan versi terbaru dari cluster.
+  void update(Map<String, dynamic> latest) {
+    final known = object;
+    if (known == null || _uid(known) == _uid(latest)) {
+      object = latest;
+      replacement = null;
+      deleted = false;
+      failure = null;
+    } else {
+      replacement = latest;
+      deleted = true;
+    }
+  }
+}
 
 String _hhmm(DateTime t) {
   final l = t.toLocal();
@@ -81,6 +139,21 @@ class _ClusterViewState extends State<ClusterView> {
   bool _visible = true;
   Timer? _hiddenTimer;
 
+  /// Watch dijeda karena tab lama tersembunyi.
+  bool _paused = false;
+
+  /// Objek yang dibuka, dari yang pertama; yang terakhir sedang tampil.
+  final _trail = <_OpenDetail>[];
+  _OpenDetail? get _detail => _trail.lastOrNull;
+
+  /// Baris tabel yang terpilih (tetap setelah panel ditutup).
+  String? _selectedKey;
+  final _tableKey = GlobalKey(debugLabel: 'kube-resource-table');
+  final _tableFocus = FocusNode(debugLabel: 'kube-table');
+
+  /// Panel detail sedang menutupi tabel (jendela sempit).
+  bool _covered = false;
+
   @override
   void initState() {
     super.initState();
@@ -95,6 +168,7 @@ class _ClusterViewState extends State<ClusterView> {
     if (!identical(old.session, widget.session)) {
       old.session.removeListener(_onSession);
       _dropStore(old.session);
+      _trail.clear();
       _discovery = null;
       _dropPermissions();
       widget.session.addListener(_onSession);
@@ -111,6 +185,7 @@ class _ClusterViewState extends State<ClusterView> {
     _hiddenTimer?.cancel();
     _hiddenTimer = null;
     if (visible) {
+      _paused = false;
       _store?.resume();
     } else {
       // Tab tidak tampil lama: hentikan watch (koneksi ditutup), objek
@@ -118,6 +193,7 @@ class _ClusterViewState extends State<ClusterView> {
       _hiddenTimer = Timer(widget.hiddenPauseAfter, () {
         _hiddenTimer = null;
         _store?.pause();
+        setState(() => _paused = true);
       });
     }
   }
@@ -131,6 +207,7 @@ class _ClusterViewState extends State<ClusterView> {
     _dropPermissions();
     _filter.dispose();
     _filterFocus.dispose();
+    _tableFocus.dispose();
     super.dispose();
   }
 
@@ -142,11 +219,13 @@ class _ClusterViewState extends State<ClusterView> {
     if (d != null && !identical(d, _discovery)) {
       _discovery = d;
       _store = null; // store koneksi lama sudah dibuang sesi
+      _trail.clear();
       _dropPermissions();
       unawaited(_initBrowser(d));
     } else if (d == null && _discovery != null) {
       _discovery = null;
       _store = null;
+      _trail.clear();
     }
     setState(() {});
   }
@@ -215,7 +294,9 @@ class _ClusterViewState extends State<ClusterView> {
     }
     next.addListener(_onStore);
     if (!_visible && _hiddenTimer == null) next.pause();
+    _detail?.seen = false;
     setState(() => _store = next);
+    _syncDetail();
   }
 
   void _dropStore(ClusterSession session) {
@@ -227,13 +308,18 @@ class _ClusterViewState extends State<ClusterView> {
   }
 
   void _onStore() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(_syncDetail);
   }
 
   void _select(NavEntry e) {
     if (_deniedReason(e) != null) return;
     if (_selected?.type == e.type) return;
-    setState(() => _selected = e);
+    setState(() {
+      _selected = e;
+      _selectedKey = null;
+      _trail.clear();
+    });
     _openStore();
   }
 
@@ -241,9 +327,182 @@ class _ClusterViewState extends State<ClusterView> {
     if (_ns != null && ns.length == _ns!.length && ns.containsAll(_ns!)) {
       return;
     }
-    setState(() => _ns = ns);
+    setState(() {
+      _ns = ns;
+      final d = _detail;
+      if (d == null) return;
+      if (ns.isEmpty || d.namespace.isEmpty || ns.contains(d.namespace)) {
+        d.ns = ns;
+      } else {
+        _trail.clear(); // objeknya tidak lagi termasuk tampilan
+      }
+    });
     _openStore();
     _checkPermissions();
+  }
+
+  // --- Panel detail ----------------------------------------------------------
+
+  /// Samakan panel dengan isi store. Objek yang hilang dari store dianggap
+  /// dihapus hanya bila tadinya ada di sana atau daftarnya sudah lengkap.
+  void _syncDetail() {
+    final d = _detail;
+    final s = _store;
+    if (d == null || s == null || s.type != d.entry.type) return;
+    final latest = s.find(d.namespace, d.name);
+    if (latest != null) {
+      d
+        ..seen = true
+        ..update(latest);
+    } else {
+      d.replacement = null;
+      if (d.object != null && (d.seen || s.complete)) d.deleted = true;
+    }
+  }
+
+  void _openDetail(Map<String, dynamic> o) {
+    final key = objectKey(o);
+    final open = _detail;
+    if (open != null && open.key == key && !open.deleted) return;
+    final slash = key.indexOf('/');
+    setState(() {
+      _selectedKey = key;
+      _trail
+        ..clear()
+        ..add(
+          _OpenDetail(
+            entry: _selected!,
+            ns: _ns!,
+            namespace: key.substring(0, slash),
+            name: key.substring(slash + 1),
+            object: o,
+          )..seen = true,
+        );
+    });
+  }
+
+  void _closeDetail() {
+    setState(_trail.clear);
+    if (!_typing) _tableFocus.requestFocus();
+  }
+
+  /// Buka objek terkait: tabel ikut pindah ke tipe dan namespace-nya.
+  void _navigate(RelatedRef ref) {
+    final ns = _ns;
+    if (ns == null) return;
+    final type = ref.type;
+    final inScope =
+        !type.namespaced || ns.isEmpty || ns.contains(ref.namespace);
+    _detail?.query = _query;
+    _trail.add(
+      _OpenDetail(
+        entry:
+            [for (final s in _nav) ...s.entries]
+                .where((e) => e.type == type)
+                .firstOrNull ??
+            NavEntry(type: type, label: type.kind),
+        ns: inScope ? ns : {ref.namespace},
+        namespace: ref.namespace,
+        name: ref.name,
+      ),
+    );
+    _showDetail(query: '');
+  }
+
+  void _back() {
+    if (_trail.length < 2) return;
+    _trail.removeLast();
+    _showDetail(query: _detail!.query);
+  }
+
+  /// Arahkan tabel ke objek di ujung [_trail], lalu ambil isinya bila store
+  /// belum memilikinya.
+  void _showDetail({required String query}) {
+    final d = _detail!;
+    final nsChanged = d.ns != _ns;
+    setState(() {
+      _selected = d.entry;
+      _ns = d.ns;
+      _selectedKey = d.key;
+      _query = query;
+      _filter.text = query;
+    });
+    _openStore();
+    if (nsChanged) _checkPermissions();
+    setState(_syncDetail);
+    if (!d.seen) unawaited(_fetchDetail(d));
+  }
+
+  Future<void> _fetchDetail(_OpenDetail d) async {
+    final client = _session.client;
+    if (client == null) return;
+    if (d.failure != null) setState(() => d.failure = null);
+    Map<String, dynamic>? object;
+    KubeFailure? failure;
+    try {
+      object = await client.getJson(
+        d.entry.type.path(namespace: d.namespace, name: d.name),
+      );
+    } catch (e) {
+      failure = describeKubeError(e, context: _session.context);
+    }
+    // Panel ditutup / pindah objek, atau store sudah lebih dulu punya isinya.
+    if (!mounted || !identical(d, _detail) || d.seen) return;
+    setState(() {
+      if (object != null) {
+        d.update(object);
+      } else if (d.object == null) {
+        d.failure = failure;
+      } else if (failure!.kind == KubeFailureKind.notFound) {
+        d.deleted = true;
+      }
+    });
+  }
+
+  void _reopen() {
+    final d = _detail;
+    final o = d?.replacement;
+    if (d == null || o == null) return;
+    setState(() {
+      d
+        ..object = null
+        ..update(o);
+    });
+  }
+
+  Widget _detailPanel(_OpenDetail d) {
+    final prev = _trail.length < 2 ? null : _trail[_trail.length - 2];
+    final o = d.object;
+    if (o == null) {
+      return ResourceDetailFrame(
+        type: d.entry.type,
+        namespace: d.namespace,
+        name: d.name,
+        onBack: prev == null ? null : _back,
+        backLabel: prev?.name,
+        onClose: _closeDetail,
+        child: ResourceDetailPending(
+          name: d.name,
+          failure: d.failure,
+          onRetry: () => unawaited(_fetchDetail(d)),
+        ),
+      );
+    }
+    return ResourceDetail(
+      // Instans baru tiap objek dibuka: tab dan nilai Secret yang terbuka
+      // tidak terbawa ke objek lain.
+      key: ObjectKey(d),
+      session: _session,
+      type: d.entry.type,
+      object: o,
+      onNavigate: _navigate,
+      onBack: prev == null ? null : _back,
+      backLabel: prev?.name,
+      onClose: _closeDetail,
+      deleted: d.deleted,
+      onReopen: d.replacement == null ? null : _reopen,
+      paused: _paused,
+    );
   }
 
   // --- Izin ----------------------------------------------------------------
@@ -295,23 +554,35 @@ class _ClusterViewState extends State<ClusterView> {
 
   // --- Keyboard ------------------------------------------------------------
 
-  bool _onKey(KeyEvent e) {
-    if (e is! KeyDownEvent || e.logicalKey != LogicalKeyboardKey.slash) {
-      return false;
+  /// Sedang mengetik di kolom teks mana pun (termasuk saringan).
+  bool get _typing => _editing != null;
+
+  EditableTextState? get _editing {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx is StatefulElement && ctx.state is EditableTextState) {
+      return ctx.state as EditableTextState;
     }
-    if (!mounted || !_visible || _store == null) return false;
+    return ctx?.findAncestorStateOfType<EditableTextState>();
+  }
+
+  bool _onKey(KeyEvent e) {
+    if (e is! KeyDownEvent) return false;
+    if (!mounted || !_visible) return false;
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
     final kb = HardwareKeyboard.instance;
     if (kb.isMetaPressed || kb.isControlPressed || kb.isAltPressed) {
       return false;
     }
-    // Sedang mengetik di kolom teks mana pun (termasuk saringan ini).
-    final ctx = FocusManager.instance.primaryFocus?.context;
-    if (ctx != null &&
-        (ctx.widget is EditableText ||
-            ctx.findAncestorStateOfType<EditableTextState>() != null)) {
-      return false;
+    if (e.logicalKey == LogicalKeyboardKey.escape) {
+      if (_detail == null) return false;
+      // Esc di kolom berisi teks mengosongkan kolomnya dulu.
+      final text = _editing?.textEditingValue.text;
+      if (text != null && text.isNotEmpty) return false;
+      _closeDetail();
+      return true;
     }
+    if (e.logicalKey != LogicalKeyboardKey.slash) return false;
+    if (_store == null || _covered || _typing) return false;
     _filterFocus.requestFocus();
     _filter.selection = TextSelection(
       baseOffset: 0,
@@ -581,13 +852,46 @@ class _ClusterViewState extends State<ClusterView> {
         ),
       );
     }
-    return Column(
+    final base = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _toolbar(entry, store),
         ..._notices(store),
         Expanded(child: _body(entry, store)),
       ],
+    );
+    final d = _detail;
+    return LayoutBuilder(
+      builder: (context, c) {
+        final w = c.maxWidth;
+        final side = w >= kDetailSideMinWidth;
+        final panel = side ? (w * 0.42).clamp(400.0, 620.0) : w;
+        final covered = _covered = d != null && !side;
+        // Susunan tetap sama dengan/tanpa panel, agar tabel mempertahankan
+        // gulir dan urutannya.
+        return Stack(
+          children: [
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              right: d != null && side ? panel : 0,
+              child: Offstage(
+                offstage: covered,
+                child: ExcludeFocus(excluding: covered, child: base),
+              ),
+            ),
+            if (d != null)
+              Positioned(
+                top: 0,
+                right: 0,
+                bottom: 0,
+                width: panel,
+                child: _detailPanel(d),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -783,6 +1087,7 @@ class _ClusterViewState extends State<ClusterView> {
     }
     final failed = store.failures;
     return ResourceTable(
+      key: _tableKey,
       type: type,
       items: items,
       query: _query,
@@ -790,6 +1095,10 @@ class _ClusterViewState extends State<ClusterView> {
           failed.containsKey(null) ||
           (store.staleSince != null && !store.live && failed.isEmpty),
       staleNamespaces: failed.keys.toSet(),
+      selectedKey: _selectedKey,
+      onHighlight: (key) => setState(() => _selectedKey = key),
+      onSelect: _openDetail,
+      focusNode: _tableFocus,
     );
   }
 }
