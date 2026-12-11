@@ -5,6 +5,9 @@
 #   ./lab.sh ssh-config  cetak blok ~/.ssh/config (untuk fitur Import)
 #   ./lab.sh down        matikan (data & host key tetap)
 #   ./lab.sh reset       matikan & hapus semua data lab
+#   ./lab.sh k8s-up      buat lab Kubernetes (k3d) di testlab/kube/
+#   ./lab.sh k8s-status  cek lab Kubernetes
+#   ./lab.sh k8s-down    hapus lab Kubernetes
 set -euo pipefail
 cd "$(dirname "$0")"
 DIR=$(pwd)
@@ -70,6 +73,9 @@ case "${1:-help}" in
   status) status ;;
   down) docker compose down ;;
   reset) docker compose down -v ;;
+  k8s-up) k8s/cluster.sh up ;;
+  k8s-status) k8s/cluster.sh status ;;
+  k8s-down) k8s/cluster.sh down ;;
   ssh-config)
     echo "# ── Lab HegiKetok (127.0.0.1 saja) ──"
     for h in "${HOSTS[@]}"; do
@@ -87,5 +93,5 @@ case "${1:-help}" in
       echo
     done
     ;;
-  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

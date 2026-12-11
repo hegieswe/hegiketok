@@ -1,0 +1,9 @@
+apiVersion: lab.hegiketok.dev/v1
+kind: Backup
+metadata: {name: nightly-db, namespace: shop}
+spec: {target: s3://lab/db, schedule: "0 2 * * *"}
+---
+apiVersion: lab.hegiketok.dev/v1
+kind: Backup
+metadata: {name: weekly-files, namespace: team-a}
+spec: {target: s3://lab/files, schedule: "0 3 * * 0"}

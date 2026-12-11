@@ -102,3 +102,6 @@ xcuserdata/
 
 # Key SSH lab uji (testlab/lab.sh membuatnya secara lokal)
 testlab/keys/
+
+# Kubeconfig & token lab Kubernetes (dibuat lokal oleh testlab/k8s/cluster.sh)
+testlab/kube/
