@@ -678,6 +678,9 @@ class KubeClient {
     final uri = _uri(path, query);
     for (var attempt = 0; ; attempt++) {
       final cred = await _credential();
+      // Sertifikat klien dari plugin exec bisa dirotasi (terdeteksi lewat 401
+      // → invalidate → kredensial baru): transport membangun ulang TLS-nya.
+      transport.useCredential(cred);
       final d = _Deadline(timeout);
       final HttpClientResponse res;
       try {

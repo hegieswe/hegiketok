@@ -372,17 +372,17 @@ class KubeTransport {
   KubeTransport({
     required this.cluster,
     required this.dial,
-    this.credential,
+    KubeCredential? credential,
     this.environment = const {},
-  }) {
-    _context = _buildContext();
-    httpClient = HttpClient()
-      ..findProxy = ((_) => 'DIRECT')
-      ..connectionFactory = _connect;
+  }) : _credential = credential {
+    _httpClient = _newClient(_buildContext(credential));
   }
 
   final KubeCluster cluster;
-  final KubeCredential? credential;
+  KubeCredential? _credential;
+
+  /// Kredensial yang sertifikat kliennya (bila ada) dipakai untuk TLS.
+  KubeCredential? get credential => _credential;
 
   /// Environment shell login pengguna (dicadangkan untuk lapisan di atasnya;
   /// pemilihan proxy dilakukan oleh [dialerFor]).
@@ -390,13 +390,45 @@ class KubeTransport {
 
   /// Pembuka koneksi TCP mentah (langsung, proxy, atau terowongan SSH).
   final RawDialer dial;
-  late final SecurityContext _context;
-  late final HttpClient httpClient;
+  late HttpClient _httpClient;
+
+  /// HttpClient yang berlaku. Bisa berganti lewat [useCredential] (sertifikat
+  /// klien dirotasi), jadi jangan disimpan — ambil lagi tiap permintaan.
+  HttpClient get httpClient => _httpClient;
+
+  /// HttpClient lama (sertifikat klien lama). Koneksi yang masih berjalan
+  /// (mis. watch) dibiarkan selesai; ditutup paksa saat [close].
+  final _retired = <HttpClient>[];
+
+  HttpClient _newClient(SecurityContext context) => HttpClient()
+    ..findProxy = ((_) => 'DIRECT')
+    ..connectionFactory = (uri, proxyHost, proxyPort) =>
+        _connect(uri, proxyHost, proxyPort, context);
+
+  /// Pakai [cred] untuk permintaan berikutnya. Bila sertifikat/kunci kliennya
+  /// berbeda dari yang sedang dipakai (mis. plugin exec merotasi sertifikat),
+  /// `SecurityContext` dan HttpClient dibangun ulang; koneksi lama tidak
+  /// dipakai lagi. Bila PEM baru rusak, [KubeTransportException] dilempar dan
+  /// transport tetap memakai kredensial lama.
+  void useCredential(KubeCredential? cred) {
+    final cur = _credential;
+    if (cur?.clientCertPem == cred?.clientCertPem &&
+        cur?.clientKeyPem == cred?.clientKeyPem) {
+      _credential = cred;
+      return;
+    }
+    final context = _buildContext(cred);
+    final old = _httpClient;
+    _httpClient = _newClient(context);
+    _credential = cred;
+    old.close();
+    _retired.add(old);
+  }
 
   /// Nama yang dipakai untuk SNI dan verifikasi sertifikat.
   String get verifyHost => cluster.tlsServerName ?? cluster.server.host;
 
-  SecurityContext _buildContext() {
+  SecurityContext _buildContext(KubeCredential? credential) {
     final caData = cluster.caData;
     final caFile = cluster.caFile;
     if (cluster.insecureSkipTlsVerify && (caData != null || caFile != null)) {
@@ -474,6 +506,7 @@ class KubeTransport {
     Uri uri,
     String? proxyHost,
     int? proxyPort,
+    SecurityContext context,
   ) async {
     final secure = uri.scheme == 'https';
     final name = uri.host == cluster.server.host ? verifyHost : uri.host;
@@ -491,7 +524,7 @@ class KubeTransport {
         return await SecureSocket.secure(
           s,
           host: name,
-          context: _context,
+          context: context,
           onBadCertificate: cluster.insecureSkipTlsVerify ? (_) => true : null,
         );
       } catch (_) {
@@ -500,11 +533,22 @@ class KubeTransport {
       }
     }
 
-    return ConnectionTask.fromSocket(open(), () {
+    // HttpClient baru memasang pendengar pada future ini setelah beberapa
+    // langkah async; dialer yang gagal sangat cepat (mis. kanal SSH ditolak
+    // seketika) akan tercatat sebagai galat tak tertangani. `ignore()` hanya
+    // menandainya tertangani — HttpClient tetap menerima galatnya.
+    final socket = open()..ignore();
+    return ConnectionTask.fromSocket(socket, () {
       cancelled = true;
       raw?.destroy();
     });
   }
 
-  void close() => httpClient.close(force: true);
+  void close() {
+    _httpClient.close(force: true);
+    for (final c in _retired) {
+      c.close(force: true);
+    }
+    _retired.clear();
+  }
 }
