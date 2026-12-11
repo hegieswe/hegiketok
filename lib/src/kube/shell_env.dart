@@ -39,14 +39,54 @@ Future<ProcessResult> runKilling(
     environment: environment,
     includeParentEnvironment: includeParentEnvironment,
   );
-  final out = p.stdout.transform(utf8.decoder).join();
-  final err = p.stderr.transform(utf8.decoder).join();
-  final exit = await p.exitCode.timeout(timeout, onTimeout: () => -1);
-  if (exit != -1) return ProcessResult(p.pid, exit, await out, await err);
-  p.kill();
-  final died = await p.exitCode.timeout(grace, onTimeout: () => -1);
-  if (died == -1) p.kill(ProcessSignal.sigkill);
-  return ProcessResult(p.pid, 124, '', 'timeout');
+  final outBuf = StringBuffer();
+  final errBuf = StringBuffer();
+  final subs = <StreamSubscription<String>>[];
+  final done = <Future<void>>[];
+  void drain(Stream<List<int>> src, StringBuffer buf) {
+    final c = Completer<void>();
+    subs.add(
+      src
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen(
+            buf.write,
+            onDone: () => c.isCompleted ? null : c.complete(),
+            onError: (_) => c.isCompleted ? null : c.complete(),
+          ),
+    );
+    done.add(c.future);
+  }
+
+  drain(p.stdout, outBuf);
+  drain(p.stderr, errBuf);
+
+  // Future terpisah dari sentinel: exit code -1 sah (mis. SIGHUP).
+  var timedOut = false;
+  var code = 0;
+  try {
+    code = await p.exitCode.timeout(timeout);
+  } on TimeoutException {
+    timedOut = true;
+  }
+  if (timedOut) {
+    p.kill();
+    try {
+      await p.exitCode.timeout(grace);
+    } on TimeoutException {
+      p.kill(ProcessSignal.sigkill);
+    }
+  }
+  // Cucu proses bisa menahan pipa tetap terbuka: batasi waktu pengurasan.
+  try {
+    await Future.wait(done).timeout(grace);
+  } on TimeoutException {
+    // pakai keluaran parsial
+  }
+  for (final sub in subs) {
+    unawaited(sub.cancel());
+  }
+  if (timedOut) return ProcessResult(p.pid, 124, '', 'timeout');
+  return ProcessResult(p.pid, code, outBuf.toString(), errBuf.toString());
 }
 
 Map<String, String>? _memo;
