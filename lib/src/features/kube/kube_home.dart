@@ -226,7 +226,8 @@ class _KubeHomeState extends ConsumerState<KubeHome> {
               width: 420,
               child: Text(
                 'HegiKetok membaca kubeconfig dari ~/.kube/config, atau dari '
-                'berkas-berkas di variabel KUBECONFIG bila diset. Tambahkan '
+                'berkas-berkas di variabel KUBECONFIG bila diset di shell '
+                'login Anda (mis. ~/.zshrc). Tambahkan '
                 'berkas lain bila cluster Anda disimpan di tempat lain. '
                 'Tidak ada yang tersambung sampai Anda membuka sebuah cluster.',
                 textAlign: TextAlign.center,

@@ -124,7 +124,12 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
           if (hosts.isEmpty) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [_header(0), Expanded(child: _empty())],
+              // Tombol tambah/import sudah ada besar di tengah; kepala tidak
+              // mengulanginya.
+              children: [
+                _header(0, showAddActions: false),
+                Expanded(child: _empty()),
+              ],
             );
           }
           final allTags = <String>{for (final h in hosts) ...h.tags}.toList()
@@ -181,7 +186,11 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
   /// Kepala beranda: judul + sakelar di kiri, aksi di kanan. Bila tidak
   /// muat (jendela sempit), kelompok aksi turun ke baris berikutnya —
   /// tidak pernah meluber.
-  Widget _header(int? total, {HomeView view = HomeView.ssh}) {
+  Widget _header(
+    int? total, {
+    HomeView view = HomeView.ssh,
+    bool showAddActions = true,
+  }) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 22, 24, 14),
       child: SizedBox(
@@ -206,7 +215,9 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
             Row(
               mainAxisSize: MainAxisSize.min,
               children:
-                  view == HomeView.ssh ? _sshActions() : _kubeActions(),
+                  view == HomeView.ssh
+                      ? _sshActions(showAddActions: showAddActions)
+                      : _kubeActions(),
             ),
           ],
         ),
@@ -229,12 +240,16 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
         ),
       ];
 
-  List<Widget> _sshActions() => [
+  List<Widget> _sshActions({bool showAddActions = true}) => [
         ToolButton(
           icon: Icons.code_rounded,
           label: 'Snippets',
           onTap: () => showSnippetsDialog(context),
         ),
+        if (showAddActions) ..._addActions(),
+      ];
+
+  List<Widget> _addActions() => [
         const SizedBox(width: 2),
         ToolButton(
           icon: Icons.download_outlined,
@@ -437,7 +452,7 @@ class _HostsHomeState extends ConsumerState<HostsHome> {
                   ),
                 ),
                 icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('Host Baru'),
+                label: const Text('Host baru'),
               ),
             ],
           ),
@@ -842,21 +857,43 @@ class _QuickAction extends StatelessWidget {
 }
 
 /// Sakelar segmen "Server SSH | Kubernetes" di kepala beranda.
-class _HomeViewSwitch extends StatelessWidget {
+class _HomeViewSwitch extends StatefulWidget {
   const _HomeViewSwitch({required this.view, required this.onChanged});
 
   final HomeView view;
   final ValueChanged<HomeView> onChanged;
 
   @override
+  State<_HomeViewSwitch> createState() => _HomeViewSwitchState();
+}
+
+class _HomeViewSwitchState extends State<_HomeViewSwitch> {
+  /// Segmen yang sedang memegang fokus keyboard (diberi bingkai aksen).
+  HomeView? _focused;
+
+  @override
   Widget build(BuildContext context) {
+    final view = widget.view;
     Widget segment(HomeView v, IconData icon, String label) {
       final selected = v == view;
-      return MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: GestureDetector(
+      // InkWell: bisa difokus dengan Tab dan diaktifkan dengan Enter/Spasi;
+      // Semantics mengumumkannya sebagai tombol terpilih/tidak.
+      return Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
           key: Key('home.view.${v.name}'),
-          onTap: () => onChanged(v),
+          onTap: () => widget.onChanged(v),
+          onFocusChange: (f) => setState(() {
+            if (f) {
+              _focused = v;
+            } else if (_focused == v) {
+              _focused = null;
+            }
+          }),
+          borderRadius: BorderRadius.circular(AppTheme.rSm - 2),
+          focusColor: Colors.transparent,
+          hoverColor: Colors.transparent,
           child: AnimatedContainer(
             duration: AppTheme.fast,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -864,7 +901,9 @@ class _HomeViewSwitch extends StatelessWidget {
               color: selected ? AppTheme.surface : Colors.transparent,
               borderRadius: BorderRadius.circular(AppTheme.rSm - 2),
               border: Border.all(
-                color: selected ? AppTheme.borderStrong : Colors.transparent,
+                color: _focused == v
+                    ? AppTheme.accent
+                    : (selected ? AppTheme.borderStrong : Colors.transparent),
               ),
             ),
             child: Row(
@@ -898,12 +937,15 @@ class _HomeViewSwitch extends StatelessWidget {
         borderRadius: BorderRadius.circular(AppTheme.rSm),
         border: Border.all(color: AppTheme.border),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          segment(HomeView.ssh, Icons.dns_outlined, 'Server SSH'),
-          segment(HomeView.kube, Icons.hub_outlined, 'Kubernetes'),
-        ],
+      child: Material(
+        type: MaterialType.transparency,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            segment(HomeView.ssh, Icons.dns_outlined, 'Server SSH'),
+            segment(HomeView.kube, Icons.hub_outlined, 'Kubernetes'),
+          ],
+        ),
       ),
     );
   }

@@ -2,7 +2,10 @@
 // pencarian, dialog pengaturan cluster, dan sakelar di beranda. Kubeconfig
 // palsu lewat override provider — tidak ada berkas sungguhan yang dibaca dan
 // tidak ada koneksi jaringan.
+import 'dart:async';
 import 'dart:io';
+
+import 'package:flutter/services.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -492,6 +495,135 @@ void main() {
     test('berkas bawaan ada tapi rusak → tetap dilaporkan', () {
       final r = withoutMissingDefault(load, home: '/h', exists: (_) => true);
       expect(r.problems, [missing, other]);
+    });
+  });
+
+  group('fix round 1', () {
+    const yaml = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c1
+  cluster: {server: https://10.9.9.9:6443}
+users:
+- name: u1
+  user: {token: x}
+contexts:
+- name: dari-shell
+  context: {cluster: c1, user: u1}
+""";
+
+    test('KUBECONFIG diambil dari shell login (bukan Platform.environment); '
+        'shell baru dijalankan saat kubeconfig dibaca', () async {
+      final dir = await Directory.systemTemp.createTemp('hegi-kube-');
+      addTearDown(() => dir.delete(recursive: true));
+      final f = File('${dir.path}/dari-shell.yaml')..writeAsStringSync(yaml);
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      var envCalls = 0;
+      final c = ProviderContainer(overrides: [
+        sharedPrefsProvider.overrideWithValue(prefs),
+        kubeEnvironmentProvider.overrideWithValue(() async {
+          envCalls++;
+          return {'HOME': dir.path, 'KUBECONFIG': f.path};
+        }),
+      ]);
+      addTearDown(c.dispose);
+      c.read(clusterSettingsRepositoryProvider);
+      expect(envCalls, 0, reason: 'belum ada yang membaca kubeconfig');
+      final load = await c.read(kubeconfigProvider.future);
+      expect(envCalls, 1);
+      expect(load.contexts.map((x) => x.name), ['dari-shell']);
+      expect(load.contexts.single.sourcePath, f.path);
+    });
+
+    test('muat ulang yang tumpang-tindih: hanya hasil terakhir yang dipakai',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final pending = <Completer<KubeconfigLoad>>[];
+      var first = true;
+      final c = ProviderContainer(overrides: [
+        sharedPrefsProvider.overrideWithValue(prefs),
+        kubeconfigLoaderProvider.overrideWithValue((_) {
+          if (first) {
+            first = false;
+            return Future.value(const KubeconfigLoad());
+          }
+          final cmp = Completer<KubeconfigLoad>();
+          pending.add(cmp);
+          return cmp.future;
+        }),
+      ]);
+      addTearDown(c.dispose);
+      await c.read(kubeconfigProvider.future);
+      final n = c.read(kubeconfigProvider.notifier);
+      final r1 = n.reload();
+      final r2 = n.reload();
+      expect(pending, hasLength(2));
+      pending[1].complete(KubeconfigLoad(contexts: [dev]));
+      await r2;
+      pending[0].complete(KubeconfigLoad(contexts: [prod]));
+      await r1;
+      expect(c.read(kubeconfigProvider).value!.contexts.single.name, 'dev',
+          reason: 'hasil lama yang datang belakangan tidak menimpa');
+    });
+
+    testWidgets('sakelar beranda: tombol yang bisa difokus & diumumkan',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      late SharedPreferences p;
+      await tester
+          .runAsync(() async => p = await SharedPreferences.getInstance());
+      final env = Env(p);
+      await pumpWorkspace(tester,
+          overrides: env.overrides(sampleLoad, base: false));
+      final handle = tester.ensureSemantics();
+      final kube = find.byKey(const Key('home.view.kube'));
+      final ssh = find.byKey(const Key('home.view.ssh'));
+      expect(tester.getSemantics(ssh),
+          isSemantics(isButton: true, isSelected: true, isFocusable: true,
+              label: 'Server SSH'));
+      expect(tester.getSemantics(kube),
+          isSemantics(isButton: true, isSelected: false, isFocusable: true));
+      handle.dispose();
+
+      // Fokus keyboard lalu Enter → pindah ke Kubernetes.
+      Focus.of(tester.element(find.descendant(
+              of: kube, matching: find.byType(AnimatedContainer))))
+          .requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('Muat ulang'), findsOneWidget);
+      expect(env.loads, 1);
+    });
+
+    testWidgets('beranda + shell login: tidak ada shell sebelum tampilan '
+        'Kubernetes dibuka', (tester) async {
+      var envCalls = 0;
+      await pumpWorkspace(tester, overrides: [
+        kubeEnvironmentProvider.overrideWithValue(() async {
+          envCalls++;
+          // Path yang pasti tidak ada (bukan ~/.kube).
+          return {
+            'HOME': '/nonexistent-hegi-home',
+            'KUBECONFIG': '/nonexistent-hegi-home/k.yaml',
+          };
+        }),
+      ]);
+      expect(envCalls, 0);
+      await tester.tap(find.byKey(const Key('home.view.kube')));
+      // Berkas dibaca dengan I/O sungguhan: beri waktu nyata, lalu pump.
+      bool shown() => find.textContaining('k.yaml').evaluate().isNotEmpty;
+      for (var i = 0; i < 20 && !shown(); i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(envCalls, 1);
+      // KUBECONFIG eksplisit yang tidak ada dilaporkan sebagai masalah.
+      expect(find.textContaining('k.yaml'), findsOneWidget);
     });
   });
 }
