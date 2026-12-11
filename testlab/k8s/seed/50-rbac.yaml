@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: viewer-team-a, namespace: team-a}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: viewer-team-a-view, namespace: team-a}
+subjects:
+  - {kind: ServiceAccount, name: viewer-team-a, namespace: team-a}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: sample, namespace: team-a, labels: {app: sample}}
+spec:
+  containers:
+    - {name: sample, image: nginx:1.27-alpine, resources: {requests: {cpu: 10m, memory: 16Mi}}}
