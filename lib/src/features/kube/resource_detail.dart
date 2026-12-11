@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -54,7 +55,7 @@ class ResourceDetail extends StatefulWidget {
     this.deleted = false,
     this.replaced = false,
     this.onReopen,
-    this.paused = false,
+    this.paused,
   });
 
   final ClusterSession session;
@@ -77,8 +78,10 @@ class ResourceDetail extends StatefulWidget {
   /// Buka objek baru bernama sama yang dibuat setelah yang ini dihapus.
   final VoidCallback? onReopen;
 
-  /// Tab cluster lama tersembunyi: hentikan pantauan event.
-  final bool paused;
+  /// Tab cluster lama tersembunyi: hentikan pantauan event. Didengarkan
+  /// langsung, tidak lewat rebuild: tidak ada frame selama jendela app
+  /// tersembunyi.
+  final ValueListenable<bool>? paused;
 
   @override
   State<ResourceDetail> createState() => _ResourceDetailState();
@@ -152,7 +155,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
                 session: widget.session,
                 client: client,
                 object: _shown,
-                frozen: widget.deleted || widget.paused,
+                frozen: widget.deleted || (widget.paused?.value ?? false),
                 onNavigate: widget.onNavigate,
               ),
               _Tab.yaml => _YamlTab(
@@ -449,7 +452,7 @@ class _EventsTab extends StatefulWidget {
   final ClusterSession session;
   final KubeClient client;
   final Map<String, dynamic> object;
-  final bool paused;
+  final ValueListenable<bool>? paused;
 
   @override
   State<_EventsTab> createState() => _EventsTabState();
@@ -483,21 +486,30 @@ class _EventsTabState extends State<_EventsTab> {
     for (final s in _stores) {
       s.addListener(_changed);
       unawaited(s.start());
-      if (widget.paused) s.pause();
     }
+    widget.paused?.addListener(_syncPause);
+    _syncPause();
   }
 
   @override
   void didUpdateWidget(_EventsTab old) {
     super.didUpdateWidget(old);
-    if (old.paused == widget.paused) return;
+    if (identical(old.paused, widget.paused)) return;
+    old.paused?.removeListener(_syncPause);
+    widget.paused?.addListener(_syncPause);
+    _syncPause();
+  }
+
+  void _syncPause() {
+    final paused = widget.paused?.value ?? false;
     for (final s in _stores) {
-      widget.paused ? s.pause() : s.resume();
+      paused ? s.pause() : s.resume();
     }
   }
 
   @override
   void dispose() {
+    widget.paused?.removeListener(_syncPause);
     for (final s in _stores) {
       s.dispose();
     }

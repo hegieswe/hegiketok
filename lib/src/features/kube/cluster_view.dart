@@ -163,7 +163,7 @@ class _ClusterViewState extends State<ClusterView> {
   Timer? _hiddenTimer;
 
   /// Watch dijeda karena tab lama tersembunyi.
-  bool _paused = false;
+  final _paused = ValueNotifier(false);
 
   /// Objek yang dibuka, dari yang pertama; yang terakhir sedang tampil.
   final _trail = <_OpenDetail>[];
@@ -209,7 +209,7 @@ class _ClusterViewState extends State<ClusterView> {
     _hiddenTimer?.cancel();
     _hiddenTimer = null;
     if (visible) {
-      _paused = false;
+      _paused.value = false;
       _store?.resume();
     } else {
       // Tab tidak tampil lama: hentikan watch (koneksi ditutup), objek
@@ -217,7 +217,7 @@ class _ClusterViewState extends State<ClusterView> {
       _hiddenTimer = Timer(widget.hiddenPauseAfter, () {
         _hiddenTimer = null;
         _store?.pause();
-        setState(() => _paused = true);
+        setState(() => _paused.value = true);
       });
     }
   }
@@ -233,6 +233,7 @@ class _ClusterViewState extends State<ClusterView> {
     _filter.dispose();
     _filterFocus.dispose();
     _tableFocus.dispose();
+    _paused.dispose();
     super.dispose();
   }
 

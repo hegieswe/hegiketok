@@ -22,6 +22,10 @@ const kOverviewPodScan = 5000;
 const kOverviewEventScan = 2000;
 const kOverviewNodeScan = 2000;
 
+/// Tambahan jendela event bila jam server tidak diketahui (tanpa header
+/// `Date`), agar jam Mac yang sedikit cepat tidak membuang peringatan baru.
+const kOverviewClockSlack = Duration(minutes: 5);
+
 /// Event yang lebih lama dari ini tidak ditampilkan.
 const kOverviewEventWindow = Duration(hours: 1);
 
@@ -119,12 +123,56 @@ Map? _readyCondition(Map<String, dynamic> node) =>
         .where((c) => c['type'] == 'Ready')
         .firstOrNull;
 
-/// Penjelasan node yang tidak siap (pesan kubelet); '' bila tidak ada.
+const _nodePressures = {
+  'MemoryPressure',
+  'DiskPressure',
+  'PIDPressure',
+  'NetworkUnavailable',
+};
+
+/// Kondisi bermasalah yang sedang berlaku pada node (selain Ready).
+List<Map> _pressures(Map<String, dynamic> node) => [
+  for (final c in _maps(node, ['status', 'conditions']))
+    if (_nodePressures.contains(c['type']) && c['status'] == 'True') c,
+];
+
+const _nodes = KubeResourceType(
+  group: '',
+  version: 'v1',
+  kind: 'Node',
+  plural: 'nodes',
+  namespaced: false,
+  verbs: _verbs,
+);
+
+/// Status node seperti di tabel, ditambah tekanan memori/disk/PID dan
+/// jaringan: node semacam itu tetap `Ready` tetapi bermasalah.
+Status nodeStatus(Map<String, dynamic> node) {
+  final base = statusOf(_nodes, node);
+  final pressures = _pressures(node);
+  if (base.severity == RowSeverity.error || pressures.isEmpty) return base;
+  return (
+    text: [
+      for (final c in pressures) '${c['type']}',
+      if (_at(node, ['spec', 'unschedulable']) == true) 'SchedulingDisabled',
+      if (base.text == 'Terminating') base.text,
+    ].join(', '),
+    severity: RowSeverity.warning,
+  );
+}
+
+/// Penjelasan masalah node (pesan kubelet); '' bila tidak ada.
 String nodeProblemDetail(Map<String, dynamic> node) {
-  final c = _readyCondition(node);
-  if (c == null || c['status'] == 'True') return '';
-  final message = _str(c, ['message']);
-  return message.isEmpty ? _str(c, ['reason']) : message;
+  final ready = _readyCondition(node);
+  return [
+    if (ready != null && ready['status'] != 'True')
+      ready
+    else
+      ..._pressures(node),
+  ].map((c) {
+    final message = _str(c, ['message']);
+    return message.isEmpty ? _str(c, ['reason']) : message;
+  }).where((s) => s.isNotEmpty).join('; ');
 }
 
 /// Alasan yang lebih rinci daripada teks status: pesan container yang
@@ -243,6 +291,9 @@ abstract class ScannedSection extends OverviewSection {
   /// Paling sedikit satu halaman terbaca.
   final bool read;
 
+  /// Tidak semua objek diperiksa: jangan simpulkan apa pun tentang sisanya.
+  bool get partial => truncated || failures.isNotEmpty;
+
   @override
   KubeFailure? get failure => read ? null : failures.values.firstOrNull;
 }
@@ -251,6 +302,7 @@ class NodesHealth extends ScannedSection {
   const NodesHealth({
     this.ready = 0,
     this.problems = const [],
+    this.names = const {},
     this.allocatable = const {},
     super.scanned,
     super.truncated,
@@ -261,10 +313,14 @@ class NodesHealth extends ScannedSection {
   final int ready;
   int get total => scanned;
 
-  /// Node yang tidak siap atau tidak menerima pod baru.
+  /// Node yang tidak siap, tertekan (memori/disk/PID/jaringan), di-cordon,
+  /// atau sedang dihapus. Taint tidak diperiksa.
   final List<Map<String, dynamic>> problems;
 
-  /// Kapasitas yang bisa dipakai pod, per nama node.
+  /// Nama semua node yang terbaca.
+  final Set<String> names;
+
+  /// Kapasitas yang bisa dipakai pod, per nama node (bila bisa dibaca).
   final Map<String, NodeResources> allocatable;
 }
 
@@ -286,14 +342,19 @@ class ItemsHealth extends ScannedSection {
   final int count;
 }
 
-class UsageHealth extends OverviewSection {
-  const UsageHealth({this.installed = true, this.usage, this.failure});
+class UsageHealth extends ScannedSection {
+  const UsageHealth({
+    this.installed = true,
+    this.usage,
+    super.scanned,
+    super.truncated,
+    super.failures,
+    super.read,
+  });
 
   /// Grup `metrics.k8s.io` diumumkan server.
   final bool installed;
   final Map<String, NodeResources>? usage;
-  @override
-  final KubeFailure? failure;
 }
 
 class ClusterHealth {
@@ -415,6 +476,7 @@ Future<NodesHealth> _loadNodes(
   final type = _core(s, 'Node', 'nodes');
   var ready = 0;
   final problems = <Map<String, dynamic>>[];
+  final names = <String>{};
   final allocatable = <String, NodeResources>{};
   final r = await _scan(
     client,
@@ -425,15 +487,16 @@ Future<NodesHealth> _loadNodes(
     onPage: (items) {
       for (final n in items) {
         if (_readyCondition(n)?['status'] == 'True') ready++;
-        if (_isProblem(type, n)) problems.add(n);
+        names.add(nameOf(n));
+        if (_bad(nodeStatus(n))) problems.add(n);
         final a = _resources(_at(n, ['status', 'allocatable']));
         if (a != null) allocatable[nameOf(n)] = a;
       }
     },
   );
-  // Yang tidak siap lebih dulu daripada yang hanya di-cordon.
+  // Yang tidak siap lebih dulu daripada yang tertekan / di-cordon.
   int rank(Map<String, dynamic> n) =>
-      statusOf(type, n).severity == RowSeverity.error ? 0 : 1;
+      nodeStatus(n).severity == RowSeverity.error ? 0 : 1;
   problems.sort((a, b) {
     final c = rank(a).compareTo(rank(b));
     return c != 0 ? c : nameOf(a).compareTo(nameOf(b));
@@ -441,6 +504,7 @@ Future<NodesHealth> _loadNodes(
   return NodesHealth(
     ready: ready,
     problems: problems,
+    names: names,
     allocatable: allocatable,
     scanned: r.scanned,
     truncated: r.truncated,
@@ -449,11 +513,8 @@ Future<NodesHealth> _loadNodes(
   );
 }
 
-bool _isProblem(KubeResourceType type, Map<String, dynamic> o) =>
-    switch (statusOf(type, o).severity) {
-      RowSeverity.error || RowSeverity.warning => true,
-      _ => false,
-    };
+bool _bad(Status s) =>
+    s.severity == RowSeverity.error || s.severity == RowSeverity.warning;
 
 /// Baca [type] dan simpan [kOverviewKeep] terbaru (menurut [time]) yang cocok.
 Future<ItemsHealth> _loadItems(
@@ -512,7 +573,7 @@ Future<ItemsHealth> _loadPods(
     namespaces,
     stopped,
     max: kOverviewPodScan,
-    where: (o) => _isProblem(type, o),
+    where: (o) => _bad(statusOf(type, o)),
     time: createdOf,
   );
 }
@@ -524,7 +585,11 @@ Future<ItemsHealth> _loadEvents(
   DateTime now,
   bool Function() stopped,
 ) {
-  final since = now.subtract(kOverviewEventWindow);
+  // Waktu event ditulis di cluster: ukur dengan jam server, bukan jam Mac.
+  final offset = client.clockOffset;
+  final since = now
+      .add(offset ?? -kOverviewClockSlack)
+      .subtract(kOverviewEventWindow);
   return _loadItems(
     client,
     _core(s, 'Event', 'events'),
@@ -566,9 +631,13 @@ Future<UsageHealth> _loadUsage(
       }
     },
   );
-  return r.read
-      ? UsageHealth(usage: usage)
-      : UsageHealth(failure: r.failures.values.firstOrNull);
+  return UsageHealth(
+    usage: r.read ? usage : null,
+    scanned: r.scanned,
+    truncated: r.truncated,
+    failures: r.failures,
+    read: r.read,
+  );
 }
 
 bool _never() => false;

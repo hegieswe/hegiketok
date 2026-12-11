@@ -132,6 +132,10 @@ void main() {
         ('Init:CrashLoopBackOff', RowSeverity.error),
       );
     });
+    test('Unknown (node tidak terjangkau) -> warning', () {
+      final r = statusOf(_pods, _pod(phase: 'Unknown'));
+      expect((r.text, r.severity), ('Unknown', RowSeverity.warning));
+    });
     test('Pending -> warning; Succeeded -> neutral Completed', () {
       final p = statusOf(_pods, _pod(phase: 'Pending'));
       expect((p.text, p.severity), ('Pending', RowSeverity.warning));
