@@ -25,9 +25,11 @@ import '../hosts/host_editor.dart';
 import '../hosts/host_sidebar.dart';
 import '../hosts/hosts_home.dart';
 import '../hosts/ssh_config_import.dart';
+import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
 import '../kube/global_read_only.dart';
 import '../kube/resource_summary.dart' show kubeToast;
+import '../kube/stale_cluster_dialog.dart';
 import '../server_info/server_info_tab.dart';
 import '../snippets/snippets_dialog.dart';
 import '../services/service_tab.dart';
@@ -327,15 +329,45 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   }
 
   /// Buka tab cluster untuk [ctx]. Konteks yang sudah terbuka di sebuah tab
-  /// cukup difokus (tanpa sesi & watch kedua).
-  void _openCluster(KubeContext ctx) {
-    final existing = _tabs.indexWhere(
-      (t) => t is ClusterTab && t.session.context.key == ctx.key,
-    );
-    if (existing >= 0) {
-      _select(existing);
+  /// cukup difokus (tanpa sesi & watch kedua) — kecuali kubeconfig-nya sudah
+  /// berubah: tab itu masih tersambung dengan konfigurasi lama, jadi pengguna
+  /// memilih menyambungkan ulang atau sekadar melihatnya.
+  Future<void> _openCluster(KubeContext ctx) async {
+    final open = _tabs
+        .whereType<ClusterTab>()
+        .where((t) => t.session.context.key == ctx.key)
+        .firstOrNull;
+    if (open == null) {
+      _addTab(ClusterTab(_newClusterSession(ctx)));
       return;
     }
+    if (sameConnection(open.session.context, ctx)) {
+      _select(_tabs.indexOf(open));
+      return;
+    }
+    final reconnect = await showStaleClusterDialog(
+      context,
+      old: open.session.context,
+      current: ctx,
+      protection: ref
+          .read(clusterSettingsProvider.notifier)
+          .forContext(ctx)
+          .protection,
+    );
+    if (reconnect == null || !mounted) return;
+    final index = _tabs.indexOf(open);
+    if (index < 0) return;
+    if (reconnect) {
+      // Tab baru di posisi yang sama; membuang yang lama menutup sesi,
+      // watch, dan terowongannya.
+      _releaseScope(open);
+      open.dispose();
+      setState(() => _tabs[index] = ClusterTab(_newClusterSession(ctx)));
+    }
+    _select(index);
+  }
+
+  ClusterSession _newClusterSession(KubeContext ctx) {
     ClusterSettings settings() =>
         ref.read(clusterSettingsProvider.notifier).forContext(ctx);
     SshHost? findHost(String id) {
@@ -343,7 +375,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       return hosts.where((h) => h.id == id).firstOrNull;
     }
 
-    final session = ClusterSession(
+    return ClusterSession(
       ctx,
       settings(),
       // Dibaca ulang tiap connect: "Coba lagi" memakai rute terbaru.
@@ -362,7 +394,6 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
         return connectSsh(await _credentialsFor(host));
       },
     );
-    _addTab(ClusterTab(session));
   }
 
   /// Ubah mode hanya-baca global; lihat [changeGlobalReadOnly].
@@ -384,16 +415,21 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   /// Baca ulang kubeconfig dari palet (beranda Kubernetes tidak terjangkau
   /// selagi ada tab terbuka).
   Future<void> _reloadKubeconfig() async {
-    await ref.read(kubeconfigProvider.notifier).reload();
-    if (!mounted) return;
-    final load = ref.read(kubeconfigProvider);
-    kubeToast(
-      context,
-      load.hasError
-          ? 'Kubeconfig gagal dibaca: ${load.error}'
-          : 'Kubeconfig dibaca ulang: '
-                '${load.requireValue.contexts.length} cluster.',
-    );
+    String message;
+    try {
+      await ref.read(kubeconfigProvider.notifier).reload();
+      if (!mounted) return;
+      // Bukan `requireValue`: pemuatan lain bisa masih berjalan.
+      final load = await ref.read(kubeconfigProvider.future);
+      final broken = load.problems;
+      message =
+          'Kubeconfig dibaca ulang: ${load.contexts.length} cluster.'
+          '${broken.isEmpty ? '' : ' ${broken.length} berkas bermasalah: '
+                    '${broken.map((p) => fileNameOf(p.path)).join(', ')}.'}';
+    } catch (e) {
+      message = 'Kubeconfig gagal dibaca: $e';
+    }
+    if (mounted) kubeToast(context, message);
   }
 
   void _close(int index) {
@@ -498,8 +534,9 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       onConnectHost: _openSavedHost,
       hostLinks: _hostLinks,
       onOpenCluster: _openCluster,
-      openClusterKeys: {
-        for (final t in _tabs.whereType<ClusterTab>()) t.session.context.key,
+      openClusters: {
+        for (final t in _tabs.whereType<ClusterTab>())
+          t.session.context.key: t.session.context,
       },
       commands: [
         PaletteCommand(
@@ -854,7 +891,11 @@ class _TitleBar extends StatelessWidget {
           if (globalReadOnly && MediaQuery.sizeOf(context).width < 900)
             const BrandMark()
           else
-            BrandLogo(showTag: MediaQuery.sizeOf(context).width >= 980),
+            BrandLogo(
+              showTag:
+                  MediaQuery.sizeOf(context).width >=
+                  (globalReadOnly ? 1100 : 980),
+            ),
           // Tengah: pintu masuk palet perintah — supaya ⌘K ketemu tanpa
           // harus tahu pintasannya. Jendela sempit: tinggal ikonnya.
           Expanded(

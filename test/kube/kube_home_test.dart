@@ -269,10 +269,11 @@ void main() {
     final io = SocketSpy();
     final oldHttp = HttpOverrides.current;
     HttpOverrides.global = http;
+    final oldIo = IOOverrides.current;
     IOOverrides.global = io;
     addTearDown(() {
       HttpOverrides.global = oldHttp;
-      IOOverrides.global = null;
+      IOOverrides.global = oldIo;
     });
     final env = await pumpKubeHome(tester);
     await tester.enterText(find.byType(TextField).first, 'a');
@@ -602,16 +603,14 @@ contexts:
     testWidgets('beranda + shell login: tidak ada shell sebelum tampilan '
         'Kubernetes dibuka', (tester) async {
       var envCalls = 0;
-      await pumpWorkspace(tester, overrides: [
-        kubeEnvironmentProvider.overrideWithValue(() async {
-          envCalls++;
-          // Path yang pasti tidak ada (bukan ~/.kube).
-          return {
-            'HOME': '/nonexistent-hegi-home',
-            'KUBECONFIG': '/nonexistent-hegi-home/k.yaml',
-          };
-        }),
-      ]);
+      await pumpWorkspace(tester, realKubeconfigEnvironment: () async {
+        envCalls++;
+        // Path yang pasti tidak ada (bukan ~/.kube).
+        return {
+          'HOME': '/nonexistent-hegi-home',
+          'KUBECONFIG': '/nonexistent-hegi-home/k.yaml',
+        };
+      });
       expect(envCalls, 0);
       await tester.tap(find.byKey(const Key('home.view.kube')));
       // Berkas dibaca dengan I/O sungguhan: beri waktu nyata, lalu pump.

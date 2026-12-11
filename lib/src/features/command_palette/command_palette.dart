@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -51,14 +52,15 @@ bool paletteMatches(String haystack, String query) =>
 /// Dengan [onOpenCluster], konteks Kubernetes ikut ditawarkan. Kubeconfig
 /// (berkas lokal) baru dibaca saat palet pertama kali dibuka, di latar
 /// belakang; tidak ada cluster yang dihubungi sampai salah satunya dipilih.
-/// [openClusterKeys] = konteks yang sudah punya tab.
+/// [openClusters] = konteks yang dipakai tab yang sedang terbuka, per kunci;
+/// bisa berbeda dari isi kubeconfig terbaru.
 Future<void> showCommandPalette(
   BuildContext context, {
   required void Function(SshHost host) onConnectHost,
   required List<PaletteCommand> commands,
   Map<String, HostLink> hostLinks = const {},
   void Function(KubeContext ctx)? onOpenCluster,
-  Set<String> openClusterKeys = const {},
+  Map<String, KubeContext> openClusters = const {},
 }) {
   return showDialog<void>(
     context: context,
@@ -68,14 +70,20 @@ Future<void> showCommandPalette(
       commands: commands,
       hostLinks: hostLinks,
       onOpenCluster: onOpenCluster,
-      openClusterKeys: openClusterKeys,
+      openClusters: openClusters,
     ),
   );
 }
 
 /// Konteks Kubernetes yang siap ditampilkan sebagai baris palet.
 class _Cluster {
-  const _Cluster(this.ctx, this.settings, this.file);
+  _Cluster(this.ctx, this.settings, this.file, KubeContext? openAs)
+    : open = openAs != null,
+      stale = openAs != null && !sameConnection(openAs, ctx);
+
+  /// Sudah punya tab; [stale] = tab itu memakai konfigurasi lama.
+  final bool open;
+  final bool stale;
 
   final KubeContext ctx;
   final ClusterSettings settings;
@@ -86,7 +94,7 @@ class _Cluster {
   String get label => 'Buka cluster: ${ctx.name}';
   String get server => kubeServerLabel(ctx.cluster.server);
 
-  String get haystack =>
+  late final String haystack =
       '$label ${ctx.cluster.name} $server $file ${ctx.namespace ?? ''} '
       '${settings.protection.label} kubernetes k8s kube konteks';
 }
@@ -116,11 +124,11 @@ class _CommandPalette extends ConsumerStatefulWidget {
     required this.commands,
     required this.hostLinks,
     required this.onOpenCluster,
-    required this.openClusterKeys,
+    required this.openClusters,
   });
 
   final void Function(KubeContext ctx)? onOpenCluster;
-  final Set<String> openClusterKeys;
+  final Map<String, KubeContext> openClusters;
   final void Function(SshHost host) onConnectHost;
   final List<PaletteCommand> commands;
   final Map<String, HostLink> hostLinks;
@@ -133,9 +141,6 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   final _ctrl = TextEditingController();
   final _scroll = ScrollController();
 
-  /// Menempel pada baris terpilih supaya bisa digulir agar terlihat.
-  final _selectedKey = GlobalKey();
-
   String _q = '';
   int _selected = 0;
 
@@ -145,10 +150,17 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     if (widget.onOpenCluster != null) {
       // Pembacaan sebelumnya gagal → coba lagi tiap palet dibuka; saat ada
       // tab lain, palet satu-satunya jalan untuk membuka cluster.
-      if (ref.read(kubeconfigProvider).hasError) {
-        unawaited(ref.read(kubeconfigProvider.notifier).reload());
-      }
+      if (ref.read(kubeconfigProvider).hasError) unawaited(_retry());
     }
+  }
+
+  /// Sedang mencoba lagi setelah gagal (galat lama jangan ditampilkan).
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    _retrying = true;
+    await ref.read(kubeconfigProvider.notifier).reload();
+    if (mounted) setState(() => _retrying = false);
   }
 
   @override
@@ -158,14 +170,30 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     super.dispose();
   }
 
+  List<_Cluster> _clusterCache = const [];
+  KubeconfigLoad? _cachedLoad;
+  Object? _cachedSettings;
+
+  /// Baris cluster; disusun ulang hanya bila kubeconfig atau pengaturan
+  /// cluster berubah — bukan tiap ketikan.
   List<_Cluster> _clusters(KubeconfigLoad? load) {
     if (load == null) return const [];
-    ref.watch(clusterSettingsProvider);
+    final saved = ref.watch(clusterSettingsProvider);
+    if (identical(load, _cachedLoad) && identical(saved, _cachedSettings)) {
+      return _clusterCache;
+    }
+    _cachedLoad = load;
+    _cachedSettings = saved;
     final settings = ref.read(clusterSettingsProvider.notifier);
     final files = contextFileLabels(load.contexts);
-    return [
+    return _clusterCache = [
       for (final c in load.contexts)
-        _Cluster(c, settings.forContext(c), files[c.key]!),
+        _Cluster(
+          c,
+          settings.forContext(c),
+          files[c.key]!,
+          widget.openClusters[c.key],
+        ),
     ];
   }
 
@@ -203,25 +231,44 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   /// Geser pilihan (melingkar) lalu gulir agar baris terpilih terlihat.
   void _move(int delta, int count) {
     if (count == 0) return;
-    final previous = _selected;
     setState(() => _selected = (_selected + delta) % count);
-    final forward = _selected > previous;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (_selected == 0 && _scroll.hasClients) {
-        // Baris pertama: gulir sampai puncak supaya judul bagian ikut tampil.
-        _scroll.jumpTo(0);
-        return;
+      if (!mounted || !_scroll.hasClients) return;
+      // Baris dibangun malas, jadi posisinya dihitung, bukan dicari.
+      final top = _selected == 0
+          ? 0.0
+          : _listPadding + _extents.take(_selected).fold(0.0, (a, b) => a + b);
+      var bottom =
+          _listPadding + _extents.take(_selected + 1).fold(0.0, (a, b) => a + b);
+      // Baris terakhir: sertakan jarak bawah. (maxScrollExtent hanya taksiran
+      // selama baris-baris di bawah belum dibangun.)
+      if (_selected == _extents.length - 1) bottom += _listPadding;
+      final viewport = _scroll.position.viewportDimension;
+      if (top < _scroll.offset) {
+        _scroll.jumpTo(top);
+      } else if (bottom > _scroll.offset + viewport) {
+        _scroll.jumpTo(bottom - viewport);
       }
-      final ctx = _selectedKey.currentContext;
-      if (ctx == null) return;
-      Scrollable.ensureVisible(
-        ctx,
-        alignmentPolicy: forward
-            ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
-            : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
-      );
     });
+  }
+
+  static const _listPadding = 6.0;
+  static const _maxHeight = 480.0;
+
+  /// Tinggi tiap entri (termasuk judul bagian di atasnya) pada build terakhir.
+  List<double> _extents = const [];
+
+  bool _startsSection(List<_Entry> entries, int i) =>
+      i == 0 || entries[i].section != entries[i - 1].section;
+
+  double _extentOf(List<_Entry> entries, int i, double scale) {
+    final e = entries[i];
+    final row = e.cluster?.stale ?? false
+        ? 68.0
+        : e.command == null
+        ? 51.0
+        : 44.0;
+    return (row + (_startsSection(entries, i) ? 26.0 : 0.0)) * scale;
   }
 
   @override
@@ -233,13 +280,21 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     final entries = _entries(hosts, _clusters(kube?.value));
     final count = entries.length;
     final selected = count == 0 ? -1 : _selected.clamp(0, count - 1);
+    final scale = math.max(1.0, MediaQuery.textScalerOf(context).scale(1));
+    _extents = [for (var i = 0; i < count; i++) _extentOf(entries, i, scale)];
+    final listHeight = _extents.fold(_listPadding * 2, (a, b) => a + b);
+    // Tepi atas hanya bergantung pada tinggi jendela, bukan pada isi: baris
+    // yang sudah tampil tidak bergeser saat cluster menyusul.
+    final window = MediaQuery.sizeOf(context).height;
+    final top = math.max(12.0, (window - _maxHeight) * 0.275);
 
-    return Align(
-      alignment: const Alignment(0, -0.45),
+    return Container(
+      alignment: Alignment.topCenter,
+      padding: EdgeInsets.only(top: top, bottom: 12),
       child: Material(
         color: Colors.transparent,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 580, maxHeight: 480),
+          constraints: const BoxConstraints(maxWidth: 580, maxHeight: _maxHeight),
           child: Container(
             decoration: BoxDecoration(
               color: AppTheme.surfaceHigh,
@@ -280,22 +335,34 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                     child: count == 0
                         ? _empty(
                             loading:
-                                kube != null && !kube.hasValue && !kube.hasError,
+                                _retrying ||
+                                (kube != null &&
+                                    !kube.hasValue &&
+                                    !kube.hasError),
                           )
-                        : SingleChildScrollView(
-                            controller: _scroll,
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                for (var i = 0; i < count; i++) ...[
-                                  if (i == 0 ||
-                                      entries[i].section !=
-                                          entries[i - 1].section)
-                                    _sectionLabel(entries[i].section),
-                                  _row(entries[i], i, i == selected),
+                        : SizedBox(
+                            height: listHeight,
+                            child: ListView.builder(
+                              controller: _scroll,
+                              padding: const EdgeInsets.symmetric(
+                                vertical: _listPadding,
+                              ),
+                              itemCount: count,
+                              itemExtentBuilder: (i, _) =>
+                                  i < count ? _extents[i] : null,
+                              itemBuilder: (_, i) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (_startsSection(entries, i))
+                                    SizedBox(
+                                      height: 26 * scale,
+                                      child: _sectionLabel(entries[i].section),
+                                    ),
+                                  Expanded(
+                                    child: _row(entries[i], i, i == selected),
+                                  ),
                                 ],
-                              ],
+                              ),
                             ),
                           ),
                   ),
@@ -373,6 +440,8 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     String? detail;
     if (kube == null) {
       return const SizedBox.shrink();
+    } else if (_retrying) {
+      text = 'Memuat cluster…';
     } else if (kube.hasError) {
       text = 'Kubeconfig gagal dibaca';
       detail = '${kube.error}';
@@ -455,10 +524,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     final subtitle =
         host?.subtitle ??
         (cluster == null ? null : '${cluster.file}  ·  ${cluster.server}');
-    final open =
-        cluster != null && widget.openClusterKeys.contains(cluster.ctx.key);
     return Padding(
-      key: selected ? _selectedKey : null,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
       child: MouseRegion(
         // onHover (bukan onEnter): pilihan hanya ikut bila mouse BENAR-BENAR
@@ -518,12 +584,22 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                             fontSize: 11.5,
                           ),
                         ),
+                      if (cluster?.stale ?? false)
+                        Text(
+                          'Terbuka dengan konfigurasi lama',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppTheme.warning,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                     ],
                   ),
                 ),
                 if (cluster != null) ...[
                   const SizedBox(width: 8),
-                  if (open) ...[
+                  if (cluster.open && !cluster.stale) ...[
                     Text(
                       'Sudah terbuka',
                       style: TextStyle(color: AppTheme.textFaint, fontSize: 11),

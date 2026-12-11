@@ -11,6 +11,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../../util/search.dart';
 import 'cluster_settings_dialog.dart';
+import 'resource_summary.dart' show kubeToast;
 
 /// Beranda Kubernetes: kartu tiap konteks kubeconfig (nama, server, berkas
 /// asal, tingkat perlindungan, bastion), baris peringatan untuk berkas yang
@@ -195,6 +196,14 @@ class _KubeHomeState extends ConsumerState<KubeHome> {
     );
   }
 
+  Future<void> _addFile() async {
+    try {
+      await pickAndAddKubeconfig(ref);
+    } catch (e) {
+      if (mounted) kubeToast(context, 'Berkas tidak bisa ditambahkan: $e');
+    }
+  }
+
   Widget _empty() {
     return Center(
       child: SingleChildScrollView(
@@ -236,7 +245,7 @@ class _KubeHomeState extends ConsumerState<KubeHome> {
             ),
             const SizedBox(height: 22),
             FilledButton.icon(
-              onPressed: () => pickAndAddKubeconfig(ref),
+              onPressed: _addFile,
               style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.accent,
                 foregroundColor: AppTheme.onAccent,

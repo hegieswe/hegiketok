@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:yaml/yaml.dart';
 
 /// Model dan parser kubeconfig. Hanya membaca berkas, tidak pernah menulis.
@@ -84,6 +85,42 @@ class KubeContext {
   final String? namespace;
 
   String get key => '$sourcePath#$name';
+}
+
+/// Apakah [a] dan [b] menghasilkan koneksi yang sama: server, TLS, proxy, dan
+/// semua isian pengguna/kredensial. Namespace bawaan diabaikan — ia tidak
+/// mengubah ke mana atau sebagai siapa tab tersambung.
+///
+/// Hanya mengembalikan ya/tidak: nilai kredensial tidak pernah keluar dari
+/// sini (pesan, log, atau galat).
+bool sameConnection(KubeContext a, KubeContext b) {
+  final ca = a.cluster, cb = b.cluster;
+  final ua = a.user, ub = b.user;
+  final ea = ua.exec, eb = ub.exec;
+  return ca.name == cb.name &&
+      ca.server == cb.server &&
+      ca.caData == cb.caData &&
+      ca.caFile == cb.caFile &&
+      ca.insecureSkipTlsVerify == cb.insecureSkipTlsVerify &&
+      ca.tlsServerName == cb.tlsServerName &&
+      ca.proxyUrl == cb.proxyUrl &&
+      ua.name == ub.name &&
+      ua.token == ub.token &&
+      ua.tokenFile == ub.tokenFile &&
+      ua.clientCertData == ub.clientCertData &&
+      ua.clientCertFile == ub.clientCertFile &&
+      ua.clientKeyData == ub.clientKeyData &&
+      ua.clientKeyFile == ub.clientKeyFile &&
+      ua.authProviderName == ub.authProviderName &&
+      ua.username == ub.username &&
+      ua.password == ub.password &&
+      (ea == null) == (eb == null) &&
+      (ea == null ||
+          (ea.command == eb!.command &&
+              ea.apiVersion == eb.apiVersion &&
+              ea.interactiveMode == eb.interactiveMode &&
+              listEquals(ea.args, eb.args) &&
+              mapEquals(ea.env, eb.env)));
 }
 
 class KubeconfigProblem {

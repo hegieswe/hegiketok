@@ -1,6 +1,7 @@
 // Menjalankan app utuh (HegiKetokApp + WorkspaceScreen) di dalam testWidgets
 // dengan repository host & preferensi tiruan — tanpa jaringan, tanpa Keychain,
 // tanpa PTY. Dipakai tes perilaku maupun tinjauan visual.
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -21,6 +22,7 @@ import 'package:xterm/xterm.dart';
 
 import 'demo_sessions.dart';
 import 'fakes.dart';
+import 'kube_guard.dart';
 
 /// Host contoh (data fiktif) untuk mengisi layar.
 List<SshHost> sampleHosts() => const [
@@ -94,21 +96,47 @@ SshCredentials demoCreds(SshHost h) => SshCredentials(
 /// Pengaman: palet perintah, beranda Kubernetes, dan pengaturan membaca
 /// kubeconfig — di pengujian TIDAK boleh sampai ke ~/.kube atau menjalankan
 /// shell login sungguhan. Yang sudah diganti pemanggil lewat [overrides]
-/// tidak diganti lagi (Riverpod menolak override ganda). Pemanggil yang hanya
-/// mengganti `kubeEnvironmentProvider` sengaja menguji pembaca aslinya
-/// terhadap HOME/KUBECONFIG palsu buatannya.
-List<Override> safeKubeOverrides(List<Override> overrides) {
+/// tidak diganti lagi (Riverpod menolak override ganda).
+///
+/// Pembaca ASLI hanya dipakai bila diminta terang-terangan lewat
+/// [realKubeconfigEnvironment], yang wajib memberi HOME dan KUBECONFIG
+/// buatan. Mengganti `kubeEnvironmentProvider` saja tidak mengaktifkannya.
+List<Override> safeKubeOverrides(
+  List<Override> overrides, {
+  Future<Map<String, String>> Function()? realKubeconfigEnvironment,
+}) {
   final taken = {for (final o in overrides) (o as dynamic).origin};
-  final ownEnvironment = taken.contains(kubeEnvironmentProvider);
+  final real = realKubeconfigEnvironment;
+  if (real != null &&
+      (taken.contains(kubeEnvironmentProvider) ||
+          taken.contains(kubeconfigLoaderProvider))) {
+    throw ArgumentError('realKubeconfigEnvironment tidak bisa digabung dengan '
+        'override lingkungan/pembaca kubeconfig.');
+  }
   return [
-    if (!ownEnvironment)
-      kubeEnvironmentProvider.overrideWithValue(() async => const {
-            'HOME': '/nonexistent-hegi-home',
-            'KUBECONFIG': '/nonexistent-hegi-home/config',
-          }),
-    if (!ownEnvironment && !taken.contains(kubeconfigLoaderProvider))
-      kubeconfigLoaderProvider
-          .overrideWithValue((_) async => const KubeconfigLoad()),
+    if (real != null)
+      kubeEnvironmentProvider.overrideWithValue(() async {
+        final env = await real();
+        // Nilai kosong membuat pembaca asli jatuh ke environment proses.
+        final home = env['HOME'] ?? '', files = env['KUBECONFIG'] ?? '';
+        if (home.isEmpty ||
+            home == Platform.environment['HOME'] ||
+            files.split(':').every((f) => f.isEmpty)) {
+          kubeViolation('Pembaca kubeconfig asli butuh HOME dan KUBECONFIG '
+              'buatan di pengujian.');
+        }
+        return env;
+      })
+    else ...[
+      if (!taken.contains(kubeEnvironmentProvider))
+        kubeEnvironmentProvider.overrideWithValue(() async => const {
+              'HOME': '/nonexistent-hegi-home',
+              'KUBECONFIG': '/nonexistent-hegi-home/config',
+            }),
+      if (!taken.contains(kubeconfigLoaderProvider))
+        kubeconfigLoaderProvider
+            .overrideWithValue((_) async => const KubeconfigLoad()),
+    ],
     if (!taken.contains(kubeconfigFilePickerProvider))
       kubeconfigFilePickerProvider.overrideWithValue(() async => null),
   ];
@@ -131,6 +159,7 @@ Future<void> pumpWorkspace(
   Widget Function(Widget app)? wrap,
   List<Override> overrides = const [],
   Map<String, Object> initialPrefs = const {},
+  Future<Map<String, String>> Function()? realKubeconfigEnvironment,
 }) async {
   tester.view.devicePixelRatio = pixelRatio;
   tester.view.physicalSize = ui.Size(width * pixelRatio, height * pixelRatio);
@@ -151,7 +180,8 @@ Future<void> pumpWorkspace(
       sharedPrefsProvider.overrideWithValue(prefs),
       hostRepositoryProvider.overrideWithValue(
           FakeHostRepository(hosts: hosts ?? sampleHosts())),
-      ...safeKubeOverrides(overrides),
+      ...safeKubeOverrides(overrides,
+          realKubeconfigEnvironment: realKubeconfigEnvironment),
       ...overrides,
     ],
     child: HegiKetokApp(

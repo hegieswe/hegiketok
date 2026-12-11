@@ -473,29 +473,37 @@ String fileNameOf(String path) {
 /// saja, ditambah folder induk secukupnya bila ada konteks bernama sama dari
 /// berkas yang nama berkasnya juga sama.
 Map<String, String> contextFileLabels(List<KubeContext> contexts) {
-  String tail(String path, int n) {
-    final parts = path.split('/');
-    return parts.length <= n
-        ? path
-        : parts.sublist(parts.length - n).join('/');
-  }
+  String tail(List<String> parts, int n) =>
+      parts.sublist(parts.length - n).join('/');
 
-  return {
-    for (final c in contexts)
-      c.key: () {
-        final others = [
-          for (final o in contexts)
-            if (o.name == c.name && o.sourcePath != c.sourcePath) o.sourcePath,
-        ];
-        final depth = c.sourcePath.split('/').length;
-        var n = 1;
-        while (n < depth &&
-            others.any((p) => tail(p, n) == tail(c.sourcePath, n))) {
-          n++;
+  // Hanya konteks bernama sama yang perlu dibedakan.
+  final byName = <String, Set<String>>{};
+  for (final c in contexts) {
+    (byName[c.name] ??= {}).add(c.sourcePath);
+  }
+  final labels = <(String, String), String>{};
+  byName.forEach((name, paths) {
+    var open = {for (final p in paths) p: p.split('/')};
+    for (var n = 1; open.isNotEmpty; n++) {
+      final groups = <String, List<String>>{};
+      for (final e in open.entries) {
+        final label = n >= e.value.length ? e.key : tail(e.value, n);
+        (groups[label] ??= []).add(e.key);
+      }
+      final next = <String, List<String>>{};
+      groups.forEach((label, same) {
+        for (final p in same) {
+          if (same.length == 1 || n >= open[p]!.length) {
+            labels[(name, p)] = label;
+          } else {
+            next[p] = open[p]!;
+          }
         }
-        return tail(c.sourcePath, n);
-      }(),
-  };
+      });
+      open = next;
+    }
+  });
+  return {for (final c in contexts) c.key: labels[(c.name, c.sourcePath)]!};
 }
 
 // ─────────────────────────── Berkas kubeconfig ───────────────────────────
