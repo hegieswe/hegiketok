@@ -5,7 +5,7 @@ import 'dart:io';
 import 'kubeconfig.dart';
 import 'shell_env.dart';
 
-export 'shell_env.dart' show ProcessRunner;
+export 'shell_env.dart' show ProcessRunner, ProcessStarter;
 
 /// Kredensial hasil resolusi. Hanya di memori, tidak pernah disimpan/dilog.
 class KubeCredential {
@@ -46,7 +46,7 @@ class KubeCredentialProvider {
     ProcessRunner? run,
     Future<Map<String, String>> Function()? env,
     DateTime Function()? now,
-  }) : _run = run ?? _defaultRun,
+  }) : _run = run ?? defaultExecRunner,
        _env = env ?? loginShellEnvironment,
        _now = now ?? DateTime.now;
 
@@ -57,15 +57,26 @@ class KubeCredentialProvider {
 
   KubeCredential? _cached;
   Future<KubeCredential>? _inFlight;
+  int _generation = 0;
 
-  void invalidate() => _cached = null;
+  void invalidate() {
+    _generation++;
+    _cached = null;
+    _inFlight = null;
+  }
 
   Future<KubeCredential> get() {
     final exec = user.exec;
     if (exec == null) return _static();
     final c = _cached;
     if (c != null && !_expired(c)) return Future.value(c);
-    return _inFlight ??= _runExec(exec).whenComplete(() => _inFlight = null);
+    final existing = _inFlight;
+    if (existing != null) return existing;
+    late final Future<KubeCredential> f;
+    f = _runExec(exec).whenComplete(() {
+      if (identical(_inFlight, f)) _inFlight = null;
+    });
+    return _inFlight = f;
   }
 
   bool _expired(KubeCredential c) {
@@ -126,6 +137,7 @@ class KubeCredentialProvider {
   }
 
   Future<KubeCredential> _runExec(KubeExecConfig exec) async {
+    final gen = _generation;
     if (exec.interactiveMode == 'Always') {
       throw KubeAuthException(
         'Plugin `${exec.command}` butuh login interaktif.',
@@ -159,7 +171,7 @@ class KubeCredentialProvider {
       );
     }
     final cred = _parse(r.stdout.toString(), exec);
-    _cached = cred;
+    if (gen == _generation) _cached = cred;
     return cred;
   }
 
@@ -210,10 +222,11 @@ class KubeCredentialProvider {
 
 /// Resolusi perintah memakai PATH dari environment shell login (PATH proses
 /// GUI terlalu minim).
-Future<ProcessResult> _defaultRun(
+Future<ProcessResult> defaultExecRunner(
   String exe,
   List<String> args, {
   Map<String, String>? environment,
+  ProcessStarter? start,
 }) async {
   final env = environment ?? Platform.environment;
   var path = exe;
@@ -227,13 +240,11 @@ Future<ProcessResult> _defaultRun(
     if (found == null) return ProcessResult(0, 127, '', '$exe: not found');
     path = found;
   }
-  return Process.run(
+  return runKilling(
     path,
     args,
     environment: env,
     includeParentEnvironment: false,
-  ).timeout(
-    const Duration(seconds: 30),
-    onTimeout: () => ProcessResult(0, 124, '', 'timeout'),
+    start: start,
   );
 }
