@@ -365,7 +365,7 @@ class KubeClient {
         timeout: timeout ?? requestTimeout,
       );
       deadline = d;
-      final bytes = await d.guard(_readAll(res));
+      final bytes = await d.readBody(res);
       d.cancel();
       final j = await decodeKubeJson(bytes);
       if (j is! Map<String, dynamic>) {
@@ -408,7 +408,14 @@ class KubeClient {
   /// didapat). Bila waktunya habis, permintaan diputus dan semua kelanjutan
   /// yang datang terlambat (koneksi, respons, 401) diabaikan/diputus — tidak
   /// ada yang terkirim atau diulang setelah batas waktu. Pemanggil memakai
-  /// deadline yang dikembalikan untuk membaca body (stream boleh tidak).
+  /// deadline yang dikembalikan untuk membaca body: [_Deadline.readBody]
+  /// memutus socket bila batas waktu habis di tengah body.
+  ///
+  /// Pemanggil streaming (watch, log — Task 6 dst.) WAJIB memanggil
+  /// `d.cancel()` begitu header diterima, agar batas waktu permintaan tidak
+  /// memutus stream yang sah; dan untuk menghentikan stream, WAJIB
+  /// membatalkan langganan respons (`subscription.cancel()` menutup
+  /// socket-nya). HttpClient tidak punya batas waktu baca sendiri.
   Future<(HttpClientResponse, _Deadline)> _send(
     String method,
     String path, {
@@ -432,7 +439,7 @@ class KubeClient {
         rethrow;
       }
       if (res.statusCode == 401 && attempt == 0) {
-        await d.guard(res.drain<void>()).catchError((_) {});
+        await d.readBody(res).then((_) {}, onError: (_) {});
         d.cancel();
         // Batas waktu habis saat membuang body 401: jangan login ulang.
         if (d.expired) throw d.error;
@@ -486,7 +493,7 @@ class KubeClient {
   ) async {
     List<int> bytes;
     try {
-      bytes = await d.guard(_readAll(res));
+      bytes = await d.readBody(res);
     } catch (_) {
       bytes = const [];
     }
@@ -509,14 +516,6 @@ class KubeClient {
       request: info,
       location: res.headers.value(HttpHeaders.locationHeader),
     );
-  }
-
-  Future<Uint8List> _readAll(HttpClientResponse res) async {
-    final b = BytesBuilder(copy: false);
-    await for (final chunk in res) {
-      b.add(chunk);
-    }
-    return b.takeBytes();
   }
 }
 
@@ -579,6 +578,38 @@ class _Deadline {
         if (!c.isCompleted) c.completeError(e, st);
       },
     );
+    return c.future;
+  }
+
+  /// Baca seluruh body [res]. Bila batas waktu habis di tengah jalan,
+  /// langganan dibatalkan — itu menutup socket (`abort()` tidak lagi
+  /// berpengaruh setelah header diterima) — lalu [TimeoutException].
+  Future<Uint8List> readBody(HttpClientResponse res) {
+    final b = BytesBuilder(copy: false);
+    final c = Completer<Uint8List>();
+    late final StreamSubscription<List<int>> sub;
+    void stop() {
+      sub.cancel();
+      if (!c.isCompleted) c.completeError(error);
+    }
+
+    sub = res.listen(
+      b.add,
+      onDone: () {
+        _waiters.remove(stop);
+        if (!c.isCompleted) c.complete(b.takeBytes());
+      },
+      onError: (Object e, StackTrace st) {
+        _waiters.remove(stop);
+        if (!c.isCompleted) c.completeError(e, st);
+      },
+      cancelOnError: true,
+    );
+    if (expired) {
+      stop();
+    } else {
+      _waiters.add(stop);
+    }
     return c.future;
   }
 
