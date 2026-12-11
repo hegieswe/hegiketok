@@ -54,10 +54,44 @@ class ClusterSettings {
       };
 }
 
+/// Penyimpanan app menolak sebuah pengaturan.
+class KubeSettingsNotSaved implements Exception {
+  const KubeSettingsNotSaved();
+
+  @override
+  String toString() =>
+      'penyimpanan app menolak perubahan. Periksa ruang disk, lalu coba lagi.';
+}
+
 class ClusterSettingsRepository {
   ClusterSettingsRepository(this._prefs);
 
   final SharedPreferences _prefs;
+
+  /// Nilai sebelum penulisan yang GAGAL. SharedPreferences mengubah
+  /// cache-nya sebelum tulisannya berhasil; tanpa ini pengaturan yang
+  /// dilaporkan gagal tetap diam-diam berlaku.
+  final _kept = <String, Object?>{};
+
+  Object? _read(String key) =>
+      _kept.containsKey(key) ? _kept[key] : _prefs.get(key);
+
+  /// Tulis [key]; melempar bila gagal ATAU ditolak (`false`), dan nilai lama
+  /// tetap yang terbaca.
+  Future<void> _write(String key, Future<bool> Function() write) async {
+    final before = _read(key);
+    var ok = false;
+    try {
+      ok = await write();
+    } finally {
+      if (ok) {
+        _kept.remove(key);
+      } else {
+        _kept[key] = before;
+      }
+    }
+    if (!ok) throw const KubeSettingsNotSaved();
+  }
 
   static const _globalKey = 'kube.globalReadOnly';
   static const _extraKey = 'kube.extraKubeconfigs';
@@ -73,7 +107,7 @@ class ClusterSettingsRepository {
       : ClusterSettings(contextKey: ctx.key);
 
   ClusterSettings forContext(KubeContext ctx) {
-    final raw = _prefs.get(_keyFor(ctx.key));
+    final raw = _read(_keyFor(ctx.key));
     if (raw is! String) return _defaults(ctx);
     try {
       final j = jsonDecode(raw);
@@ -97,29 +131,27 @@ class ClusterSettingsRepository {
     }
   }
 
-  Future<void> save(ClusterSettings s) async {
-    await _prefs.setString(_keyFor(s.contextKey), jsonEncode(s.toJson()));
+  /// Melempar bila tidak tersimpan (lihat [_write]).
+  Future<void> save(ClusterSettings s) {
+    final key = _keyFor(s.contextKey);
+    return _write(key, () => _prefs.setString(key, jsonEncode(s.toJson())));
   }
 
   List<String> extraKubeconfigFiles() {
-    try {
-      return _prefs.getStringList(_extraKey) ?? const [];
-    } catch (_) {
-      return const [];
-    }
+    final raw = _read(_extraKey);
+    return raw is List && raw.every((e) => e is String)
+        ? raw.cast<String>()
+        : const [];
   }
 
-  Future<void> setExtraKubeconfigFiles(List<String> paths) async {
-    await _prefs.setStringList(_extraKey, paths);
-  }
+  /// Melempar bila tidak tersimpan (lihat [_write]).
+  Future<void> setExtraKubeconfigFiles(List<String> paths) =>
+      _write(_extraKey, () => _prefs.setStringList(_extraKey, paths));
 
-  bool get globalReadOnly => _prefs.getBool(_globalKey) ?? false;
+  bool get globalReadOnly => _read(_globalKey) == true;
 
   /// Melempar bila penyimpanan menolak — pemanggil wajib memberi tahu
   /// pengguna, bukan menganggapnya tersimpan.
-  Future<void> setGlobalReadOnly(bool v) async {
-    if (!await _prefs.setBool(_globalKey, v)) {
-      throw StateError('Mode hanya-baca global tidak bisa disimpan.');
-    }
-  }
+  Future<void> setGlobalReadOnly(bool v) =>
+      _write(_globalKey, () => _prefs.setBool(_globalKey, v));
 }

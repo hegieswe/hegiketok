@@ -17,6 +17,7 @@ import '../../ssh/handshake_stepper.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'cluster_overview.dart';
+import 'cluster_settings_dialog.dart' show kubeServerLabel;
 import 'namespace_picker.dart';
 import 'protection_banner.dart';
 import 'resource_detail.dart';
@@ -826,6 +827,7 @@ class _ClusterViewState extends State<ClusterView> {
 
   Widget _navPane({required double width}) {
     final version = _session.version?.gitVersion;
+    final server = kubeServerLabel(_session.context.cluster.server);
     return Container(
       width: width,
       decoration: BoxDecoration(
@@ -865,6 +867,21 @@ class _ClusterViewState extends State<ClusterView> {
                           color: AppTheme.textPrimary,
                           fontSize: 13,
                           fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      // Ke mana tab ini NYATANYA tersambung (kubeconfig bisa
+                      // sudah berubah sejak tab dibuka).
+                      Tooltip(
+                        message: 'Server: $server',
+                        child: Text(
+                          server,
+                          key: const Key('kube.header.server'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppTheme.textMuted,
+                            fontSize: 11,
+                          ),
                         ),
                       ),
                       if (version != null && version.isNotEmpty)

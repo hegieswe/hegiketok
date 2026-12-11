@@ -111,11 +111,11 @@ void main() {
         (tester) async {
       await _open(tester);
       expect(find.text('HOST'), findsOneWidget);
-      expect(find.text('AKSI'), findsOneWidget);
       expect(find.text('bastion'), findsOneWidget);
-      expect(find.text('Terminal lokal baru'), findsOneWidget);
-      expect(find.text('⌘T'), findsOneWidget);
-      expect(find.text('⌘N'), findsOneWidget);
+      // Aksi ada di bawah batas gulir (dibangun, belum terlihat).
+      for (final t in ['AKSI', 'Terminal lokal baru', '⌘T', '⌘N']) {
+        expect(find.text(t, skipOffstage: false), findsOneWidget, reason: t);
+      }
       expect(find.text('11 hasil'), findsOneWidget); // 8 host + 3 aksi
       // Baris pertama terpilih sejak awal.
       expect(find.text('Sambungkan'), findsOneWidget);
@@ -262,7 +262,8 @@ void main() {
     testWidgets('klik aksi menjalankannya', (tester) async {
       final log = await _open(tester);
       // Aksi ada di bawah daftar host → gulir dulu sampai terlihat.
-      await tester.ensureVisible(find.text('Host baru…'));
+      await tester.ensureVisible(
+          find.text('Host baru…', skipOffstage: false));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Host baru…'));
       await tester.pumpAndSettle();

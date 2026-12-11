@@ -742,9 +742,11 @@ void main() {
   scene('kube palet', (tester, theme) async {
     final api = await labApi(tester);
     final session = fakeSession(api, name: 'acme-prod', namespace: 'default');
+    final stale = fakeSession(api, name: 'gudang');
     final load = KubeconfigLoad(
       contexts: [
         session.context,
+        _kctx('gudang', '/tes/config', 'https://10.50.0.9:6443'),
         ..._kubeLoad.contexts,
         _kctx('dev-cluster', '/Users/demo/kube/klien-b.yaml',
             'https://10.44.0.5:6443'),
@@ -756,13 +758,23 @@ void main() {
         settle: false,
         prefs: _kubePrefs,
         overrides: _kubeOverrides(load),
-        tabs: [...demoTabs(), InitialWorkspaceTab(ClusterTab(session))]);
+        tabs: [
+          ...demoTabs(),
+          InitialWorkspaceTab(ClusterTab(session)),
+          // Tab dengan konfigurasi yang sudah berubah di kubeconfig.
+          InitialWorkspaceTab(ClusterTab(stale)),
+        ]);
     await pressChord(tester, LogicalKeyboardKey.keyK);
     await settleBriefly(tester);
     await tester.enterText(
         find.byKey(const Key('palette.search')), 'buka cluster');
     await settleBriefly(tester);
     await shoot(tester, 'kube-palette-$theme');
+    await tester.enterText(find.byKey(const Key('palette.search')), 'gudang');
+    await settleBriefly(tester);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-stale-dialog-$theme');
     await closeCluster(tester, api);
   });
 

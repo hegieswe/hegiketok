@@ -195,4 +195,102 @@ void main() {
       expect(l.currentContext, 'same');
     });
   });
+
+  group('sameConnection', () {
+    KubeContext make({
+      String server = 'https://a:6443',
+      String? ca,
+      String? caFile,
+      bool insecure = false,
+      String? tlsName,
+      String? proxy,
+      String? token,
+      String? tokenFile,
+      String? cert,
+      String? certFile,
+      String? key,
+      String? keyFile,
+      String? username,
+      String? password,
+      String? authProvider,
+      KubeExecConfig? exec,
+      String? ns,
+    }) => KubeContext(
+      sourcePath: '/c',
+      name: 'x',
+      namespace: ns,
+      cluster: KubeCluster(
+        name: 'c',
+        server: Uri.parse(server),
+        caData: ca,
+        caFile: caFile,
+        insecureSkipTlsVerify: insecure,
+        tlsServerName: tlsName,
+        proxyUrl: proxy == null ? null : Uri.parse(proxy),
+      ),
+      user: KubeUser(
+        name: 'u',
+        token: token,
+        tokenFile: tokenFile,
+        clientCertData: cert,
+        clientCertFile: certFile,
+        clientKeyData: key,
+        clientKeyFile: keyFile,
+        username: username,
+        password: password,
+        authProviderName: authProvider,
+        exec: exec,
+      ),
+    );
+    KubeExecConfig exec(List<String> args, Map<String, String> env) =>
+        KubeExecConfig(command: 'aws', args: args, env: env);
+
+    test('isi sama (objek berbeda) atau hanya namespace berbeda → sama', () {
+      expect(sameConnection(make(), make(ns: 'lain')), isTrue);
+      expect(
+        sameConnection(
+          make(exec: exec(['a'], {'K': 'v'})),
+          make(exec: exec(['a'], {'K': 'v'})),
+        ),
+        isTrue,
+      );
+    });
+
+    test('tiap isian koneksi/kredensial yang berubah terdeteksi', () {
+      for (final other in [
+        make(server: 'https://b:6443'),
+        make(ca: 'x'),
+        make(caFile: 'x'),
+        make(insecure: true),
+        make(tlsName: 'x'),
+        make(proxy: 'http://p'),
+        make(token: 'x'),
+        make(tokenFile: 'x'),
+        make(cert: 'x'),
+        make(certFile: 'x'),
+        make(key: 'x'),
+        make(keyFile: 'x'),
+        make(username: 'x'),
+        make(password: 'x'),
+        make(authProvider: 'x'),
+        make(exec: exec(const [], const {})),
+      ]) {
+        expect(sameConnection(make(), other), isFalse);
+      }
+      expect(
+        sameConnection(
+          make(exec: exec(['a'], {})),
+          make(exec: exec(['b'], {})),
+        ),
+        isFalse,
+      );
+      expect(
+        sameConnection(
+          make(exec: exec([], {'K': '1'})),
+          make(exec: exec([], {'K': '2'})),
+        ),
+        isFalse,
+      );
+    });
+  });
 }
