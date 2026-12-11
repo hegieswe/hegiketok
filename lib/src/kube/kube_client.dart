@@ -1,6 +1,7 @@
 // Klien API Kubernetes native: permintaan JSON ber-auth, versi, discovery
 // (aggregated v2 dengan jatuh ke per-group), dan pemeriksaan izin
-// (SelfSubjectAccessReview).
+// (SelfSubjectAccessReview), LIST bertahap (`limit` + `continue`), dan WATCH
+// (stream JSON per baris).
 //
 // Setiap kegagalan dilempar sebagai [KubeFailure] (lihat `kube_errors.dart`).
 // Token hanya dipakai di header `Authorization`; tidak pernah dilog atau masuk
@@ -9,6 +10,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'kube_credentials.dart';
@@ -128,6 +130,68 @@ Future<dynamic> decodeKubeJson(List<int> bytes) {
 }
 
 dynamic _decode(List<int> bytes) => json.fuse(utf8).decode(bytes);
+
+/// Satu halaman hasil LIST bertahap.
+class KubeListPage {
+  const KubeListPage({
+    required this.items,
+    required this.resourceVersion,
+    required this.last,
+  });
+
+  final List<Map<String, dynamic>> items;
+
+  /// resourceVersion daftar (sama untuk semua halaman satu LIST).
+  final String resourceVersion;
+
+  /// true pada halaman terakhir (tidak ada `continue`).
+  final bool last;
+}
+
+enum KubeWatchType { added, modified, deleted, bookmark, error }
+
+/// Satu event WATCH. Untuk [KubeWatchType.error], [object] berupa `Status`.
+class KubeWatchEvent {
+  const KubeWatchEvent(this.type, this.object);
+
+  final KubeWatchType type;
+  final Map<String, dynamic> object;
+
+  static const _types = {
+    'ADDED': KubeWatchType.added,
+    'MODIFIED': KubeWatchType.modified,
+    'DELETED': KubeWatchType.deleted,
+    'BOOKMARK': KubeWatchType.bookmark,
+    'ERROR': KubeWatchType.error,
+  };
+
+  /// Event dari satu baris JSON; null untuk tipe yang tidak dikenal.
+  /// [FormatException] bila barisnya bukan event yang sah.
+  static KubeWatchEvent? parse(String line) {
+    final j = json.decode(line);
+    if (j is! Map<String, dynamic>) {
+      throw const FormatException('event watch bukan objek JSON');
+    }
+    final type = _types[j['type']];
+    if (type == null) return null;
+    final o = j['object'];
+    if (o is! Map<String, dynamic>) {
+      throw const FormatException('event watch tanpa objek');
+    }
+    return KubeWatchEvent(type, o);
+  }
+}
+
+/// Uraikan body WATCH (JSON per baris) menjadi event. Baris boleh terbelah
+/// antar-chunk dan satu chunk boleh berisi banyak baris; baris kosong dan
+/// tipe yang tidak dikenal dilewati.
+Stream<KubeWatchEvent> parseWatchLines(Stream<List<int>> body) => body
+    .transform(utf8.decoder)
+    .transform(const LineSplitter())
+    .where((l) => l.trim().isNotEmpty)
+    .map(KubeWatchEvent.parse)
+    .where((e) => e != null)
+    .cast<KubeWatchEvent>();
 
 const _aggregatedAccept =
     'application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,'
@@ -340,6 +404,145 @@ class KubeClient {
       body: utf8.encode(jsonEncode(body)),
     );
     return j['status']?['allowed'] == true;
+  }
+
+  /// LIST bertahap: satu [KubeListPage] per halaman ([limit] objek), hingga
+  /// halaman terakhir. Body besar di-decode di isolate. Galat dilempar ke
+  /// stream sebagai [KubeFailure] (410 = token `continue` kedaluwarsa →
+  /// mulai LIST dari awal). Membatalkan langganan menghentikan halaman
+  /// berikutnya; permintaan yang sedang berjalan dibiarkan selesai.
+  Stream<KubeListPage> listPages(
+    KubeResourceType type, {
+    String? namespace,
+    int limit = 500,
+    String? labelSelector,
+    String? fieldSelector,
+  }) async* {
+    String? cont;
+    do {
+      final j = await _json(
+        'GET',
+        type.path(namespace: namespace),
+        query: {
+          'limit': '$limit',
+          'continue': ?cont,
+          'labelSelector': ?labelSelector,
+          'fieldSelector': ?fieldSelector,
+        },
+      );
+      final page = await _parsing(() async {
+        final meta = j['metadata'] as Map<String, dynamic>? ?? const {};
+        final next = meta['continue'] as String?;
+        cont = next == null || next.isEmpty ? null : next;
+        return KubeListPage(
+          items: [
+            for (final o in (j['items'] as List? ?? const []))
+              o as Map<String, dynamic>,
+          ],
+          resourceVersion: meta['resourceVersion'] as String? ?? '',
+          last: cont == null,
+        );
+      });
+      yield page;
+    } while (cont != null);
+  }
+
+  /// Untuk jitter `timeoutSeconds` watch.
+  final _random = Random();
+
+  /// WATCH mulai dari [resourceVersion]
+  /// (`watch=1&allowWatchBookmarks=true&timeoutSeconds=…`). Tanpa
+  /// [timeoutSeconds], server diminta mengakhiri watch setelah 300–600 dtk
+  /// (acak, agar banyak watch tidak berputar bersamaan).
+  ///
+  /// Stream selesai (done) saat server mengakhiri watch dengan rapi —
+  /// pemanggil melanjutkan dari resourceVersion terakhir. Galat permintaan
+  /// (mis. 410) dan putusnya koneksi menjadi galat [KubeFailure] lalu stream
+  /// ditutup. Event `ERROR` diteruskan apa adanya. Bila server tidak menutup
+  /// watch dalam `timeoutSeconds` + 30 dtk (koneksi mati diam-diam), stream
+  /// diputus dengan galat batas waktu. Membatalkan langganan menutup
+  /// koneksinya.
+  Stream<KubeWatchEvent> watch(
+    KubeResourceType type, {
+    String? namespace,
+    required String resourceVersion,
+    String? labelSelector,
+    String? fieldSelector,
+    int? timeoutSeconds,
+  }) {
+    final seconds = timeoutSeconds ?? 300 + _random.nextInt(301);
+    late final StreamController<KubeWatchEvent> c;
+    StreamSubscription<KubeWatchEvent>? sub;
+    Timer? watchdog;
+    var cancelled = false;
+
+    void fail(Object e, [StackTrace? st]) {
+      watchdog?.cancel();
+      if (c.isClosed) return;
+      c.addError(describeKubeError(e, context: context), st);
+      c.close();
+    }
+
+    Future<void> open() async {
+      final HttpClientResponse res;
+      try {
+        final (r, d) = await _send(
+          'GET',
+          type.path(namespace: namespace),
+          query: {
+            'watch': '1',
+            'allowWatchBookmarks': 'true',
+            'resourceVersion': resourceVersion,
+            'timeoutSeconds': '$seconds',
+            'labelSelector': ?labelSelector,
+            'fieldSelector': ?fieldSelector,
+          },
+          timeout: requestTimeout,
+        );
+        // Header sudah datang: stream tidak lagi dibatasi requestTimeout.
+        d.cancel();
+        res = r;
+      } catch (e, st) {
+        if (!cancelled) fail(e, st);
+        return;
+      }
+      if (cancelled) {
+        // Pemanggil sudah pergi: tutup socket-nya.
+        unawaited(res.listen(null).cancel());
+        return;
+      }
+      watchdog = Timer(Duration(seconds: seconds + 30), () {
+        unawaited(sub?.cancel());
+        fail(
+          TimeoutException(
+            'Watch tidak diakhiri server pada waktunya',
+            Duration(seconds: seconds + 30),
+          ),
+        );
+      });
+      sub = parseWatchLines(res).listen(
+        c.add,
+        onError: fail,
+        onDone: () {
+          watchdog?.cancel();
+          if (!c.isClosed) c.close();
+        },
+        cancelOnError: true,
+      );
+      if (c.isPaused) sub!.pause();
+    }
+
+    c = StreamController<KubeWatchEvent>(
+      onListen: () => unawaited(open()),
+      onPause: () => sub?.pause(),
+      onResume: () => sub?.resume(),
+      onCancel: () {
+        cancelled = true;
+        watchdog?.cancel();
+        return sub?.cancel();
+      },
+    );
+    return c.stream;
   }
 
   void close() => transport.close();

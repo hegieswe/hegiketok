@@ -7,6 +7,7 @@
 //   didaftarkan lewat `addObjects` (CRD) dan grup OpenShift (`openShift`).
 // - GET objek, LIST ber-`limit`/`continue`, WATCH (chunked, satu event JSON per
 //   baris, BOOKMARK tiap `bookmarkInterval` bila `allowWatchBookmarks`).
+// - `sendWatchError` (event ERROR di tengah stream), `requestUris`.
 // - 401 bila `requiredToken` diisi dan token tidak cocok; 403 untuk prefix
 //   path yang di-`forbid`; 410 sekali saat `expireResourceVersion`;
 //   respons LIST terpotong sekali saat `truncateNextList`; `latency`.
@@ -310,6 +311,9 @@ class FakeKubeApi {
   final _log = <_Event>[];
   final _watches = <_Watch>[];
   final _paths = <String>[];
+
+  /// URI lengkap (dengan query) setiap permintaan, berurutan.
+  final requestUris = <Uri>[];
   int _rv = 100;
   int _uid = 0;
 
@@ -370,6 +374,27 @@ class FakeKubeApi {
     }
   }
 
+  /// Kirim event `ERROR` (body Status ber-[code]) ke semua watch aktif lalu
+  /// akhiri watch-nya — seperti API server saat resourceVersion kedaluwarsa
+  /// di tengah stream.
+  Future<void> sendWatchError(int code, {String reason = 'Expired'}) async {
+    for (final w in List.of(_watches)) {
+      _write(w, {
+        'type': 'ERROR',
+        'object': {
+          'kind': 'Status',
+          'apiVersion': 'v1',
+          'metadata': <String, dynamic>{},
+          'status': 'Failure',
+          'message': 'galat watch (tes)',
+          'reason': reason,
+          'code': code,
+        },
+      });
+      await _endWatch(w);
+    }
+  }
+
   Future<void> close() async {
     await dropWatches();
     await _server.close(force: true);
@@ -381,6 +406,7 @@ class FakeKubeApi {
     final res = req.response;
     try {
       _paths.add(req.uri.path);
+      requestUris.add(req.uri);
       authorizations.add(req.headers.value(HttpHeaders.authorizationHeader));
       if (latency > Duration.zero) await Future<void>.delayed(latency);
       final token = requiredToken;
