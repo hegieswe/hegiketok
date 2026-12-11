@@ -5,6 +5,7 @@
 // Tidak membaca ~/.kube dan tidak menjalankan shell: environment selalu
 // kosong, kredensial berupa token tetap.
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -179,5 +180,289 @@ void seedLab(FakeKubeApi api) {
         'availableReplicas': 2,
       },
     },
+  ]);
+}
+
+/// Deployment `web` → ReplicaSet `web-1` → dua Pod (satu crash), Pod lepas
+/// berlabel sama, Service + Ingress `web`, CronJob `c` → Job → Pod, dan
+/// Secret berisi nilai PALSU ([fakeSecretValues]).
+void seedRelations(FakeKubeApi api) {
+  final ts = _created.toIso8601String();
+  Map<String, dynamic> meta(
+    String name,
+    String uid, {
+    Map<String, String> labels = const {'app': 'web'},
+    (String, String, String, String)? owner,
+  }) => {
+    'name': name,
+    'namespace': 'default',
+    'uid': uid,
+    'creationTimestamp': ts,
+    'labels': labels,
+    if (owner != null)
+      'ownerReferences': [
+        {
+          'apiVersion': owner.$1,
+          'kind': owner.$2,
+          'name': owner.$3,
+          'uid': owner.$4,
+          'controller': true,
+        },
+      ],
+  };
+  Map<String, dynamic> podOf(String state, Map<String, dynamic> m) =>
+      {...pod(m['name'] as String, state: state, restarts: 2), 'metadata': m};
+
+  api.addObjects(FakeKubeApi.deployments, [
+    {
+      'metadata': meta('web', 'dep-1'),
+      'spec': {
+        'replicas': 2,
+        'selector': {
+          'matchLabels': {'app': 'web'},
+        },
+        'template': {
+          'spec': {
+            'containers': [
+              {'name': 'app', 'image': 'nginx:1.27'},
+            ],
+          },
+        },
+      },
+      'status': {
+        'replicas': 2,
+        'readyReplicas': 1,
+        'updatedReplicas': 2,
+        'availableReplicas': 1,
+      },
+    },
+  ]);
+  api.addObjects(FakeKubeApi.replicaSets, [
+    {
+      'metadata': meta(
+        'web-1',
+        'rs-1',
+        owner: ('apps/v1', 'Deployment', 'web', 'dep-1'),
+      ),
+      'spec': {
+        'replicas': 2,
+        'selector': {
+          'matchLabels': {'app': 'web'},
+        },
+      },
+      'status': {'readyReplicas': 1},
+    },
+    {
+      'metadata': meta(
+        'asing-1',
+        'rs-asing',
+        owner: ('apps/v1', 'Deployment', 'asing', 'dep-asing'),
+      ),
+      'spec': {'replicas': 1},
+    },
+  ]);
+  const rs = ('apps/v1', 'ReplicaSet', 'web-1', 'rs-1');
+  api.addObjects(FakeKubeApi.pods, [
+    podOf('running', meta('web-1-a', 'pod-a', owner: rs)),
+    podOf('crash', meta('web-1-b', 'pod-b', owner: rs)),
+    podOf('running', meta('web-lepas', 'pod-l')),
+    podOf(
+      'running',
+      meta(
+        'c-1-x',
+        'pod-c',
+        labels: {'job-name': 'c-1'},
+        owner: ('batch/v1', 'Job', 'c-1', 'job-1'),
+      ),
+    ),
+  ]);
+  api.addObjects(FakeKubeApi.services, [
+    {
+      'metadata': meta('web', 'svc-1'),
+      'spec': {
+        'type': 'ClusterIP',
+        'clusterIP': '10.96.0.20',
+        'selector': {'app': 'web'},
+        'ports': [
+          {'name': 'http', 'port': 80, 'targetPort': 8080, 'protocol': 'TCP'},
+        ],
+      },
+    },
+  ]);
+  api.addObjects(FakeKubeApi.ingresses, [
+    {
+      'metadata': meta('web', 'ing-1'),
+      'spec': {
+        'defaultBackend': {
+          'service': {'name': 'cadangan'},
+        },
+        'rules': [
+          {
+            'http': {
+              'paths': [
+                {
+                  'backend': {
+                    'service': {'name': 'web'},
+                  },
+                },
+                {
+                  'backend': {
+                    'service': {'name': 'api'},
+                  },
+                },
+                {
+                  'backend': {
+                    'service': {'name': 'web'},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  ]);
+  api.addObjects(FakeKubeApi.cronJobs, [
+    {
+      'metadata': meta('c', 'cron-1', labels: {}),
+      'spec': {'schedule': '*/5 * * * *'},
+    },
+  ]);
+  api.addObjects(FakeKubeApi.jobs, [
+    {
+      'metadata': meta(
+        'c-1',
+        'job-1',
+        labels: {},
+        owner: ('batch/v1', 'CronJob', 'c', 'cron-1'),
+      ),
+      'spec': {
+        'selector': {
+          'matchLabels': {'job-name': 'c-1'},
+        },
+      },
+    },
+  ]);
+  api.addObjects(FakeKubeApi.secrets, [fakeSecret()]);
+}
+
+/// Nilai rahasia PALSU di [fakeSecret]; tidak boleh tampil tanpa "Tampilkan".
+const fakePassword = 'palsu-kata-sandi-123';
+const fakeToken = 'palsu-token-abc-456';
+
+/// Semua bentuk nilai palsu (asli + base64) untuk diperiksa di tes.
+final fakeSecretValues = [
+  fakePassword,
+  fakeToken,
+  base64.encode(utf8.encode(fakePassword)),
+  base64.encode(utf8.encode(fakeToken)),
+];
+
+/// Secret contoh: dua kunci teks, satu kunci biner, dan anotasi last-applied
+/// yang memuat datanya (seperti hasil `kubectl apply`).
+Map<String, dynamic> fakeSecret({String uid = 'sec-1', String? password}) {
+  final pw = base64.encode(utf8.encode(password ?? fakePassword));
+  return {
+    'metadata': {
+      'name': 'kredensial',
+      'namespace': 'default',
+      'uid': uid,
+      'creationTimestamp': _created.toIso8601String(),
+      'labels': {'app': 'web'},
+      'annotations': {
+        'kubectl.kubernetes.io/last-applied-configuration': jsonEncode({
+          'kind': 'Secret',
+          'data': {'password': pw},
+          'stringData': {'token': fakeToken},
+        }),
+        'catatan': 'contoh',
+      },
+    },
+    'type': 'Opaque',
+    'data': {
+      'password': pw,
+      'token': base64.encode(utf8.encode(fakeToken)),
+      'kunci.bin': base64.encode([0xff, 0xfe, 0x00, 0x01, 0x80]),
+    },
+  };
+}
+
+/// [seedRelations] + Pod `web-1-b` yang lengkap (kondisi, anotasi, pesan) dan
+/// event-nya, untuk tinjauan visual panel detail.
+void seedDetail(FakeKubeApi api) {
+  seedRelations(api);
+  String ago(int minutes) => DateTime.now()
+      .toUtc()
+      .subtract(Duration(minutes: minutes))
+      .toIso8601String();
+  final o = pod('web-1-b', state: 'crash', restarts: 14);
+  final status = o['status'] as Map<String, dynamic>;
+  ((status['containerStatuses'] as List).first as Map)['state'] = {
+    'waiting': {
+      'reason': 'CrashLoopBackOff',
+      'message': 'back-off 5m0s restarting failed container=app',
+    },
+  };
+  api.emit(FakeKubeApi.pods, {
+    ...o,
+    'metadata': {
+      ...o['metadata'] as Map<String, dynamic>,
+      'uid': 'pod-b',
+      'labels': {'app': 'web', 'pod-template-hash': '7d9f', 'tier': 'frontend'},
+      'annotations': {
+        'prometheus.io/scrape': 'true',
+        'checksum/config': 'b1946ac92492d2347c6235b4d2611184' * 5,
+      },
+      'ownerReferences': [
+        {
+          'apiVersion': 'apps/v1',
+          'kind': 'ReplicaSet',
+          'name': 'web-1',
+          'uid': 'rs-1',
+        },
+      ],
+    },
+    'status': {
+      ...status,
+      'podIP': '10.42.0.17',
+      'conditions': [
+        {
+          'type': 'PodScheduled',
+          'status': 'True',
+          'lastTransitionTime': ago(180),
+        },
+        {
+          'type': 'Ready',
+          'status': 'False',
+          'reason': 'ContainersNotReady',
+          'message': 'containers with unready status: [app]',
+          'lastTransitionTime': ago(4),
+        },
+      ],
+    },
+  });
+  api.addObjects(FakeKubeApi.events, [
+    for (final (name, type, reason, message, count, minutes) in [
+      ('e1', 'Normal', 'Scheduled', 'Successfully assigned to node-1', 1, 180),
+      ('e2', 'Normal', 'Pulled', 'Container image "nginx:1.27" present', 15, 6),
+      (
+        'e3',
+        'Warning',
+        'BackOff',
+        'Back-off restarting failed container app in pod web-1-b',
+        312,
+        1,
+      ),
+    ])
+      {
+        'metadata': {'name': name, 'namespace': 'default'},
+        'involvedObject': {'kind': 'Pod', 'name': 'web-1-b', 'uid': 'pod-b'},
+        'type': type,
+        'reason': reason,
+        'message': message,
+        'count': count,
+        'source': {'component': name == 'e1' ? 'default-scheduler' : 'kubelet'},
+        'lastTimestamp': ago(minutes),
+      },
   ]);
 }

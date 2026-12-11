@@ -602,6 +602,69 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  scene('kube detail', (tester, theme) async {
+    final api = await labApi(tester);
+    seedDetail(api);
+    await pumpCluster(tester, theme, api, width: 1440, height: 900);
+
+    Future<void> tab(String id) async {
+      await tester.tap(find.byKey(Key('kube.detail.tab.$id')));
+      await pumpReal(tester, 12);
+    }
+
+    // Bayangan ketukan & toast selesai sebelum dipotret.
+    Future<void> snap(String name) async {
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-detail-$name-$theme');
+    }
+
+    await tester.tap(find.text('web-1-b'));
+    await snap('pod');
+    await tab('event');
+    await snap('events');
+    await tab('yaml');
+    await snap('yaml');
+    await tab('relasi');
+    await tester.tap(find.byKey(const Key('kube.rel.apps/replicasets/web-1')));
+    await pumpReal(tester, 12);
+    await tab('relasi');
+    await tester.tap(find.byKey(const Key('kube.rel.apps/deployments/web')));
+    await pumpReal(tester, 12);
+    await tab('relasi');
+    await snap('relations');
+
+    await tester.tap(find.byKey(const Key('kube.nav./secrets')));
+    await pumpUntil(tester, () => find.text('kredensial').evaluate().isNotEmpty,
+        reason: 'secret');
+    await tester.tap(find.text('kredensial'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('kube.secret.show.password')));
+    await snap('secret');
+    await tab('yaml');
+    await snap('secret-yaml');
+    api.emit(FakeKubeApi.secrets, fakeSecret(), event: 'DELETED');
+    await pumpUntil(tester,
+        () => find.textContaining('sudah dihapus').evaluate().isNotEmpty,
+        reason: 'dihapus');
+    await snap('deleted');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube detail jendela terkecil', (tester, theme) async {
+    final api = await labApi(tester);
+    seedDetail(api);
+    await pumpCluster(tester, theme, api,
+        namespace: 'default', width: 800, height: 520, waitRows: false);
+    await pumpUntil(tester, () => find.text('web-1-b').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await tester.ensureVisible(find.text('web-1-b'));
+    await tester.pump();
+    await tester.tap(find.text('web-1-b'));
+    await pumpReal(tester, 15);
+    await shoot(tester, 'kube-detail-min-$theme');
+    await closeCluster(tester, api);
+  });
+
   scene('kube cluster jendela terkecil', (tester, theme) async {
     final api = await labApi(tester);
     await pumpCluster(tester, theme, api,

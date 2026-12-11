@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart' show RenderSliver;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../kube/kube_client.dart';
@@ -70,7 +71,10 @@ class ResourceTable extends StatefulWidget {
     this.query = '',
     this.staleAll = false,
     this.staleNamespaces = const {},
+    this.selectedKey,
+    this.onHighlight,
     this.onSelect,
+    this.focusNode,
   });
 
   final KubeResourceType type;
@@ -87,7 +91,18 @@ class ResourceTable extends StatefulWidget {
   /// Namespace yang tidak bisa dipantau; barisnya ditandai usang.
   final Set<String?> staleNamespaces;
 
+  /// Kunci ([objectKey]) baris terpilih. Dipegang pemanggil, sehingga pilihan
+  /// bertahan saat panel detail dibuka, ditutup, atau berpindah objek.
+  final String? selectedKey;
+
+  /// Pilihan dipindah dengan panah atas/bawah (belum dibuka).
+  final ValueChanged<String>? onHighlight;
+
+  /// Baris dibuka: klik, atau Enter pada baris terpilih.
   final ValueChanged<Map<String, dynamic>>? onSelect;
+
+  /// Fokus keyboard tabel (satu untuk semua baris).
+  final FocusNode? focusNode;
 
   @override
   State<ResourceTable> createState() => _ResourceTableState();
@@ -97,7 +112,11 @@ class _ResourceTableState extends State<ResourceTable> {
   late List<ResourceColumn> _columns = columnsFor(widget.type);
   int? _sortColumn;
   bool _ascending = true;
-  String? _selectedKey;
+
+  /// Baris terpilih dari luar yang belum digulir ke layar.
+  late String? _reveal = widget.selectedKey;
+  final _ownFocus = FocusNode(debugLabel: 'kube-table');
+  FocusNode get _focus => widget.focusNode ?? _ownFocus;
 
   /// Teks gabungan per objek untuk saringan (objek berganti instans saat
   /// berubah, jadi cache per instans selalu benar).
@@ -124,17 +143,18 @@ class _ResourceTableState extends State<ResourceTable> {
       _columns = columnsFor(widget.type);
       _sortColumn = null;
       _ascending = true;
-      _selectedKey = null;
       _haystack = Expando();
       _sorter = null;
       _rowsFor = null;
     }
+    if (old.selectedKey != widget.selectedKey) _reveal = widget.selectedKey;
   }
 
   @override
   void dispose() {
     _vertical.dispose();
     _horizontal.dispose();
+    _ownFocus.dispose();
     super.dispose();
   }
 
@@ -180,6 +200,51 @@ class _ResourceTableState extends State<ResourceTable> {
     });
   }
 
+  // --- Keyboard & gulir ------------------------------------------------------
+
+  KeyEventResult _onKey(FocusNode _, KeyEvent e) {
+    if (e is KeyUpEvent) return KeyEventResult.ignored;
+    final step = switch (e.logicalKey) {
+      LogicalKeyboardKey.arrowDown => 1,
+      LogicalKeyboardKey.arrowUp => -1,
+      LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter => 0,
+      _ => null,
+    };
+    if (step == null) return KeyEventResult.ignored;
+    final rows = _visible();
+    final key = widget.selectedKey;
+    final at = key == null ? -1 : rows.indexWhere((o) => objectKey(o) == key);
+    if (step == 0) {
+      if (at < 0 || e is! KeyDownEvent) return KeyEventResult.ignored;
+      widget.onSelect?.call(rows[at]);
+    } else if (rows.isNotEmpty) {
+      final next = at < 0 ? 0 : (at + step).clamp(0, rows.length - 1);
+      widget.onHighlight?.call(objectKey(rows[next]));
+    }
+    return KeyEventResult.handled;
+  }
+
+  /// Gulir seperlunya agar baris terpilih dari luar (panah, relasi, kembali)
+  /// terlihat; baris yang sudah terlihat tidak menggeser tabel.
+  void _revealSelected(List<Map<String, dynamic>> rows) {
+    final key = _reveal;
+    if (key == null) return;
+    final i = rows.indexWhere((o) => objectKey(o) == key);
+    if (i < 0) return; // mungkin datang di halaman LIST berikutnya
+    _reveal = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_vertical.hasClients) return;
+      final p = _vertical.position;
+      final top = i * kResourceRowHeight;
+      final bottom = top + kResourceRowHeight - p.viewportDimension;
+      if (p.pixels > top) {
+        _vertical.jumpTo(top);
+      } else if (p.pixels < bottom) {
+        _vertical.jumpTo(bottom);
+      }
+    });
+  }
+
   int get _flexColumn {
     final i = _columns.indexWhere((c) => c.title == 'Nama');
     if (i >= 0) return i;
@@ -213,65 +278,70 @@ class _ResourceTableState extends State<ResourceTable> {
   Widget build(BuildContext context) {
     final rows = _visible();
     _relayoutIfCountChanged(rows.length);
+    _revealSelected(rows);
     final statusCol = _columns.indexWhere((c) => c.title == 'Status');
-    return LayoutBuilder(
-      builder: (context, cons) {
-        final widths = _widths(cons.maxWidth);
-        final width = widths.fold<double>(_hExtra, (s, w) => s + w);
-        final table = SizedBox(
-          width: width,
-          height: cons.maxHeight,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _header(widths),
-              Expanded(
-                child: rows.isEmpty
-                    ? _noMatch()
-                    : KeyedSubtree(
-                        key: const Key('kube.table'),
-                        child: ListView.builder(
-                          key: _listKey,
-                          controller: _vertical,
-                          // Baris terakhir tidak tertutup scrollbar mendatar.
-                          padding: EdgeInsets.only(
-                            bottom: width > cons.maxWidth ? 12 : 0,
+    return Focus(
+      focusNode: _focus,
+      onKeyEvent: _onKey,
+      child: LayoutBuilder(
+        builder: (context, cons) {
+          final widths = _widths(cons.maxWidth);
+          final width = widths.fold<double>(_hExtra, (s, w) => s + w);
+          final table = SizedBox(
+            width: width,
+            height: cons.maxHeight,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _header(widths),
+                Expanded(
+                  child: rows.isEmpty
+                      ? _noMatch()
+                      : KeyedSubtree(
+                          key: const Key('kube.table'),
+                          child: ListView.builder(
+                            key: _listKey,
+                            controller: _vertical,
+                            // Baris terakhir tidak tertutup scrollbar mendatar.
+                            padding: EdgeInsets.only(
+                              bottom: width > cons.maxWidth ? 12 : 0,
+                            ),
+                            itemExtent: kResourceRowHeight,
+                            itemCount: rows.length,
+                            itemBuilder: (context, i) =>
+                                _row(rows[i], i, widths, statusCol),
                           ),
-                          itemExtent: kResourceRowHeight,
-                          itemCount: rows.length,
-                          itemBuilder: (context, i) =>
-                              _row(rows[i], i, widths, statusCol),
                         ),
-                      ),
-              ),
-            ],
-          ),
-        );
-        // Scrollbar vertikal di LUAR gulir mendatar: selalu di tepi kanan
-        // yang terlihat, walau tabel lebih lebar daripada panelnya.
-        return _scrollbar(
-          key: const Key('kube.table.vbar'),
-          controller: _vertical,
-          axis: Axis.vertical,
-          visible: rows.isNotEmpty,
-          padding: const EdgeInsets.only(top: _headerHeight),
-          child: _scrollbar(
-            controller: _horizontal,
-            axis: Axis.horizontal,
-            visible: width > cons.maxWidth,
-            child: ScrollConfiguration(
-              behavior: ScrollConfiguration.of(context)
-                  .copyWith(scrollbars: false),
-              child: SingleChildScrollView(
-                key: const Key('kube.table.h'),
-                controller: _horizontal,
-                scrollDirection: Axis.horizontal,
-                child: table,
+                ),
+              ],
+            ),
+          );
+          // Scrollbar vertikal di LUAR gulir mendatar: selalu di tepi kanan
+          // yang terlihat, walau tabel lebih lebar daripada panelnya.
+          return _scrollbar(
+            key: const Key('kube.table.vbar'),
+            controller: _vertical,
+            axis: Axis.vertical,
+            visible: rows.isNotEmpty,
+            padding: const EdgeInsets.only(top: _headerHeight),
+            child: _scrollbar(
+              controller: _horizontal,
+              axis: Axis.horizontal,
+              visible: width > cons.maxWidth,
+              child: ScrollConfiguration(
+                behavior: ScrollConfiguration.of(context)
+                    .copyWith(scrollbars: false),
+                child: SingleChildScrollView(
+                  key: const Key('kube.table.h'),
+                  controller: _horizontal,
+                  scrollDirection: Axis.horizontal,
+                  child: table,
+                ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -395,7 +465,7 @@ class _ResourceTableState extends State<ResourceTable> {
     int statusCol,
   ) {
     final key = objectKey(o);
-    final selected = key == _selectedKey;
+    final selected = key == widget.selectedKey;
     final stale =
         widget.staleAll || widget.staleNamespaces.contains(_namespaceOf(o));
     final status = statusOf(widget.type, o);
@@ -466,8 +536,10 @@ class _ResourceTableState extends State<ResourceTable> {
           ? AppTheme.surface.withValues(alpha: 0.55)
           : Colors.transparent,
       child: InkWell(
+        // Fokus dipegang tabel, bukan tiap baris.
+        canRequestFocus: false,
         onTap: () {
-          setState(() => _selectedKey = key);
+          _focus.requestFocus();
           widget.onSelect?.call(o);
         },
         child: Row(

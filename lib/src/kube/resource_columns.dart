@@ -335,11 +335,12 @@ String _objectRef(Map<String, dynamic> o) {
 }
 
 String _eventLast(Map<String, dynamic> o) {
-  final t = _eventLastTime(o);
+  final t = eventLastTime(o);
   return t == null ? '' : formatAge(t, columnsClock());
 }
 
-DateTime? _eventLastTime(Map<String, dynamic> o) {
+/// Kapan event terakhir terjadi.
+DateTime? eventLastTime(Map<String, dynamic> o) {
   for (final p in const [
     ['series', 'lastObservedTime'],
     ['lastTimestamp'],
@@ -479,7 +480,7 @@ List<ResourceColumn> columnsFor(KubeResourceType t) {
           'Terakhir',
           80,
           _eventLast,
-          time: _eventLastTime,
+          time: eventLastTime,
         ),
       ];
     case 'persistentvolumeclaims' || 'persistentvolumes':

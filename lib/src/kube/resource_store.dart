@@ -105,6 +105,7 @@ class ResourceStore extends ChangeNotifier {
     this.client,
     this.type, {
     Set<String> namespaces = const {},
+    this.fieldSelector,
     this.pageSize = 500,
     this.notifyInterval = const Duration(milliseconds: 50),
     Duration Function(int attempt)? backoff,
@@ -122,6 +123,9 @@ class ResourceStore extends ChangeNotifier {
 
   final KubeClient client;
   final KubeResourceType type;
+
+  /// Saringan `fieldSelector` untuk LIST dan WATCH (mis. event satu objek).
+  final String? fieldSelector;
 
   /// Jumlah objek per halaman LIST.
   final int pageSize;
@@ -159,6 +163,10 @@ class ResourceStore extends ChangeNotifier {
       for (final e in _sorted) e.object,
     ]);
   }
+
+  /// Objek [namespace]/[name] ('' untuk cluster-scoped), atau null.
+  Map<String, dynamic>? find(String namespace, String name) =>
+      _byKey['$namespace/$name']?.object;
 
   /// Ada LIST yang sedang berjalan. `loading && items.isNotEmpty` berarti
   /// "menyegarkan": objek lama tetap tampil sampai LIST baru selesai.
@@ -274,7 +282,12 @@ class ResourceStore extends ChangeNotifier {
     _updateLive();
     final seen = <String>{};
     f.listSub = client
-        .listPages(type, namespace: f.namespace, limit: pageSize)
+        .listPages(
+          type,
+          namespace: f.namespace,
+          limit: pageSize,
+          fieldSelector: fieldSelector,
+        )
         .listen(
           (page) {
             if (_stale(f, gen)) return;
@@ -372,6 +385,7 @@ class ResourceStore extends ChangeNotifier {
           type,
           namespace: f.namespace,
           resourceVersion: rv,
+          fieldSelector: fieldSelector,
           onOpen: () {
             if (_stale(f, gen)) return;
             f.watching = true;

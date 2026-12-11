@@ -312,6 +312,49 @@ void main() {
       expect(y, isNot(contains(b64pw)));
     });
 
+    test('masks any annotation that carries the whole object', () {
+      final s = secret();
+      (s['metadata'] as Map)['annotations'] = {
+        'kapp.k14s.io/original': '{"data":{"x":"abc"}}',
+        'tool/copy': 'prefix $b64pw suffix',
+        'tool/escaped': r'{\"stringData\":{\"t\":\"zzz\"}}',
+        'other': 'keep',
+      };
+      expect((maskSecret(s)['metadata'] as Map)['annotations'], {
+        'kapp.k14s.io/original': kMaskedValue,
+        'tool/copy': kMaskedValue,
+        'tool/escaped': kMaskedValue,
+        'other': 'keep',
+      });
+    });
+
+    test('displayObject: adds type meta, masks Secret even without kind', () {
+      final s = secret()
+        ..remove('kind')
+        ..remove('apiVersion');
+      final before = jsonEncode(s);
+      final o = displayObject(s, apiVersion: 'v1', kind: 'Secret');
+      expect(o.keys.take(2), ['apiVersion', 'kind']);
+      final y = toYaml(o);
+      expect(y, startsWith('apiVersion: v1\nkind: Secret\n'));
+      expect(y, isNot(contains('last-applied')));
+      for (final leak in [b64pw, b64tok, pw, tok]) {
+        expect(y, isNot(contains(leak)));
+      }
+      expect(jsonEncode(s), before);
+    });
+
+    test('displayObject: ConfigMap and a CRD kind Secret keep their data', () {
+      for (final (api, kind) in [('v1', 'ConfigMap'), ('x.io/v1', 'Secret')]) {
+        final o = displayObject(
+          {'data': {'a': 'b'}},
+          apiVersion: api,
+          kind: kind,
+        );
+        expect(o['data'], {'a': 'b'});
+      }
+    });
+
     test('secret without data', () {
       expect(maskSecret({'kind': 'Secret', 'type': 'x'}),
           {'kind': 'Secret', 'type': 'x'});

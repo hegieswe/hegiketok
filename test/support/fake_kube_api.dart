@@ -5,6 +5,7 @@
 // - `/version`, discovery aggregated v2 (`aggregatedDiscovery`) maupun lama
 //   (`/api`, `/api/v1`, `/apis`, `/apis/<g>/<v>`), termasuk tipe yang
 //   didaftarkan lewat `addObjects` (CRD) dan grup OpenShift (`openShift`).
+// - `labelSelector` dan `fieldSelector` (kesetaraan) untuk LIST dan WATCH.
 // - GET objek, LIST ber-`limit`/`continue`, WATCH (chunked, satu event JSON per
 //   baris, BOOKMARK tiap `bookmarkInterval` bila `allowWatchBookmarks`).
 // - `sendWatchError` (event ERROR di tengah stream), `requestUris`.
@@ -27,9 +28,12 @@ class _Event {
 }
 
 class _Watch {
-  _Watch(this.type, this.namespace, this.socket);
+  _Watch(this.type, this.namespace, this.socket, this.query);
   final KubeResourceType type;
   final String? namespace;
+
+  /// Query permintaan (untuk `labelSelector` / `fieldSelector`).
+  final Map<String, String> query;
 
   /// Socket yang sudah dilepas dari HttpServer; body chunked ditulis manual
   /// agar header langsung terkirim dan putusnya klien langsung terdeteksi.
@@ -778,6 +782,37 @@ class FakeKubeApi {
         (o) => ns == null || (o['metadata'] as Map)['namespace'] == ns,
       );
 
+  /// Apakah [o] cocok dengan `labelSelector`/`fieldSelector` di [q].
+  static bool _selected(Map<String, dynamic> o, Map<String, String> q) {
+    final labels = (o['metadata'] as Map)['labels'] as Map? ?? const {};
+    // Pisah di koma, kecuali di dalam kurung `in (a,b)`.
+    for (final part in (q['labelSelector'] ?? '').split(RegExp(r',(?![^(]*\))'))) {
+      if (part.isEmpty) continue;
+      final set = RegExp(r'^(\S+) (in|notin) \((.*)\)$').firstMatch(part);
+      if (set != null) {
+        final hit = set[3]!.split(',').contains(labels[set[1]]);
+        if (hit != (set[2] == 'in')) return false;
+      } else if (part.contains('=')) {
+        final i = part.indexOf('=');
+        if (labels[part.substring(0, i)] != part.substring(i + 1)) return false;
+      } else if (part.startsWith('!')) {
+        if (labels.containsKey(part.substring(1))) return false;
+      } else if (!labels.containsKey(part)) {
+        return false;
+      }
+    }
+    for (final part in (q['fieldSelector'] ?? '').split(',')) {
+      if (part.isEmpty) continue;
+      final i = part.indexOf('=');
+      Object? v = o;
+      for (final k in part.substring(0, i).split('.')) {
+        v = v is Map ? v[k] : null;
+      }
+      if ('${v ?? ''}' != part.substring(i + 1)) return false;
+    }
+    return true;
+  }
+
   Future<void> _get(HttpRequest req) async {
     final p = _parse(req.uri.path);
     if (p == null) return _notFoundResource(req.response);
@@ -861,7 +896,7 @@ class FakeKubeApi {
       rv = snap.rv;
       offset = tok.$2;
     } else {
-      all = _matching(type, ns).toList();
+      all = _matching(type, ns).where((o) => _selected(o, q)).toList();
       rv = resourceVersion;
     }
     final limit = int.tryParse(q['limit'] ?? '') ?? 0;
@@ -923,7 +958,7 @@ class FakeKubeApi {
     } catch (_) {
       return;
     }
-    final w = _Watch(type, ns, socket);
+    final w = _Watch(type, ns, socket, q);
     _watches.add(w);
     socket.listen(
       (_) {},
@@ -934,7 +969,7 @@ class FakeKubeApi {
     socket.done.then((_) => _forget(w), onError: (_) => _forget(w));
 
     if (fromStart) {
-      for (final o in _matching(type, ns).toList()) {
+      for (final o in _matching(type, ns).where((o) => _selected(o, q)).toList()) {
         _write(w, {'type': 'ADDED', 'object': _withKind(type, o)});
       }
     } else {
@@ -967,6 +1002,7 @@ class FakeKubeApi {
     if (e.kind != w.type) return;
     final ns = (e.object['metadata'] as Map)['namespace'];
     if (w.namespace != null && ns != w.namespace) return;
+    if (!_selected(e.object, w.query)) return;
     _write(w, {'type': e.type, 'object': _withKind(e.kind, e.object)});
   }
 

@@ -40,7 +40,7 @@ void _dropLastApplied(Map<String, dynamic> metadata) {
 }
 
 /// Salinan [secret] dengan semua nilai `data`/`stringData` (apa pun tipenya)
-/// dan anotasi last-applied diganti `••••••`. Input tidak diubah.
+/// dan anotasi yang memuat isinya (mis. last-applied) diganti `••••••`. Input tidak diubah.
 Map<String, dynamic> maskSecret(Map<String, dynamic> secret) {
   final out = Map<String, dynamic>.of(secret);
   for (final field in const ['data', 'stringData']) {
@@ -55,16 +55,61 @@ Map<String, dynamic> maskSecret(Map<String, dynamic> secret) {
   if (md is Map) {
     final m = Map<String, dynamic>.of(md.cast<String, dynamic>());
     final ann = m['annotations'];
-    if (ann is Map && ann.containsKey(_lastApplied)) {
+    if (ann is Map) {
       m['annotations'] = {
         for (final e in ann.entries)
-          e.key: e.key == _lastApplied ? kMaskedValue : e.value,
+          e.key: _carriesSecret(e.key, e.value, secret['data'])
+              ? kMaskedValue
+              : e.value,
       };
     }
     out['metadata'] = m;
   }
   return out;
 }
+
+/// Anotasi yang menyimpan salinan objek utuh (termasuk `data`).
+const _wholeObjectAnnotations = {
+  _lastApplied,
+  'kapp.k14s.io/original',
+  'objectset.rio.cattle.io/applied',
+};
+
+final _dataField = RegExp(r'"(data|stringData)\\*"\s*:');
+
+/// Anotasi yang memuat isi Secret: dikenal namanya, berbentuk salinan objek,
+/// atau mengandung nilai `data` apa adanya.
+bool _carriesSecret(Object? key, Object? value, Object? data) {
+  if (_wholeObjectAnnotations.contains(key)) return true;
+  if (value is! String) return false;
+  if (_dataField.hasMatch(value)) return true;
+  return data is Map &&
+      data.values.any((v) => v is String && v.length >= 8 && value.contains(v));
+}
+
+/// Salinan [obj] yang aman ditampilkan dan disalin: `apiVersion`/`kind`
+/// dilengkapi (API server tidak menyertakannya di item LIST), managedFields
+/// dan anotasi last-applied dibuang, dan Secret disamarkan. Input tidak
+/// diubah; peta di dalamnya masih milik input — jangan diubah.
+Map<String, dynamic> displayObject(
+  Map<String, dynamic> obj, {
+  required String apiVersion,
+  required String kind,
+}) {
+  final o = <String, dynamic>{
+    'apiVersion': apiVersion,
+    'kind': kind,
+    for (final e in obj.entries)
+      if (e.key != 'apiVersion' && e.key != 'kind') e.key: e.value,
+  };
+  return withoutManagedFields(
+    isSecret(apiVersion: apiVersion, kind: kind) ? maskSecret(o) : o,
+  );
+}
+
+/// Secret bawaan Kubernetes (bukan CRD yang kebetulan bernama sama).
+bool isSecret({required String apiVersion, required String kind}) =>
+    apiVersion == 'v1' && kind == 'Secret';
 
 // ---------------------------------------------------------------- emitter
 
