@@ -257,6 +257,10 @@ class FakeKubeApi {
   /// `resourceVersion` dijawab 410 Expired. Sekali pakai.
   bool expireResourceVersion = false;
 
+  /// Setiap WATCH dengan `resourceVersion` dijawab 410 (cache watch server
+  /// tertinggal terus). Tidak reset sendiri.
+  bool expireAllWatches = false;
+
   /// Jeda sebelum setiap respons.
   Duration latency = Duration.zero;
 
@@ -896,7 +900,7 @@ class FakeKubeApi {
     final q = req.uri.queryParameters;
     final rv = q['resourceVersion'];
     final fromStart = rv == null || rv.isEmpty || rv == '0';
-    if (expireResourceVersion && !fromStart) {
+    if ((expireResourceVersion || expireAllWatches) && !fromStart) {
       return _expired(req.response);
     }
     final res = req.response

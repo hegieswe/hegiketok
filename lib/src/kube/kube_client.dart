@@ -204,6 +204,7 @@ class KubeClient {
     required this.transport,
     required this.credentials,
     this.requestTimeout = const Duration(seconds: 30),
+    this.watchIdleTimeout = const Duration(seconds: 150),
   });
 
   final KubeContext context;
@@ -213,6 +214,12 @@ class KubeClient {
   /// Batas waktu satu permintaan biasa (bukan watch/stream). Tidak termasuk
   /// waktu memperoleh kredensial (plugin exec punya batasnya sendiri).
   final Duration requestTimeout;
+
+  /// Watch yang tidak menerima satu byte pun selama ini dianggap mati
+  /// (koneksi putus diam-diam). Watch selalu meminta BOOKMARK, yang dikirim
+  /// API server kira-kira tiap menit, jadi watch sehat tidak pernah diam
+  /// selama ini.
+  final Duration watchIdleTimeout;
 
   /// Batas waktu per group-version saat discovery jalur lama.
   static const groupDiscoveryTimeout = Duration(seconds: 10);
@@ -460,8 +467,9 @@ class KubeClient {
   /// (mis. 410) dan putusnya koneksi menjadi galat [KubeFailure] lalu stream
   /// ditutup. Event `ERROR` diteruskan apa adanya. Bila server tidak menutup
   /// watch dalam `timeoutSeconds` + 30 dtk (koneksi mati diam-diam), stream
-  /// diputus dengan galat batas waktu. Membatalkan langganan menutup
-  /// koneksinya.
+  /// diputus dengan galat batas waktu; begitu pula bila tidak ada byte sama
+  /// sekali selama [watchIdleTimeout]. [onOpen] dipanggil saat server
+  /// menerima watch (header 200). Membatalkan langganan menutup koneksinya.
   Stream<KubeWatchEvent> watch(
     KubeResourceType type, {
     String? namespace,
@@ -469,15 +477,23 @@ class KubeClient {
     String? labelSelector,
     String? fieldSelector,
     int? timeoutSeconds,
+    void Function()? onOpen,
   }) {
     final seconds = timeoutSeconds ?? 300 + _random.nextInt(301);
     late final StreamController<KubeWatchEvent> c;
     StreamSubscription<KubeWatchEvent>? sub;
     Timer? watchdog;
+    Timer? idle;
+    void Function()? kickIdle;
     var cancelled = false;
 
-    void fail(Object e, [StackTrace? st]) {
+    void stopTimers() {
       watchdog?.cancel();
+      idle?.cancel();
+    }
+
+    void fail(Object e, [StackTrace? st]) {
+      stopTimers();
       if (c.isClosed) return;
       c.addError(describeKubeError(e, context: context), st);
       c.close();
@@ -508,11 +524,26 @@ class KubeClient {
       }
       if (cancelled) {
         // Pemanggil sudah pergi: tutup socket-nya.
-        unawaited(res.listen(null).cancel());
+        res.listen(null).cancel().ignore();
         return;
       }
+      void kick() {
+        idle?.cancel();
+        idle = Timer(watchIdleTimeout, () {
+          sub?.cancel().ignore();
+          fail(
+            TimeoutException(
+              'Watch tidak menerima data (termasuk BOOKMARK) terlalu lama',
+              watchIdleTimeout,
+            ),
+          );
+        });
+      }
+
+      kickIdle = kick;
+      kick();
       watchdog = Timer(Duration(seconds: seconds + 30), () {
-        unawaited(sub?.cancel());
+        sub?.cancel().ignore();
         fail(
           TimeoutException(
             'Watch tidak diakhiri server pada waktunya',
@@ -520,25 +551,41 @@ class KubeClient {
           ),
         );
       });
-      sub = parseWatchLines(res).listen(
+      sub = parseWatchLines(
+        res.map<List<int>>((chunk) {
+          kick();
+          return chunk;
+        }),
+      ).listen(
         c.add,
         onError: fail,
         onDone: () {
-          watchdog?.cancel();
+          stopTimers();
           if (!c.isClosed) c.close();
         },
         cancelOnError: true,
       );
-      if (c.isPaused) sub!.pause();
+      if (c.isPaused) {
+        idle?.cancel();
+        sub!.pause();
+      }
+      onOpen?.call();
     }
 
     c = StreamController<KubeWatchEvent>(
       onListen: () => unawaited(open()),
-      onPause: () => sub?.pause(),
-      onResume: () => sub?.resume(),
+      // Selama dijeda pemanggil, diam bukan tanda koneksi mati.
+      onPause: () {
+        idle?.cancel();
+        sub?.pause();
+      },
+      onResume: () {
+        if (sub != null) kickIdle?.call();
+        sub?.resume();
+      },
       onCancel: () {
         cancelled = true;
-        watchdog?.cancel();
+        stopTimers();
         return sub?.cancel();
       },
     );

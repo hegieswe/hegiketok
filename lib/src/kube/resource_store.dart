@@ -63,8 +63,16 @@ class _Feed {
   Timer? retryTimer;
   Completer<void>? listDone;
 
-  /// Percobaan sambung ulang watch beruntun yang gagal.
+  /// Percobaan beruntun (sambung ulang watch / LIST ulang karena 410) yang
+  /// tidak menghasilkan watch sehat. Hanya watch sehat atau [retry] yang
+  /// mengembalikannya ke 0.
   int attempt = 0;
+
+  /// Watch sedang terbuka (server sudah menerimanya).
+  bool watching = false;
+
+  /// Sejak LIST terakhir selesai (untuk mengenali 410 beruntun).
+  Stopwatch? listedAt;
   int goneStreak = 0;
   bool loading = false;
   bool complete = false;
@@ -72,8 +80,11 @@ class _Feed {
 
   void stop() {
     generation++;
-    unawaited(listSub?.cancel());
-    unawaited(watchSub?.cancel());
+    // Galat generator LIST yang datang setelah batal muncul lewat future
+    // cancel(); abaikan agar tidak jadi galat async tak tertangani.
+    listSub?.cancel().ignore();
+    watchSub?.cancel().ignore();
+    watching = false;
     listSub = null;
     watchSub = null;
     retryTimer?.cancel();
@@ -97,7 +108,9 @@ class ResourceStore extends ChangeNotifier {
     this.pageSize = 500,
     this.notifyInterval = const Duration(milliseconds: 50),
     Duration Function(int attempt)? backoff,
-  }) : _backoff = backoff ?? defaultWatchBackoff {
+    DateTime Function()? now,
+  }) : _backoff = backoff ?? defaultWatchBackoff,
+       _now = now ?? DateTime.now {
     final scoped = type.namespaced && namespaces.isNotEmpty;
     _feeds = [
       if (scoped)
@@ -117,6 +130,7 @@ class ResourceStore extends ChangeNotifier {
   final Duration notifyInterval;
 
   final Duration Function(int attempt) _backoff;
+  final DateTime Function() _now;
   late final List<_Feed> _feeds;
 
   final _byKey = <String, _Entry>{};
@@ -129,6 +143,9 @@ class ResourceStore extends ChangeNotifier {
   bool _disposed = false;
   bool _paused = false;
   bool _started = false;
+  bool _live = false;
+  bool _everLive = false;
+  DateTime? _staleSince;
   Timer? _notifyTimer;
   final _sinceNotify = Stopwatch();
 
@@ -143,19 +160,37 @@ class ResourceStore extends ChangeNotifier {
     ]);
   }
 
-  /// Ada LIST yang sedang berjalan.
+  /// Ada LIST yang sedang berjalan. `loading && items.isNotEmpty` berarti
+  /// "menyegarkan": objek lama tetap tampil sampai LIST baru selesai.
   bool get loading => _feeds.any((f) => f.loading);
 
-  /// LIST terakhir semua feed selesai utuh.
+  /// LIST terakhir semua feed selesai utuh. Menjadi false selama LIST ulang
+  /// (lihat [loading]) walau objek lama masih tampil.
   bool get complete => _feeds.every((f) => f.complete);
 
-  /// Galat yang perlu ditampilkan (LIST gagal, atau watch ditolak).
+  /// true bila setiap feed punya watch yang terbuka: [items] mengikuti
+  /// cluster secara langsung. false selama LIST, sambung ulang, jeda, atau
+  /// setelah galat.
+  bool get live => _live;
+
+  /// Sejak kapan data tidak lagi dipantau langsung (lihat [live]); null bila
+  /// [live] atau belum pernah live.
+  DateTime? get staleSince => _staleSince;
+
+  /// Galat pertama yang perlu ditampilkan (LIST gagal, atau watch ditolak).
   KubeFailure? get failure {
     for (final f in _feeds) {
       if (f.failure != null) return f.failure;
     }
     return null;
   }
+
+  /// Galat per namespace (null = semua namespace / cluster-scoped). Namespace
+  /// lain tetap dipantau.
+  Map<String?, KubeFailure> get failures => {
+    for (final f in _feeds)
+      if (f.failure != null) f.namespace: f.failure!,
+  };
 
   /// resourceVersion terakhir per feed (kunci: namespace, null = semua).
   @visibleForTesting
@@ -172,12 +207,24 @@ class ResourceStore extends ChangeNotifier {
     return Future.wait([for (final f in _feeds) _list(f)]);
   }
 
-  /// LIST ulang semua feed (mis. setelah [failure]).
+  /// LIST ulang feed yang gagal (lihat [failures]); feed yang sehat tidak
+  /// disentuh. Tanpa galat: LIST ulang semua feed.
   Future<void> retry() {
     if (_disposed) return Future.value();
+    final failed = [
+      for (final f in _feeds)
+        if (f.failure != null) f,
+    ];
+    return _relist(failed.isEmpty ? _feeds : failed);
+  }
+
+  Future<void> _relist(List<_Feed> feeds) {
     _started = true;
     _paused = false;
-    return Future.wait([for (final f in _feeds) _list(f)]);
+    for (final f in feeds) {
+      f.attempt = 0;
+    }
+    return Future.wait([for (final f in feeds) _list(f)]);
   }
 
   /// Hentikan semua LIST/WATCH (koneksi ditutup); objek dipertahankan.
@@ -187,6 +234,7 @@ class ResourceStore extends ChangeNotifier {
     for (final f in _feeds) {
       f.stop();
     }
+    _updateLive();
     _changed();
   }
 
@@ -194,7 +242,7 @@ class ResourceStore extends ChangeNotifier {
   /// diketahui), lalu WATCH.
   void resume() {
     if (_disposed || !_paused) return;
-    unawaited(retry());
+    unawaited(_relist(_feeds));
   }
 
   @override
@@ -223,6 +271,7 @@ class ResourceStore extends ChangeNotifier {
     f
       ..loading = true
       ..complete = false;
+    _updateLive();
     final seen = <String>{};
     f.listSub = client
         .listPages(type, namespace: f.namespace, limit: pageSize)
@@ -236,7 +285,9 @@ class ResourceStore extends ChangeNotifier {
                 f.keys.add(key);
               }
             }
-            f.resourceVersion = page.resourceVersion;
+            if (page.resourceVersion.isNotEmpty) {
+              f.resourceVersion = page.resourceVersion;
+            }
             if (page.last) {
               // Buang objek yang tidak ada lagi di daftar terbaru.
               final stale = f.keys.difference(seen);
@@ -249,10 +300,23 @@ class ResourceStore extends ChangeNotifier {
                 ..complete = true
                 ..failure = null
                 ..goneStreak = 0
-                ..attempt = 0
+                ..listedAt = (Stopwatch()..start())
                 ..listSub = null;
               f._finishList();
-              _watch(f);
+              if (page.resourceVersion.isEmpty) {
+                // Tanpa resourceVersion, watch akan mulai "dari sekarang"
+                // dan diam-diam melewatkan perubahan.
+                f.failure = KubeFailure(
+                  KubeFailureKind.server,
+                  'Server tidak mengirim resourceVersion untuk daftar '
+                  '${type.plural}, jadi perubahan tidak bisa dipantau.',
+                  hint:
+                      'Muat ulang untuk melihat data terbaru. Bila terus '
+                      'terjadi, periksa proxy di depan API server.',
+                );
+              } else {
+                _watch(f);
+              }
             }
             _changed();
           },
@@ -294,16 +358,26 @@ class ResourceStore extends ChangeNotifier {
     if (_disposed || _paused) return;
     final rv = f.resourceVersion;
     if (rv == null) return;
-    unawaited(f.watchSub?.cancel());
+    f.watchSub?.cancel().ignore();
     f.retryTimer?.cancel();
     f.retryTimer = null;
     final gen = ++f.generation;
+    f.watching = false;
     // Sehat = sempat mengirim event (bukan ERROR) atau hidup cukup lama;
     // hanya stream sehat yang mengembalikan backoff ke awal.
     var healthy = false;
     final age = Stopwatch()..start();
     f.watchSub = client
-        .watch(type, namespace: f.namespace, resourceVersion: rv)
+        .watch(
+          type,
+          namespace: f.namespace,
+          resourceVersion: rv,
+          onOpen: () {
+            if (_stale(f, gen)) return;
+            f.watching = true;
+            _updateLive();
+          },
+        )
         .listen(
           (e) {
             if (_stale(f, gen)) return;
@@ -319,11 +393,14 @@ class ResourceStore extends ChangeNotifier {
           },
           onError: (Object e) {
             if (_stale(f, gen)) return;
-            f.watchSub = null;
+            f
+              ..watchSub = null
+              ..watching = false;
+            _updateLive();
             final failure = describeKubeError(e, context: client.context);
             switch (failure.kind) {
               case KubeFailureKind.gone:
-                unawaited(_list(f));
+                _gone(f, gen);
               case KubeFailureKind.auth ||
                   KubeFailureKind.forbidden ||
                   KubeFailureKind.notFound ||
@@ -337,13 +414,34 @@ class ResourceStore extends ChangeNotifier {
           },
           onDone: () {
             if (_stale(f, gen)) return;
-            f.watchSub = null;
+            f
+              ..watchSub = null
+              ..watching = false;
+            _updateLive();
             // Akhir rapi (timeoutSeconds server): lanjut dari rv terakhir.
             if (healthy || age.elapsed >= healthyWatchAge) f.attempt = 0;
             _reconnect(f, gen);
           },
           cancelOnError: true,
         );
+  }
+
+  /// 410: LIST ulang. Bila 410 datang tak lama setelah LIST (cache watch
+  /// server tertinggal), LIST ulang ditunda dengan backoff agar tidak terjadi
+  /// loop LIST penuh yang rapat.
+  void _gone(_Feed f, int gen) {
+    final since = f.listedAt?.elapsed;
+    if (since == null || since >= healthyWatchAge) {
+      unawaited(_list(f));
+      return;
+    }
+    final delay = _backoff(f.attempt);
+    f.attempt++;
+    f.retryTimer = Timer(delay, () {
+      if (_stale(f, gen) || _paused) return;
+      f.retryTimer = null;
+      unawaited(_list(f));
+    });
   }
 
   void _reconnect(_Feed f, int gen) {
@@ -379,11 +477,14 @@ class ResourceStore extends ChangeNotifier {
       case KubeWatchType.error:
         final code = e.object['code'];
         final reason = e.object['reason'];
-        unawaited(f.watchSub?.cancel());
-        f.watchSub = null;
+        f.watchSub?.cancel().ignore();
+        f
+          ..watchSub = null
+          ..watching = false;
         final gen = ++f.generation;
+        _updateLive();
         if (code == 410 || reason == 'Expired' || reason == 'Gone') {
-          unawaited(_list(f));
+          _gone(f, gen);
         } else {
           _reconnect(f, gen);
         }
@@ -466,6 +567,20 @@ class ResourceStore extends ChangeNotifier {
   }
 
   // --- Notifikasi --------------------------------------------------------
+
+  void _updateLive() {
+    if (_disposed) return;
+    final live = _feeds.every((f) => f.watching);
+    if (live == _live) return;
+    _live = live;
+    if (live) {
+      _everLive = true;
+      _staleSince = null;
+    } else if (_everLive) {
+      _staleSince = _now();
+    }
+    _changed();
+  }
 
   /// Jadwalkan satu notifikasi: segera bila notifikasi terakhir sudah lewat
   /// [notifyInterval], selain itu di akhir selang.
