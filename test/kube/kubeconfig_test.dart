@@ -1,0 +1,198 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
+
+const _two = '''
+apiVersion: v1
+kind: Config
+current-context: dev
+clusters:
+- name: c1
+  cluster:
+    server: https://10.0.0.1:6443
+    certificate-authority-data: Q0E=
+    certificate-authority: ca.crt
+    tls-server-name: api.internal
+    proxy-url: http://proxy:3128
+- name: c2
+  cluster:
+    server: https://10.0.0.2:6443
+    insecure-skip-tls-verify: true
+users:
+- name: u1
+  user:
+    token: tok1
+    tokenFile: tok.txt
+    client-certificate: ../certs/c.crt
+    client-key: ~/k/key.pem
+- name: u2
+  user:
+    username: admin
+    password: pw
+contexts:
+- name: dev
+  context: {cluster: c1, user: u1, namespace: apps}
+- name: prod
+  context: {cluster: c2, user: u2}
+- name: brokenCluster
+  context: {cluster: nope, user: u1}
+- name: brokenUser
+  context: {cluster: c1, user: nope}
+''';
+
+const _exec = '''
+clusters:
+- name: c
+  cluster: {server: "https://x:1"}
+users:
+- name: v1
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: aws
+      args: [eks, get-token]
+      env:
+      - {name: AWS_PROFILE, value: prod}
+      interactiveMode: Never
+- name: beta
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: gke-gcloud-auth-plugin
+- name: legacy
+  user:
+    auth-provider: {name: gcp, config: {}}
+contexts:
+- {name: a, context: {cluster: c, user: v1}}
+- {name: b, context: {cluster: c, user: beta}}
+- {name: c, context: {cluster: c, user: legacy}}
+''';
+
+String _cfg(String ctx, String server) =>
+    '''
+current-context: $ctx
+clusters: [{name: c, cluster: {server: "$server"}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: $ctx, context: {cluster: c, user: u}}]
+''';
+
+void main() {
+  group('parseKubeconfig', () {
+    test('dua konteks, field dasar, dan konteks rusak masuk problems', () {
+      final l = parseKubeconfig(_two, sourcePath: '/h/.kube/config');
+      expect(l.currentContext, 'dev');
+      expect(l.contexts.map((c) => c.name), ['dev', 'prod']);
+      final dev = l.contexts[0];
+      expect(dev.cluster.server, Uri.parse('https://10.0.0.1:6443'));
+      expect(dev.cluster.caData, 'Q0E=');
+      expect(dev.user.token, 'tok1');
+      expect(dev.namespace, 'apps');
+      expect(l.contexts[1].namespace, isNull);
+      expect(l.contexts[1].cluster.insecureSkipTlsVerify, isTrue);
+      expect(l.contexts[1].user.username, 'admin');
+      expect(l.contexts[1].user.password, 'pw');
+      expect(l.problems, hasLength(2));
+      expect(l.problems.every((p) => p.path == '/h/.kube/config'), isTrue);
+    });
+
+    test('path relatif diselesaikan ke folder sourcePath, ~ dengan home', () {
+      final l = parseKubeconfig(
+        _two,
+        sourcePath: '/h/.kube/config',
+        home: '/Users/me',
+      );
+      final dev = l.contexts[0];
+      expect(dev.cluster.caFile, '/h/.kube/ca.crt');
+      expect(dev.user.tokenFile, '/h/.kube/tok.txt');
+      expect(dev.user.clientCertFile, '/h/certs/c.crt');
+      expect(dev.user.clientKeyFile, '/Users/me/k/key.pem');
+    });
+
+    test('exec v1, v1beta1, env list, auth-provider lama', () {
+      final l = parseKubeconfig(_exec, sourcePath: '/x/config');
+      final a = l.contexts[0].user.exec!;
+      expect(a.apiVersion, 'client.authentication.k8s.io/v1');
+      expect(a.command, 'aws');
+      expect(a.args, ['eks', 'get-token']);
+      expect(a.env, {'AWS_PROFILE': 'prod'});
+      expect(a.interactiveMode, 'Never');
+      final b = l.contexts[1].user.exec!;
+      expect(b.apiVersion, 'client.authentication.k8s.io/v1beta1');
+      expect(b.args, isEmpty);
+      expect(b.env, isEmpty);
+      expect(l.contexts[2].user.authProviderName, 'gcp');
+      expect(l.contexts[2].user.exec, isNull);
+    });
+
+    test('proxy-url dan tls-server-name terbaca', () {
+      final c = parseKubeconfig(_two, sourcePath: '/h/config').contexts[0];
+      expect(c.cluster.proxyUrl, Uri.parse('http://proxy:3128'));
+      expect(c.cluster.tlsServerName, 'api.internal');
+    });
+
+    test('YAML rusak -> kosong + satu problem, tanpa exception', () {
+      final l = parseKubeconfig('a: [unclosed\n  - : x', sourcePath: '/bad');
+      expect(l.contexts, isEmpty);
+      expect(l.problems, hasLength(1));
+      expect(l.problems.single.path, '/bad');
+      expect(l.problems.single.message, isNotEmpty);
+    });
+  });
+
+  group('kubeconfigPaths', () {
+    test('KUBECONFIG dipisah ":" lalu extraFiles, tanpa duplikat', () {
+      expect(
+        kubeconfigPaths(
+          home: '/h',
+          kubeconfigEnv: '/a:/b:/a',
+          extraFiles: ['/b', '/c'],
+        ),
+        ['/a', '/b', '/c'],
+      );
+    });
+    test('kosong -> ~/.kube/config', () {
+      expect(kubeconfigPaths(home: '/h', kubeconfigEnv: ''), [
+        '/h/.kube/config',
+      ]);
+      expect(kubeconfigPaths(home: '/h'), ['/h/.kube/config']);
+    });
+  });
+
+  group('loadKubeconfigs', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('kubecfg'));
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    test('KUBECONFIG=a:b:hilang', () async {
+      final a = File('${dir.path}/a')
+        ..writeAsStringSync(_cfg('x', 'https://a:1'));
+      final b = File('${dir.path}/b')
+        ..writeAsStringSync(_cfg('y', 'https://b:1'));
+      final missing = '${dir.path}/hilang';
+      final l = await loadKubeconfigs(
+        home: dir.path,
+        kubeconfigEnv: '${a.path}:${b.path}:$missing',
+      );
+      expect(l.contexts.map((c) => c.name), ['x', 'y']);
+      expect(l.problems, hasLength(1));
+      expect(l.problems.single.path, missing);
+    });
+
+    test('nama konteks sama dari dua berkas -> key berbeda', () async {
+      final a = File('${dir.path}/a')
+        ..writeAsStringSync(_cfg('same', 'https://a:1'));
+      final b = File('${dir.path}/b')
+        ..writeAsStringSync(_cfg('same', 'https://b:1'));
+      final l = await loadKubeconfigs(
+        home: dir.path,
+        kubeconfigEnv: a.path,
+        extraFiles: [b.path],
+      );
+      expect(l.contexts, hasLength(2));
+      expect(l.contexts[0].key, '${a.path}#same');
+      expect(l.contexts[1].key, '${b.path}#same');
+      expect(l.currentContext, 'same');
+    });
+  });
+}
