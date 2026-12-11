@@ -157,6 +157,7 @@ class AppTheme {
       useMaterial3: true,
       brightness: p.brightness,
     );
+    final text = _tight(base.textTheme);
     final scheme = ColorScheme.fromSeed(
       seedColor: p.accent,
       brightness: p.brightness,
@@ -169,6 +170,8 @@ class AppTheme {
     );
     return base.copyWith(
       colorScheme: scheme,
+      textTheme: text,
+      primaryTextTheme: _tight(base.primaryTextTheme),
       scaffoldBackgroundColor: p.bg,
       canvasColor: p.bg,
       dividerColor: p.border,
@@ -199,7 +202,7 @@ class AppTheme {
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: p.surfaceHigh,
-        contentTextStyle: TextStyle(color: p.textPrimary),
+        contentTextStyle: text.bodyMedium?.copyWith(color: p.textPrimary),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(rMd),
           side: BorderSide(color: p.border),
@@ -231,6 +234,30 @@ class AppTheme {
         thickness: const WidgetStatePropertyAll(6),
         radius: const Radius.circular(8),
       ),
+    );
+  }
+
+  /// Tipografi Material 3 memberi jarak antarhuruf 0.1–0.5 yang dirancang
+  /// untuk Roboto di layar sentuh. Dengan font sistem desktop itu terasa
+  /// renggang, jadi dirapatkan ke 0 (tampilan lebih padat dan native).
+  static TextTheme _tight(TextTheme t) {
+    TextStyle? z(TextStyle? s) => s?.copyWith(letterSpacing: 0);
+    return t.copyWith(
+      displayLarge: z(t.displayLarge),
+      displayMedium: z(t.displayMedium),
+      displaySmall: z(t.displaySmall),
+      headlineLarge: z(t.headlineLarge),
+      headlineMedium: z(t.headlineMedium),
+      headlineSmall: z(t.headlineSmall),
+      titleLarge: z(t.titleLarge),
+      titleMedium: z(t.titleMedium),
+      titleSmall: z(t.titleSmall),
+      bodyLarge: z(t.bodyLarge),
+      bodyMedium: z(t.bodyMedium),
+      bodySmall: z(t.bodySmall),
+      labelLarge: z(t.labelLarge),
+      labelMedium: z(t.labelMedium),
+      labelSmall: z(t.labelSmall),
     );
   }
 

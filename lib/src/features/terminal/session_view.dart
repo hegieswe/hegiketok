@@ -5,7 +5,9 @@ import 'package:xterm/xterm.dart';
 
 import '../../theme/app_theme.dart';
 import '../settings/settings_providers.dart';
-import '../settings/terminal_themes.dart';
+
+/// Aksi di menu klik-kanan terminal.
+enum _TermAction { copy, paste, selectAll, find, clear }
 
 /// Satu kecocokan hasil pencarian di buffer terminal.
 class _Match {
@@ -150,6 +152,90 @@ class _SessionViewState extends ConsumerState<SessionView> {
     _scrollController.jumpTo(target);
   }
 
+  /// Menu klik-kanan: salin, tempel, pilih semua, cari, bersihkan layar.
+  Future<void> _showContextMenu(TapDownDetails details) async {
+    final hasSelection = _termController.selection != null;
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final choice = await showMenu<_TermAction>(
+      context: context,
+      position: RelativeRect.fromRect(
+        details.globalPosition & const Size(1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        _menuItem(_TermAction.copy, Icons.copy_rounded, 'Salin', '⌘C',
+            enabled: hasSelection),
+        _menuItem(_TermAction.paste, Icons.content_paste_rounded, 'Tempel',
+            '⌘V'),
+        _menuItem(_TermAction.selectAll, Icons.select_all_rounded,
+            'Pilih semua', '⌘A'),
+        const PopupMenuDivider(height: 8),
+        _menuItem(_TermAction.find, Icons.search_rounded, 'Cari…', '⌘F'),
+        _menuItem(_TermAction.clear, Icons.cleaning_services_outlined,
+            'Bersihkan layar', '⌃L'),
+      ],
+    );
+    if (!mounted || choice == null) return;
+    final terminal = widget.terminal;
+    switch (choice) {
+      case _TermAction.copy:
+        final selection = _termController.selection;
+        if (selection == null) return;
+        await Clipboard.setData(
+            ClipboardData(text: terminal.buffer.getText(selection)));
+      case _TermAction.paste:
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        final text = data?.text;
+        if (text == null || text.isEmpty) return;
+        terminal.paste(text);
+        _termController.clearSelection();
+      case _TermAction.selectAll:
+        _termController.setSelection(
+          terminal.buffer.createAnchor(
+              0, terminal.buffer.height - terminal.viewHeight),
+          terminal.buffer
+              .createAnchor(terminal.viewWidth, terminal.buffer.height - 1),
+          mode: SelectionMode.line,
+        );
+      case _TermAction.find:
+        _openSearch();
+      case _TermAction.clear:
+        // Sama dengan menekan ⌃L: shell membersihkan layar dan menggambar
+        // ulang prompt-nya (riwayat gulir tetap ada).
+        terminal.keyInput(TerminalKey.keyL, ctrl: true);
+    }
+  }
+
+  PopupMenuItem<_TermAction> _menuItem(
+    _TermAction value,
+    IconData icon,
+    String label,
+    String shortcut, {
+    bool enabled = true,
+  }) {
+    final color = enabled ? AppTheme.textPrimary : AppTheme.textFaint;
+    return PopupMenuItem<_TermAction>(
+      value: value,
+      enabled: enabled,
+      height: 34,
+      child: Row(
+        children: [
+          Icon(icon,
+              size: 15,
+              color: enabled ? AppTheme.textMuted : AppTheme.textFaint),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(label, style: TextStyle(color: color, fontSize: 13)),
+          ),
+          const SizedBox(width: 24),
+          Text(shortcut,
+              style: TextStyle(color: AppTheme.textFaint, fontSize: 11.5)),
+        ],
+      ),
+    );
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final isFind = event.logicalKey == LogicalKeyboardKey.keyF &&
@@ -168,7 +254,8 @@ class _SessionViewState extends ConsumerState<SessionView> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
-    final preset = themeByName(settings.themeName);
+    // Tema terminal mengikuti mode app (gelap/terang punya pilihan sendiri).
+    final preset = settings.terminalPresetFor(Theme.of(context).brightness);
 
     return Focus(
       onKeyEvent: _onKey,
@@ -182,6 +269,7 @@ class _SessionViewState extends ConsumerState<SessionView> {
               controller: _termController,
               scrollController: _scrollController,
               autofocus: true,
+              onSecondaryTapDown: (details, _) => _showContextMenu(details),
               padding: const EdgeInsets.all(8),
               theme: preset.theme,
               textStyle: TerminalStyle(

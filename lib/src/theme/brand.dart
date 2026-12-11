@@ -53,6 +53,7 @@ class BrandMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final dark = AppTheme.current.isDark;
     return Container(
       width: size,
       height: size,
@@ -68,18 +69,18 @@ class BrandMark extends StatelessWidget {
           color: const Color(0xFF4C545F).withValues(alpha: 0.7),
           width: 1,
         ),
+        // Di latar gelap bayangannya berat (logam padat) + pendar bara; di
+        // latar terang keduanya diringankan agar tidak tampak seperti noda.
         boxShadow: [
-          // Bayangan berat (logam padat).
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.45),
-            blurRadius: size * 0.42,
-            offset: Offset(0, size * 0.18),
+            color: Colors.black.withValues(alpha: dark ? 0.45 : 0.16),
+            blurRadius: size * (dark ? 0.42 : 0.26),
+            offset: Offset(0, size * (dark ? 0.18 : 0.08)),
           ),
-          // Sedikit pendar bara.
           BoxShadow(
-            color: _emberCore.withValues(alpha: 0.28),
-            blurRadius: size * 0.5,
-            offset: Offset(0, size * 0.1),
+            color: _emberCore.withValues(alpha: dark ? 0.28 : 0.14),
+            blurRadius: size * (dark ? 0.5 : 0.3),
+            offset: Offset(0, size * (dark ? 0.1 : 0.05)),
           ),
         ],
       ),

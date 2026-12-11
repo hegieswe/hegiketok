@@ -20,7 +20,8 @@ class TmuxControlView extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
-    final preset = themeByName(settings.themeName);
+    // Tema terminal mengikuti mode app (gelap/terang punya pilihan sendiri).
+    final preset = settings.terminalPresetFor(Theme.of(context).brightness);
 
     return ListenableBuilder(
       listenable: client,

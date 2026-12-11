@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
+import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import 'sftp_browser_controller.dart';
 import 'sftp_dual_view.dart';
@@ -30,8 +31,12 @@ class SftpTab implements WorkspaceTab {
   @override
   IconData get icon => Icons.folder_outlined;
 
+  // Status tab mengikuti handshake koneksi panel ini.
+  late final DerivedLink _link = DerivedLink(
+      () => linkOfProgress(controller.progress), [controller.progress]);
+
   @override
-  ValueListenable<bool>? get connection => null;
+  ValueListenable<LinkState> get link => _link;
 
   @override
   Widget build(BuildContext context) => SftpDualView(
@@ -41,5 +46,8 @@ class SftpTab implements WorkspaceTab {
       );
 
   @override
-  void dispose() => controller.dispose();
+  void dispose() {
+    _link.dispose(); // lepas pendengar sebelum controller dibuang
+    controller.dispose();
+  }
 }

@@ -6,6 +6,8 @@ import '../../data/host_credentials.dart';
 import '../../data/host_providers.dart';
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
+import '../../session/link_state.dart';
+import '../../session/terminal_session.dart';
 import '../../session/workspace_tab.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/brand.dart';
@@ -19,6 +21,7 @@ import '../hosts/ssh_config_import.dart';
 import '../server_info/server_info_tab.dart';
 import '../snippets/snippets_dialog.dart';
 import '../services/service_tab.dart';
+import '../settings/host_backups_dialog.dart';
 import '../settings/settings_panel.dart';
 import '../settings/settings_providers.dart';
 import '../sftp/sftp_tab.dart';
@@ -30,11 +33,35 @@ import '../terminal/terminal_tab.dart';
 import '../updates/update_ui.dart';
 import '../users/user_tab.dart';
 import 'split_tab.dart';
+import 'workspace_shortcuts.dart';
 
 /// Layar utama: sidebar host tersimpan + workspace ber-tab yang menampung
 /// terminal lokal, koneksi SSH, dan panel-panel server sekaligus.
+/// Tab yang sudah terbuka saat layar dibuat (lihat
+/// [WorkspaceScreen.initialTabs]).
+class InitialWorkspaceTab {
+  const InitialWorkspaceTab(this.tab, {this.hostId});
+
+  final WorkspaceTab tab;
+
+  /// Id host tersimpan yang diwakili tab ini (null = tidak terikat host).
+  final String? hostId;
+}
+
 class WorkspaceScreen extends ConsumerStatefulWidget {
-  const WorkspaceScreen({super.key});
+  const WorkspaceScreen({
+    super.key,
+    this.initialTabs = const [],
+    this.createLocalSession,
+  });
+
+  /// Tab awal. App selalu mulai tanpa tab; ini dipakai pratinjau & pengujian
+  /// tampilan agar bisa me-render workspace dalam keadaan tertentu.
+  final List<InitialWorkspaceTab> initialTabs;
+
+  /// Pembuat sesi terminal lokal. Bawaan: shell sungguhan (PTY). Pengujian
+  /// menggantinya dengan sesi tiruan.
+  final TerminalSession Function()? createLocalSession;
 
   @override
   ConsumerState<WorkspaceScreen> createState() => _WorkspaceScreenState();
@@ -46,23 +73,70 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   int _active = 0;
   bool _showSidebar = true;
 
-  /// Peta tab → id host yang diwakilinya. Sebuah host dianggap ONLINE hanya
-  /// bila minimal satu tabnya benar-benar TERSAMBUNG saat ini (bukan sekadar
-  /// terbuka): koneksi yang sedang menyambung, gagal, atau timeout → offline.
+  /// Peta tab → id host yang diwakilinya.
   final Map<WorkspaceTab, String> _tabHostId = {};
 
-  /// Himpunan id host yang online = punya tab dengan koneksi hidup. Tab tanpa
-  /// pelacakan koneksi (mis. panel SFTP) dianggap online selama terbuka.
-  Set<String> get _onlineHosts {
-    final online = <String>{};
-    _tabHostId.forEach((tab, hostId) {
-      final conn = tab.connection;
-      if (conn == null || conn.value) online.add(hostId);
-    });
-    return online;
+  /// Lingkup fokus tiap tab. Tiap tab mengingat sendiri elemen yang terakhir
+  /// difokus (terminal, kolom cari, dsb.), sehingga saat kembali ke tab itu
+  /// ketikan langsung masuk ke tempat yang sama — tanpa harus mengklik dulu.
+  final Map<WorkspaceTab, FocusScopeNode> _tabFocus = {};
+
+  /// Tab yang sudah pernah tampil. Isi tab baru dibangun saat PERTAMA kali
+  /// aktif, bukan selagi tersembunyi: fokus otomatis (mis. ke terminal) hanya
+  /// berlaku pada widget yang terlihat.
+  final Set<WorkspaceTab> _shown = {};
+
+  /// Kolom cari di beranda (difokus oleh ⌘F).
+  final FocusNode _homeSearchFocus = FocusNode(debugLabel: 'home-search');
+
+  /// Rute tempat layar ini berada — pintasan hanya berlaku saat rute ini
+  /// paling atas (tidak ada dialog/menu yang menutupinya).
+  ModalRoute<Object?>? _route;
+
+  FocusScopeNode _scopeFor(WorkspaceTab tab) =>
+      _tabFocus[tab] ??= FocusScopeNode(
+        debugLabel: 'tab:${tab.title}',
+        // Tab dari kontrol terakhir di tab tetap bisa keluar ke bilah atas.
+        traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+      );
+
+  /// Buang lingkup fokus sebuah tab SETELAH frame berikut — saat widget
+  /// pemakainya sudah dilepas dari pohon.
+  void _releaseScope(WorkspaceTab tab) {
+    _shown.remove(tab);
+    final node = _tabFocus.remove(tab);
+    if (node == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => node.dispose());
   }
 
-  /// Dipanggil tiap status koneksi sebuah tab berubah → perbarui badge host.
+  /// Pindahkan fokus keyboard ke tab aktif (ke elemen terakhir yang difokus
+  /// di tab itu). Dipanggil tiap tab aktif berganti.
+  void _focusActiveTab() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _tabs.isEmpty || _active >= _tabs.length) return;
+      if (!(_route?.isCurrent ?? true)) return; // jangan rebut fokus dialog
+      _tabFocus[_tabs[_active]]?.requestFocus();
+    });
+  }
+
+  /// Keadaan tiap host yang punya tab terbuka (gabungan semua tabnya). Host
+  /// yang tidak ada di peta ini = menganggur (tanpa sesi). Mencerminkan
+  /// koneksi NYATA: tab yang masih menyambung atau gagal tidak dihitung
+  /// tersambung.
+  Map<String, HostLink> get _hostLinks {
+    final byHost = <String, List<LinkState>>{};
+    _tabHostId.forEach((tab, hostId) {
+      (byHost[hostId] ??= []).add(tab.link?.value ?? LinkState.connected);
+    });
+    return {for (final e in byHost.entries) e.key: mergeHostLink(e.value)};
+  }
+
+  /// Host yang diwakili tab aktif (untuk menyorotnya di sidebar).
+  String? get _activeHostId => (_tabs.isEmpty || _active >= _tabs.length)
+      ? null
+      : _tabHostId[_tabs[_active]];
+
+  /// Dipanggil tiap status koneksi sebuah tab berubah → perbarui indikator.
   void _refreshOnline() {
     if (mounted) setState(() {});
   }
@@ -70,13 +144,13 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   /// Ikat sebuah tab ke host + pantau status koneksinya.
   void _bindHost(WorkspaceTab tab, String hostId) {
     _tabHostId[tab] = hostId;
-    tab.connection?.addListener(_refreshOnline);
+    tab.link?.addListener(_refreshOnline);
   }
 
   /// Lepas ikatan host sebuah tab; kembalikan id host sebelumnya (bila ada).
   String? _unbindHost(WorkspaceTab tab) {
     final hostId = _tabHostId.remove(tab);
-    if (hostId != null) tab.connection?.removeListener(_refreshOnline);
+    if (hostId != null) tab.link?.removeListener(_refreshOnline);
     return hostId;
   }
 
@@ -85,6 +159,19 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     super.initState();
     // Mendarat di grid host (home), bukan langsung terminal lokal — seperti
     // Termius. Terminal lokal dibuka lewat tombol saat dibutuhkan.
+    for (final t in widget.initialTabs) {
+      final tab = t.tab;
+      _tabs.add(tab);
+      if (t.hostId != null) _bindHost(tab, t.hostId!);
+      if (tab is SplitTab) {
+        tab.onUnsplit ??= (keep, drop) => _unsplit(tab, keep, drop);
+      }
+    }
+
+    // Pintasan keyboard ditangkap SEBELUM pohon fokus: berlaku di mana pun
+    // fokus berada (termasuk saat tidak ada yang difokus), dan tidak
+    // tertelan terminal.
+    FocusManager.instance.addEarlyKeyEventHandler(_onEarlyKey);
 
     // Cek pembaruan senyap (maks. sekali sehari; bisa dimatikan di Settings).
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -93,10 +180,21 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
+  @override
   void dispose() {
+    FocusManager.instance.removeEarlyKeyEventHandler(_onEarlyKey);
     for (final t in _tabs) {
       t.dispose();
     }
+    for (final node in _tabFocus.values) {
+      node.dispose();
+    }
+    _homeSearchFocus.dispose();
     super.dispose();
   }
 
@@ -105,6 +203,20 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       _tabs.add(tab);
       _active = _tabs.length - 1;
     });
+    _focusActiveTab();
+  }
+
+  /// Pindah ke tab [index] (diabaikan bila di luar jangkauan).
+  void _select(int index) {
+    if (index < 0 || index >= _tabs.length) return;
+    if (index != _active) setState(() => _active = index);
+    _focusActiveTab();
+  }
+
+  /// Tab berikut (+1) / sebelumnya (-1), melingkar.
+  void _cycleTab(int delta) {
+    if (_tabs.length < 2) return;
+    _select((_active + delta) % _tabs.length);
   }
 
   /// Tambah tab yang terikat ke sebuah host (statusnya mengikuti koneksi).
@@ -113,7 +225,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     _addTab(tab);
   }
 
-  void _openLocal() => _addTab(TerminalTab(LocalTerminalSession()..start()));
+  TerminalSession _newLocalSession() =>
+      widget.createLocalSession?.call() ?? (LocalTerminalSession()..start());
+
+  void _openLocal() => _addTab(TerminalTab(_newLocalSession()));
 
   Future<void> _openSsh() async {
     final creds = await showSshConnectionForm(context);
@@ -123,10 +238,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
 
   /// Kredensial lengkap sebuah host tersimpan (termasuk rantai bastion).
   Future<SshCredentials> _credentialsFor(SshHost host) => buildHostCredentials(
-        host,
-        loadSecret: ref.read(hostRepositoryProvider).loadSecret,
-        allHosts: ref.read(hostsProvider).asData?.value ?? const <SshHost>[],
-      );
+    host,
+    loadSecret: ref.read(hostRepositoryProvider).loadSecret,
+    allHosts: ref.read(hostsProvider).asData?.value ?? const <SshHost>[],
+  );
 
   Future<void> _openSavedHost(SshHost host) async {
     final creds = await _credentialsFor(host);
@@ -204,11 +319,25 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   void _close(int index) {
     final tab = _tabs[index];
     _unbindHost(tab); // host jadi offline bila ini tab terakhirnya
+    _releaseScope(tab);
     tab.dispose();
     setState(() {
       _tabs.removeAt(index);
+      // Menutup tab di kiri tab aktif: tab aktif bergeser satu ke kiri —
+      // ikuti, supaya yang tampil tetap tab yang sama.
+      if (index < _active) _active--;
       if (_active >= _tabs.length) _active = _tabs.length - 1;
+      if (_active < 0) _active = 0;
     });
+    _focusActiveTab();
+  }
+
+  /// Tutup tab aktif. Pada tab split: tutup hanya panel yang sedang difokus.
+  void _closeActive() {
+    if (_tabs.isEmpty || _active >= _tabs.length) return;
+    final tab = _tabs[_active];
+    if (tab is SplitTab && tab.closeFocusedPane()) return;
+    _close(_active);
   }
 
   /// Buat sesi kembar dari sebuah tab terminal (untuk panel split kedua).
@@ -217,14 +346,16 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     if (tab is! TerminalTab) return null;
     final s = tab.session;
     if (s is SshTerminalSession) {
-      return TerminalTab(SshTerminalSession(
-        s.credentials,
-        label: s.label,
-        startupCommand: s.startupCommand,
-        persistent: s.persistent,
-      )..start());
+      return TerminalTab(
+        SshTerminalSession(
+          s.credentials,
+          label: s.label,
+          startupCommand: s.startupCommand,
+          persistent: s.persistent,
+        )..start(),
+      );
     }
-    return TerminalTab(LocalTerminalSession()..start());
+    return TerminalTab(_newLocalSession());
   }
 
   bool get _canSplitActive =>
@@ -243,10 +374,12 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     split.onUnsplit = (keep, drop) => _unsplit(split, keep, drop);
     // Pindahkan ikatan host dari tab lama ke SplitTab (host yang sama).
     final hostId = _unbindHost(current);
+    _releaseScope(current);
     setState(() {
       _tabs[_active] = split;
       if (hostId != null) _bindHost(split, hostId);
     });
+    _focusActiveTab();
   }
 
   /// Tutup salah satu panel split: pertahankan [keep] sebagai tab tunggal,
@@ -256,54 +389,183 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     if (index < 0) return;
     drop.dispose();
     final hostId = _unbindHost(split);
-    split.releaseConnection(); // panel 'keep' tetap hidup, jangan ikut dilepas
+    _releaseScope(split);
+    split.releaseLink(); // panel 'keep' tetap hidup, jangan ikut dilepas
     setState(() {
       _tabs[index] = keep;
       if (hostId != null) _bindHost(keep, hostId);
     });
+    _focusActiveTab();
   }
 
+  void _toggleSettings() {
+    final scaffold = _scaffoldKey.currentState;
+    if (scaffold == null) return;
+    if (scaffold.isEndDrawerOpen) {
+      scaffold.closeEndDrawer();
+    } else {
+      scaffold.openEndDrawer();
+    }
+  }
+
+  void _toggleSidebar() => setState(() => _showSidebar = !_showSidebar);
+
   void _openPalette() {
+    String? hint(WorkspaceCommand c) => kShortcutLabels[c];
+    final hasTabs = _tabs.isNotEmpty;
     showCommandPalette(
       context,
       onConnectHost: _openSavedHost,
+      hostLinks: _hostLinks,
       commands: [
         PaletteCommand(
-            icon: Icons.terminal_rounded,
-            label: 'Terminal Lokal',
-            run: _openLocal),
+          icon: Icons.terminal_rounded,
+          label: 'Terminal lokal baru',
+          keywords: 'local shell tab',
+          shortcut: hint(WorkspaceCommand.newLocalTab),
+          run: _openLocal,
+        ),
         PaletteCommand(
-            icon: Icons.cloud_outlined,
-            label: 'Koneksi SSH baru',
-            run: _openSsh),
+          icon: Icons.cloud_outlined,
+          label: 'Koneksi SSH cepat…',
+          keywords: 'quick connect sambung',
+          run: _openSsh,
+        ),
         PaletteCommand(
-            icon: Icons.code_rounded,
-            label: 'Snippets',
-            run: () => showSnippetsDialog(context)),
+          icon: Icons.add_rounded,
+          label: 'Host baru…',
+          keywords: 'tambah server new',
+          shortcut: hint(WorkspaceCommand.newHost),
+          run: () => showHostEditor(context),
+        ),
+        if (_canSplitActive) ...[
+          PaletteCommand(
+            icon: Icons.vertical_split_rounded,
+            label: 'Split kanan',
+            keywords: 'bagi panel berdampingan',
+            shortcut: hint(WorkspaceCommand.splitRight),
+            run: () => _splitActive(Axis.horizontal),
+          ),
+          PaletteCommand(
+            icon: Icons.horizontal_split_rounded,
+            label: 'Split bawah',
+            keywords: 'bagi panel bertumpuk',
+            shortcut: hint(WorkspaceCommand.splitDown),
+            run: () => _splitActive(Axis.vertical),
+          ),
+        ],
+        if (hasTabs) ...[
+          PaletteCommand(
+            icon: Icons.close_rounded,
+            label: 'Tutup tab ini',
+            keywords: 'close',
+            shortcut: hint(WorkspaceCommand.closeTab),
+            run: _closeActive,
+          ),
+          PaletteCommand(
+            icon: Icons.view_sidebar_outlined,
+            label: _showSidebar
+                ? 'Sembunyikan daftar host'
+                : 'Tampilkan daftar host',
+            keywords: 'sidebar panel kiri',
+            shortcut: hint(WorkspaceCommand.toggleSidebar),
+            run: _toggleSidebar,
+          ),
+        ],
         PaletteCommand(
-            icon: Icons.add_rounded,
-            label: 'Host baru',
-            run: () => showHostEditor(context)),
+          icon: Icons.code_rounded,
+          label: 'Snippets',
+          keywords: 'perintah tersimpan cuplikan',
+          run: () => showSnippetsDialog(context),
+        ),
         PaletteCommand(
-            icon: Icons.download_outlined,
-            label: 'Import ~/.ssh/config',
-            run: () => showSshConfigImport(context)),
+          icon: Icons.download_outlined,
+          label: 'Import ~/.ssh/config',
+          keywords: 'impor',
+          run: () => showSshConfigImport(context),
+        ),
         PaletteCommand(
-            icon: Icons.tune_rounded,
-            label: 'Pengaturan',
-            run: () => _scaffoldKey.currentState?.openEndDrawer()),
+          icon: Icons.history_rounded,
+          label: 'Cadangan host…',
+          keywords: 'backup pulihkan restore',
+          run: () => showHostBackupsDialog(context),
+        ),
+        PaletteCommand(
+          icon: Icons.contrast_rounded,
+          label: 'Ganti tema (gelap / terang / sistem)',
+          keywords: 'theme dark light mode',
+          run: _cycleTheme,
+        ),
+        PaletteCommand(
+          icon: Icons.tune_rounded,
+          label: 'Pengaturan',
+          keywords: 'settings preferensi',
+          shortcut: hint(WorkspaceCommand.settings),
+          run: _toggleSettings,
+        ),
       ],
     );
   }
 
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is KeyDownEvent &&
-        event.logicalKey == LogicalKeyboardKey.keyK &&
-        HardwareKeyboard.instance.isMetaPressed) {
-      _openPalette();
-      return KeyEventResult.handled;
+  /// Penangan tombol tingkat-app (lihat [initState]).
+  KeyEventResult _onEarlyKey(KeyEvent event) {
+    if (!mounted || event is! KeyDownEvent) return KeyEventResult.ignored;
+    // Ada dialog/menu di atas workspace → pintasannya tidak berlaku.
+    if (!(_route?.isCurrent ?? true)) return KeyEventResult.ignored;
+    final keyboard = HardwareKeyboard.instance;
+    final shortcut = matchWorkspaceShortcut(
+      logical: event.logicalKey,
+      physical: event.physicalKey,
+      meta: keyboard.isMetaPressed,
+      control: keyboard.isControlPressed,
+      shift: keyboard.isShiftPressed,
+      alt: keyboard.isAltPressed,
+    );
+    if (shortcut == null) return KeyEventResult.ignored;
+    return _runShortcut(shortcut)
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
+  }
+
+  /// Jalankan sebuah pintasan. Mengembalikan false bila tombolnya harus
+  /// diteruskan ke widget yang sedang fokus.
+  bool _runShortcut(WorkspaceShortcut shortcut) {
+    switch (shortcut.command) {
+      case WorkspaceCommand.palette:
+        _openPalette();
+      case WorkspaceCommand.newLocalTab:
+        _openLocal();
+      case WorkspaceCommand.newHost:
+        showHostEditor(context);
+      case WorkspaceCommand.closeTab:
+        _closeActive();
+      case WorkspaceCommand.nextTab:
+        // Tanpa tab, ⌃Tab dibiarkan ke perilaku bawaan.
+        if (_tabs.isEmpty) return false;
+        _cycleTab(1);
+      case WorkspaceCommand.previousTab:
+        if (_tabs.isEmpty) return false;
+        _cycleTab(-1);
+      case WorkspaceCommand.selectTab:
+        final index = shortcut.tabIndex == WorkspaceShortcut.lastTab
+            ? _tabs.length - 1
+            : shortcut.tabIndex!;
+        _select(index);
+      case WorkspaceCommand.splitRight:
+        _splitActive(Axis.horizontal);
+      case WorkspaceCommand.splitDown:
+        _splitActive(Axis.vertical);
+      case WorkspaceCommand.toggleSidebar:
+        if (_tabs.isNotEmpty) _toggleSidebar();
+      case WorkspaceCommand.settings:
+        _toggleSettings();
+      case WorkspaceCommand.find:
+        // Di beranda: fokus ke kolom cari host. Di dalam tab, ⌘F milik
+        // kontennya (pencarian di terminal).
+        if (_tabs.isNotEmpty) return false;
+        _homeSearchFocus.requestFocus();
     }
-    return KeyEventResult.ignored;
+    return true;
   }
 
   void _cycleTheme() {
@@ -326,9 +588,8 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     if (mode == ThemeMode.system) {
       MediaQuery.platformBrightnessOf(context);
     }
-    return Focus(
-      onKeyEvent: _onKey,
-      child: Scaffold(
+    if (_tabs.isNotEmpty && _active < _tabs.length) _shown.add(_tabs[_active]);
+    return Scaffold(
       key: _scaffoldKey,
       endDrawer: const SettingsPanel(),
       body: Column(
@@ -338,14 +599,14 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
             sidebarToggleEnabled: _tabs.isNotEmpty,
             splitEnabled: _canSplitActive,
             themeMode: mode,
-            onToggleSidebar: () =>
-                setState(() => _showSidebar = !_showSidebar),
+            onToggleSidebar: _toggleSidebar,
+            onOpenPalette: _openPalette,
             onNewLocal: _openLocal,
             onNewSsh: _openSsh,
             onSplitRight: () => _splitActive(Axis.horizontal),
             onSplitDown: () => _splitActive(Axis.vertical),
             onCycleTheme: _cycleTheme,
-            onOpenSettings: () => _scaffoldKey.currentState?.openEndDrawer(),
+            onOpenSettings: _toggleSettings,
           ),
           Expanded(
             child: Row(
@@ -355,7 +616,8 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
                 // daftar ganda.
                 if (_showSidebar && _tabs.isNotEmpty)
                   HostSidebar(
-                    onlineHostIds: _onlineHosts,
+                    hostLinks: _hostLinks,
+                    activeHostId: _activeHostId,
                     onConnect: _openSavedHost,
                     onOpenSftp: _openSftp,
                     onOpenInfo: _openInfo,
@@ -371,14 +633,15 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
                       _TabBar(
                         tabs: _tabs,
                         active: _active,
-                        onSelect: (i) => setState(() => _active = i),
+                        onSelect: _select,
                         onClose: _close,
                         onNewLocal: _openLocal,
                       ),
                       Expanded(
                         child: _tabs.isEmpty
                             ? HostsHome(
-                                onlineHostIds: _onlineHosts,
+                                hostLinks: _hostLinks,
+                                searchFocusNode: _homeSearchFocus,
                                 onConnect: _openSavedHost,
                                 onOpenSftp: _openSftp,
                                 onOpenInfo: _openInfo,
@@ -387,12 +650,24 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
                                 onOpenCron: _openCron,
                                 onOpenUsers: _openUsers,
                                 onOpenTmux: _openTmux,
-                                onNewLocal: _openLocal,
                               )
                             : IndexedStack(
                                 index: _active,
                                 children: [
-                                  for (final t in _tabs) t.build(context),
+                                  // Kunci global per tab: state tampilan
+                                  // (gulir, pencarian, fokus) ikut tab-nya
+                                  // walau posisinya bergeser saat tab lain
+                                  // ditutup.
+                                  for (final t in _tabs)
+                                    KeyedSubtree(
+                                      key: GlobalObjectKey(t),
+                                      child: _shown.contains(t)
+                                          ? FocusScope(
+                                              node: _scopeFor(t),
+                                              child: t.build(context),
+                                            )
+                                          : const SizedBox.shrink(),
+                                    ),
                                 ],
                               ),
                       ),
@@ -403,7 +678,6 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
             ),
           ),
         ],
-      ),
       ),
     );
   }
@@ -416,6 +690,7 @@ class _TitleBar extends StatelessWidget {
     required this.splitEnabled,
     required this.themeMode,
     required this.onToggleSidebar,
+    required this.onOpenPalette,
     required this.onNewLocal,
     required this.onNewSsh,
     required this.onSplitRight,
@@ -429,6 +704,7 @@ class _TitleBar extends StatelessWidget {
   final bool splitEnabled;
   final ThemeMode themeMode;
   final VoidCallback onToggleSidebar;
+  final VoidCallback onOpenPalette;
   final VoidCallback onNewLocal;
   final VoidCallback onNewSsh;
   final VoidCallback onSplitRight;
@@ -452,16 +728,35 @@ class _TitleBar extends StatelessWidget {
               icon: showSidebar
                   ? Icons.view_sidebar_outlined
                   : Icons.view_sidebar,
-              tooltip: 'Tampilkan/sembunyikan daftar host',
+              tooltip: withShortcut(
+                showSidebar
+                    ? 'Sembunyikan daftar host'
+                    : 'Tampilkan daftar host',
+                WorkspaceCommand.toggleSidebar,
+              ),
               onTap: onToggleSidebar,
             ),
             const SizedBox(width: 6),
           ],
-          const BrandLogo(),
-          const Spacer(),
+          // Lencana "local-first" hanya hiasan → disembunyikan di jendela
+          // sempit supaya tombol-tombol di kanan tetap muat.
+          BrandLogo(showTag: MediaQuery.sizeOf(context).width >= 980),
+          // Tengah: pintu masuk palet perintah — supaya ⌘K ketemu tanpa
+          // harus tahu pintasannya. Disembunyikan bila jendela terlalu sempit.
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, c) => c.maxWidth < 190
+                  ? const SizedBox.shrink()
+                  : Center(child: _PaletteButton(onTap: onOpenPalette)),
+            ),
+          ),
           _NewButton(
             icon: Icons.add_rounded,
             label: 'Local',
+            tooltip: withShortcut(
+              'Terminal lokal baru',
+              WorkspaceCommand.newLocalTab,
+            ),
             onTap: onNewLocal,
           ),
           const SizedBox(width: 8),
@@ -469,6 +764,7 @@ class _TitleBar extends StatelessWidget {
             icon: Icons.cloud_outlined,
             label: 'SSH',
             primary: true,
+            tooltip: 'Koneksi SSH cepat (tanpa menyimpan host)',
             onTap: onNewSsh,
           ),
           const SizedBox(width: 10),
@@ -477,12 +773,18 @@ class _TitleBar extends StatelessWidget {
           if (splitEnabled) ...[
             _GhostIcon(
               icon: Icons.vertical_split_rounded,
-              tooltip: 'Split kiri|kanan (dua terminal berdampingan)',
+              tooltip: withShortcut(
+                'Split kanan — dua terminal berdampingan',
+                WorkspaceCommand.splitRight,
+              ),
               onTap: onSplitRight,
             ),
             _GhostIcon(
               icon: Icons.horizontal_split_rounded,
-              tooltip: 'Split atas/bawah (dua terminal bertumpuk)',
+              tooltip: withShortcut(
+                'Split bawah — dua terminal bertumpuk',
+                WorkspaceCommand.splitDown,
+              ),
               onTap: onSplitDown,
             ),
           ],
@@ -492,28 +794,114 @@ class _TitleBar extends StatelessWidget {
               ThemeMode.light => Icons.light_mode_outlined,
               ThemeMode.system => Icons.brightness_auto_outlined,
             },
-            tooltip: 'Tema: ${switch (themeMode) {
-              ThemeMode.dark => 'Gelap',
-              ThemeMode.light => 'Terang',
-              ThemeMode.system => 'Ikuti sistem',
-            }}',
+            tooltip:
+                'Tema: ${switch (themeMode) {
+                  ThemeMode.dark => 'Gelap',
+                  ThemeMode.light => 'Terang',
+                  ThemeMode.system => 'Ikuti sistem',
+                }}',
             onTap: onCycleTheme,
           ),
           _GhostIcon(
             icon: Icons.tune_rounded,
-            tooltip: 'Pengaturan tampilan',
+            tooltip: withShortcut('Pengaturan', WorkspaceCommand.settings),
             onTap: onOpenSettings,
           ),
         ],
       ),
     );
   }
+}
 
+/// Tombol "kolom cari" di tengah bilah atas yang membuka palet perintah.
+class _PaletteButton extends StatefulWidget {
+  const _PaletteButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<_PaletteButton> createState() => _PaletteButtonState();
+}
+
+class _PaletteButtonState extends State<_PaletteButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: withShortcut(
+        'Cari host atau jalankan perintah',
+        WorkspaceCommand.palette,
+      ),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          key: const Key('workspace.paletteButton'),
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: AppTheme.fast,
+            constraints: const BoxConstraints(maxWidth: 320),
+            height: 30,
+            margin: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.only(left: 10, right: 6),
+            decoration: BoxDecoration(
+              color: _hover ? AppTheme.surfaceHigh : AppTheme.surfaceInput,
+              borderRadius: BorderRadius.circular(AppTheme.rSm),
+              border: Border.all(
+                color: _hover ? AppTheme.borderStrong : AppTheme.border,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.search_rounded, size: 15, color: AppTheme.textFaint),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Cari host atau perintah…',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: AppTheme.textFaint, fontSize: 12.5),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surface,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: AppTheme.border),
+                  ),
+                  child: Text(
+                    kShortcutLabels[WorkspaceCommand.palette]!,
+                    style: TextStyle(
+                      color: AppTheme.textMuted,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _GhostIcon extends StatelessWidget {
-  const _GhostIcon(
-      {required this.icon, required this.onTap, required this.tooltip});
+  const _GhostIcon({
+    required this.icon,
+    required this.onTap,
+    required this.tooltip,
+  });
 
   final IconData icon;
   final VoidCallback onTap;
@@ -535,11 +923,13 @@ class _NewButton extends StatefulWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    required this.tooltip,
     this.primary = false,
   });
 
   final IconData icon;
   final String label;
+  final String tooltip;
   final VoidCallback onTap;
   final bool primary;
 
@@ -557,33 +947,39 @@ class _NewButtonState extends State<_NewButton> {
     final Color bg = primary
         ? (_hover ? AppTheme.accentHover : AppTheme.accent)
         : (_hover ? AppTheme.surfaceInput : Colors.transparent);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: AppTheme.fast,
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            border: Border.all(
-              color: primary ? Colors.transparent : AppTheme.border,
+    return Tooltip(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: AppTheme.fast,
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(AppTheme.rSm),
+              border: Border.all(
+                color: primary ? Colors.transparent : AppTheme.border,
+              ),
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(widget.icon, size: 15, color: fg),
-              const SizedBox(width: 6),
-              Text(widget.label,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(widget.icon, size: 15, color: fg),
+                const SizedBox(width: 6),
+                Text(
+                  widget.label,
                   style: TextStyle(
-                      color: fg,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600)),
-            ],
+                    color: fg,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -619,23 +1015,35 @@ class _TabBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: ListView.separated(
+            // Row (bukan ListView malas): semua tab dibangun, sehingga tab
+            // aktif yang berada di luar layar bisa digulir agar terlihat.
+            child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
-              itemCount: tabs.length,
               padding: const EdgeInsets.symmetric(vertical: 6),
-              separatorBuilder: (_, _) => const SizedBox(width: 4),
-              itemBuilder: (_, i) => _TabItem(
-                tab: tabs[i],
-                selected: i == active,
-                onTap: () => onSelect(i),
-                onClose: () => onClose(i),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < tabs.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 4),
+                    _TabItem(
+                      key: ObjectKey(tabs[i]),
+                      tab: tabs[i],
+                      selected: i == active,
+                      onTap: () => onSelect(i),
+                      onClose: () => onClose(i),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
           const SizedBox(width: 4),
           IconButton(
             icon: Icon(Icons.add_rounded, size: 18, color: AppTheme.textMuted),
-            tooltip: 'Tab lokal baru',
+            tooltip: withShortcut(
+              'Terminal lokal baru',
+              WorkspaceCommand.newLocalTab,
+            ),
             visualDensity: VisualDensity.compact,
             onPressed: onNewLocal,
           ),
@@ -647,6 +1055,7 @@ class _TabBar extends StatelessWidget {
 
 class _TabItem extends StatefulWidget {
   const _TabItem({
+    super.key,
     required this.tab,
     required this.selected,
     required this.onTap,
@@ -666,6 +1075,36 @@ class _TabItemState extends State<_TabItem> {
   bool _hover = false;
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.selected) _reveal();
+  }
+
+  @override
+  void didUpdateWidget(_TabItem old) {
+    super.didUpdateWidget(old);
+    if (widget.selected && !old.selected) _reveal();
+  }
+
+  /// Gulir bilah tab seperlunya (tidak lebih) agar tab ini terlihat utuh.
+  void _reveal() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      for (final policy in const [
+        ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      ]) {
+        Scrollable.ensureVisible(
+          context,
+          duration: AppTheme.fast,
+          curve: Curves.easeOut,
+          alignmentPolicy: policy,
+        );
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final selected = widget.selected;
     return MouseRegion(
@@ -674,6 +1113,8 @@ class _TabItemState extends State<_TabItem> {
       onExit: (_) => setState(() => _hover = false),
       child: GestureDetector(
         onTap: widget.onTap,
+        // Klik tengah menutup tab (kebiasaan browser/editor).
+        onTertiaryTapUp: (_) => widget.onClose(),
         child: AnimatedContainer(
           duration: AppTheme.fast,
           constraints: const BoxConstraints(minWidth: 118, maxWidth: 220),
@@ -690,20 +1131,16 @@ class _TabItemState extends State<_TabItem> {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(widget.tab.icon,
-                  size: 13,
-                  color: selected ? AppTheme.accent : AppTheme.textFaint),
+              _icon(selected),
               const SizedBox(width: 7),
               Flexible(
                 child: Text(
                   widget.tab.title,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color:
-                        selected ? AppTheme.textPrimary : AppTheme.textMuted,
+                    color: selected ? AppTheme.textPrimary : AppTheme.textMuted,
                     fontSize: 12.5,
-                    fontWeight:
-                        selected ? FontWeight.w600 : FontWeight.w500,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                   ),
                 ),
               ),
@@ -713,6 +1150,51 @@ class _TabItemState extends State<_TabItem> {
           ),
         ),
       ),
+    );
+  }
+
+  /// Ikon tab + titik kecil bila koneksinya TIDAK sehat (kuning = masih
+  /// menyambung, merah = gagal). Tab yang tersambung dibiarkan polos supaya
+  /// yang bermasalah langsung menonjol.
+  Widget _icon(bool selected) {
+    final icon = Icon(
+      widget.tab.icon,
+      size: 13,
+      color: selected ? AppTheme.accent : AppTheme.textFaint,
+    );
+    final link = widget.tab.link;
+    if (link == null) return icon;
+    return ValueListenableBuilder<LinkState>(
+      valueListenable: link,
+      builder: (context, state, _) {
+        if (state == LinkState.connected) return icon;
+        final failed = state == LinkState.failed;
+        return Tooltip(
+          message: failed ? 'Gagal tersambung' : 'Sedang menyambung…',
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              icon,
+              Positioned(
+                right: -4,
+                bottom: -3,
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: failed ? AppTheme.danger : AppTheme.warning,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: selected ? AppTheme.surface : AppTheme.bg,
+                      width: 1.5,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 

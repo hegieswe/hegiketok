@@ -78,8 +78,12 @@ class SshHost {
   /// dipercaya: admin server itu bisa memakai agen selama sesi berlangsung.
   final bool forwardAgent;
 
-  String get subtitle =>
-      username.isEmpty ? '$host:$port' : '$username@$host:$port';
+  /// Alamat ringkas untuk daftar: `user@host`, dengan port hanya bila BUKAN
+  /// port bawaan 22 (menampilkan `:22` di tiap baris hanya menambah bising).
+  String get subtitle {
+    final address = port == 22 ? host : '$host:$port';
+    return username.isEmpty ? address : '$username@$address';
+  }
 
   SshHost copyWith({
     String? label,

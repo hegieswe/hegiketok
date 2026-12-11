@@ -108,7 +108,8 @@ class SshTerminalSession implements TerminalSession {
   void retry() {
     if (_disposed || _maintaining) return;
     failure.value = null;
-    _status('Mencoba lagi…');
+    // Bila terminal sudah berisi (sesi pernah hidup), catat di sana juga.
+    if (_everConnected) _status('Menyambung ulang…', ansi: 33);
     _maintain();
   }
 
@@ -139,9 +140,9 @@ class SshTerminalSession implements TerminalSession {
         if (_disposed) break;
         if (!_everConnected) {
           // Belum pernah berhasil → jangan coba terus (kemungkinan kredensial/alamat salah).
-          final f = describeSshError(e, credentials: credentials);
-          _error(f.full);
-          failure.value = f;
+          // Pesannya disampaikan banner di atas terminal (lihat
+          // SshSessionView) — tidak ditulis ke terminal agar tak dobel.
+          failure.value = describeSshError(e, credentials: credentials);
           break;
         }
         _status(
@@ -155,8 +156,12 @@ class SshTerminalSession implements TerminalSession {
 
       attempt++;
       if (attempt > _maxReconnect) {
-        _error('Gagal menyambung ulang setelah $_maxReconnect percobaan. '
-            'Tutup tab lalu buka lagi untuk mencoba manual.');
+        _error('Gagal menyambung ulang setelah $_maxReconnect percobaan.');
+        failure.value = const SshFailure(
+          SshFailureKind.network,
+          'Koneksi terputus dan tidak bisa disambung ulang.',
+          hint: 'Periksa jaringan atau VPN, lalu coba lagi.',
+        );
         break;
       }
       final secs = _backoffSeconds(attempt);

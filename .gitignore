@@ -99,3 +99,6 @@ xcuserdata/
 
 # ── Hasil rilis ────────────────────────────────────────────────────────────
 *.dmg
+
+# Key SSH lab uji (testlab/lab.sh membuatnya secara lokal)
+testlab/keys/

@@ -202,13 +202,17 @@ class _JobCard extends StatelessWidget {
                 Row(
                   children: [
                     Tag(job.schedule, mono: true),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(describeCron(job.schedule),
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              color: AppTheme.textMuted, fontSize: 11)),
-                    ),
+                    // Jadwal yang tidak bisa dijelaskan tidak diulang mentah
+                    // di sebelah lencananya.
+                    if (describeCron(job.schedule) != job.schedule) ...[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(describeCron(job.schedule),
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: AppTheme.textMuted, fontSize: 11)),
+                      ),
+                    ],
                     if (!on) ...[
                       const SizedBox(width: 8),
                       Pill('nonaktif', color: AppTheme.textMuted),
@@ -226,8 +230,8 @@ class _JobCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  children: [
+                ActionRow(
+                  leading: [
                     ToolButton(
                       icon: on ? Icons.toggle_on : Icons.toggle_off,
                       label: on ? 'Nonaktifkan' : 'Aktifkan',
@@ -246,7 +250,8 @@ class _JobCard extends StatelessWidget {
                         );
                       },
                     ),
-                    const Spacer(),
+                  ],
+                  trailing: [
                     ToolButton(
                       icon: Icons.delete_outline_rounded,
                       label: 'Hapus',

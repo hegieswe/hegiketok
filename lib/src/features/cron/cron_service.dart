@@ -98,7 +98,97 @@ Future<String> writeCron(SSHClient client, List<String> lines) async {
   return msg;
 }
 
-/// Deskripsi ramah untuk jadwal cron umum (best-effort).
+const _dayNames = [
+  'Minggu',
+  'Senin',
+  'Selasa',
+  'Rabu',
+  'Kamis',
+  'Jumat',
+  'Sabtu',
+];
+const _dayAbbrev = {
+  'sun': 0,
+  'mon': 1,
+  'tue': 2,
+  'wed': 3,
+  'thu': 4,
+  'fri': 5,
+  'sat': 6,
+};
+const _monthNames = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+const _monthAbbrev = [
+  'jan',
+  'feb',
+  'mar',
+  'apr',
+  'may',
+  'jun',
+  'jul',
+  'aug',
+  'sep',
+  'oct',
+  'nov',
+  'dec',
+];
+
+final _number = RegExp(r'^\d+$');
+
+/// Indeks hari (0 = Minggu) dari sebuah token hari cron, atau null.
+int? _dayIndex(String token) {
+  final named = _dayAbbrev[token.toLowerCase()];
+  if (named != null) return named;
+  if (!_number.hasMatch(token)) return null;
+  final n = int.parse(token);
+  if (n < 0 || n > 7) return null;
+  return n % 7; // 7 juga berarti Minggu
+}
+
+/// Nama hari untuk kolom hari-dalam-minggu: satu hari (`1`), rentang
+/// (`1-5`), atau daftar (`1,3,5`). null bila tidak dikenali.
+String? _describeDays(String dow) {
+  if (dow.contains('-') && !dow.contains(',')) {
+    final ends = dow.split('-');
+    if (ends.length != 2) return null;
+    final a = _dayIndex(ends[0]), b = _dayIndex(ends[1]);
+    if (a == null || b == null) return null;
+    return '${_dayNames[a]}–${_dayNames[b]}';
+  }
+  final days = <String>[];
+  for (final part in dow.split(',')) {
+    final d = _dayIndex(part);
+    if (d == null) return null;
+    days.add(_dayNames[d]);
+  }
+  if (days.isEmpty) return null;
+  if (days.length == 1) return days.single;
+  return '${days.sublist(0, days.length - 1).join(', ')} & ${days.last}';
+}
+
+/// Nama bulan dari token bulan cron (`1`–`12` atau `jan`–`dec`), atau null.
+String? _monthName(String token) {
+  final named = _monthAbbrev.indexOf(token.toLowerCase());
+  if (named >= 0) return _monthNames[named];
+  if (!_number.hasMatch(token)) return null;
+  final n = int.parse(token);
+  return (n >= 1 && n <= 12) ? _monthNames[n - 1] : null;
+}
+
+/// Deskripsi ramah untuk jadwal cron umum (best-effort). Jadwal yang tidak
+/// dikenali dikembalikan apa adanya.
 String describeCron(String schedule) {
   switch (schedule) {
     case '@reboot':
@@ -116,28 +206,41 @@ String describeCron(String schedule) {
     case '@annually':
       return 'Tiap tahun';
   }
-  final f = schedule.split(RegExp(r'\s+'));
+  final f = schedule.trim().split(RegExp(r'\s+'));
   if (f.length != 5) return schedule;
   final min = f[0], hour = f[1], dom = f[2], mon = f[3], dow = f[4];
-  if (schedule == '* * * * *') return 'Tiap menit';
-  if (min.startsWith('*/') && hour == '*' && dom == '*' && mon == '*' && dow == '*') {
+  final anyDate = dom == '*' && mon == '*';
+
+  if (min == '*' && hour == '*' && anyDate && dow == '*') return 'Tiap menit';
+  if (min.startsWith('*/') && hour == '*' && anyDate && dow == '*') {
     return 'Tiap ${min.substring(2)} menit';
   }
-  if (RegExp(r'^\d+$').hasMatch(min) &&
-      hour == '*' &&
-      dom == '*' &&
-      mon == '*' &&
-      dow == '*') {
+  if (!_number.hasMatch(min)) return schedule;
+
+  if (hour == '*' && anyDate && dow == '*') {
     return 'Tiap jam pada menit ke-$min';
   }
-  if (RegExp(r'^\d+$').hasMatch(min) &&
-      RegExp(r'^\d+$').hasMatch(hour) &&
-      dom == '*' &&
-      mon == '*' &&
+  // Tiap N jam: `0 */6 * * *`.
+  if (hour.startsWith('*/') &&
+      _number.hasMatch(hour.substring(2)) &&
+      anyDate &&
       dow == '*') {
-    final h = hour.padLeft(2, '0');
-    final m = min.padLeft(2, '0');
-    return 'Tiap hari pukul $h:$m';
+    final every = 'Tiap ${hour.substring(2)} jam';
+    return min == '0' || min == '00' ? every : '$every pada menit ke-$min';
   }
-  return schedule;
+  if (!_number.hasMatch(hour)) return schedule;
+  final at = 'pukul ${hour.padLeft(2, '0')}:${min.padLeft(2, '0')}';
+
+  if (anyDate && dow == '*') return 'Tiap hari $at';
+  // Mingguan: `0 4 * * 0`, `30 8 * * 1-5`, `0 9 * * mon,thu`.
+  if (anyDate) {
+    final days = _describeDays(dow);
+    return days == null ? schedule : 'Tiap $days $at';
+  }
+  if (dow != '*' || !_number.hasMatch(dom)) return schedule;
+  // Bulanan: `0 3 1 * *`.
+  if (mon == '*') return 'Tiap tanggal $dom $at';
+  // Tahunan: `0 0 17 8 *`.
+  final month = _monthName(mon);
+  return month == null ? schedule : 'Tiap $dom $month $at';
 }

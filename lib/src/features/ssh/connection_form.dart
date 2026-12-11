@@ -1,10 +1,14 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/ssh_credentials.dart';
+import '../../ssh/ssh_errors.dart';
+import '../../ssh/ssh_target.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/form_fields.dart';
 
-/// Tampilkan dialog form koneksi SSH. Mengembalikan [SshCredentials] bila
-/// pengguna menekan "Connect", atau null bila dibatalkan.
+/// Tampilkan dialog koneksi SSH cepat (sekali pakai, host tidak disimpan).
+/// Mengembalikan [SshCredentials] bila pengguna menekan "Sambungkan", atau
+/// null bila dibatalkan.
 Future<SshCredentials?> showSshConnectionForm(BuildContext context) {
   return showDialog<SshCredentials>(
     context: context,
@@ -26,6 +30,27 @@ class _SshConnectionDialogState extends State<_SshConnectionDialog> {
   final _user = TextEditingController();
   final _password = TextEditingController();
   bool _obscure = true;
+  AutovalidateMode _autovalidate = AutovalidateMode.disabled;
+
+  // Saat kolom Host ditinggalkan, teks tempelan seperti `user@host:port`
+  // atau `ssh -p 2222 user@host` dipecah ke kolom yang semestinya.
+  late final FocusNode _hostFocus = FocusNode()
+    ..addListener(() {
+      if (!_hostFocus.hasFocus) _normalizeHost();
+    });
+
+  @override
+  void initState() {
+    super.initState();
+    // Segarkan peringatan (alamat/username) sambil mengetik.
+    for (final c in [_host, _user]) {
+      c.addListener(_refresh);
+    }
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {
@@ -33,11 +58,26 @@ class _SshConnectionDialogState extends State<_SshConnectionDialog> {
     _port.dispose();
     _user.dispose();
     _password.dispose();
+    _hostFocus.dispose();
     super.dispose();
   }
 
+  void _normalizeHost() {
+    if (!mounted) return;
+    final raw = _host.text.trim();
+    final target = parseSshTarget(raw);
+    if (target == null || target.host == raw) return;
+    _host.text = target.host;
+    if (target.user != null) _user.text = target.user!;
+    if (target.port != null) _port.text = '${target.port}';
+  }
+
   void _submit() {
-    if (!_formKey.currentState!.validate()) return;
+    _normalizeHost();
+    if (!_formKey.currentState!.validate()) {
+      setState(() => _autovalidate = AutovalidateMode.onUserInteraction);
+      return;
+    }
     Navigator.of(context).pop(
       SshCredentials(
         host: _host.text.trim(),
@@ -50,169 +90,136 @@ class _SshConnectionDialogState extends State<_SshConnectionDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final hostWarning = hostAddressWarning(_host.text);
+    final userWarning = usernameWarning(_user.text);
     return Dialog(
+      clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.cloud_outlined,
-                        color: AppTheme.accent, size: 20),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Koneksi SSH Baru',
-                      style: TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DialogHeader(
+              icon: Icons.cloud_outlined,
+              title: 'Koneksi SSH Cepat',
+              subtitle: 'Sambung sekali — host tidak disimpan.',
+              onClose: () => Navigator.of(context).pop(),
+            ),
+            Divider(height: 1, color: AppTheme.border),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
+                child: Form(
+                  key: _formKey,
+                  autovalidateMode: _autovalidate,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: LabeledField(
+                              fieldKey: const Key('quick-connect.host'),
+                              controller: _host,
+                              focusNode: _hostFocus,
+                              label: 'Host / IP',
+                              hint: 'mis. 192.168.1.10 atau user@host',
+                              autofocus: true,
+                              validator: (v) =>
+                                  (v == null || v.trim().isEmpty)
+                                  ? 'Host wajib diisi'
+                                  : null,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            flex: 1,
+                            child: LabeledField(
+                              fieldKey: const Key('quick-connect.port'),
+                              controller: _port,
+                              label: 'Port',
+                              keyboardType: TextInputType.number,
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: _field(
-                        controller: _host,
-                        label: 'Host / IP',
-                        hint: 'mis. 192.168.1.10',
-                        autofocus: true,
+                      if (hostWarning != null) FieldWarning(hostWarning),
+                      const SizedBox(height: 14),
+                      LabeledField(
+                        fieldKey: const Key('quick-connect.username'),
+                        controller: _user,
+                        label: 'Username',
+                        hint: 'mis. root',
                         validator: (v) => (v == null || v.trim().isEmpty)
-                            ? 'Host wajib diisi'
+                            ? 'Username wajib diisi'
                             : null,
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      flex: 1,
-                      child: _field(
-                        controller: _port,
-                        label: 'Port',
-                        keyboardType: TextInputType.number,
+                      if (userWarning != null) FieldWarning(userWarning),
+                      const SizedBox(height: 14),
+                      LabeledField(
+                        fieldKey: const Key('quick-connect.password'),
+                        controller: _password,
+                        label: 'Password',
+                        obscure: _obscure,
+                        onSubmitted: (_) => _submit(),
+                        suffix: IconButton(
+                          tooltip: _obscure ? 'Tampilkan' : 'Sembunyikan',
+                          icon: Icon(
+                            _obscure
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 18,
+                            color: AppTheme.textMuted,
+                          ),
+                          onPressed: () => setState(() => _obscure = !_obscure),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                _field(
-                  controller: _user,
-                  label: 'Username',
-                  hint: 'mis. root',
-                  validator: (v) => (v == null || v.trim().isEmpty)
-                      ? 'Username wajib diisi'
-                      : null,
-                ),
-                const SizedBox(height: 14),
-                _field(
-                  controller: _password,
-                  label: 'Password',
-                  obscure: _obscure,
-                  onSubmitted: (_) => _submit(),
-                  suffix: IconButton(
-                    icon: Icon(
-                      _obscure
-                          ? Icons.visibility_off_outlined
-                          : Icons.visibility_outlined,
-                      size: 18,
-                      color: AppTheme.textMuted,
-                    ),
-                    onPressed: () => setState(() => _obscure = !_obscure),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 24),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    TextButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      child: Text('Batal',
-                          style: TextStyle(color: AppTheme.textMuted)),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: _submit,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppTheme.accent,
-                        foregroundColor: AppTheme.onAccent,
-                      ),
-                      child: const Text('Connect'),
-                    ),
-                  ],
-                ),
-              ],
+              ),
             ),
-          ),
+            Divider(height: 1, color: AppTheme.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
+              child: Row(
+                children: [
+                  // Petunjuk singkat: untuk SSH key / bastion, simpan sebagai
+                  // host.
+                  Expanded(
+                    child: Text(
+                      'Butuh SSH key atau bastion? Simpan sebagai host.',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: AppTheme.textFaint, fontSize: 11),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(
+                      'Batal',
+                      style: TextStyle(color: AppTheme.textMuted),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _submit,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppTheme.accent,
+                      foregroundColor: AppTheme.onAccent,
+                    ),
+                    child: const Text('Sambungkan'),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
-    );
-  }
-
-  Widget _field({
-    required TextEditingController controller,
-    required String label,
-    String? hint,
-    bool obscure = false,
-    bool autofocus = false,
-    TextInputType? keyboardType,
-    String? Function(String?)? validator,
-    void Function(String)? onSubmitted,
-    Widget? suffix,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
-        ),
-        const SizedBox(height: 6),
-        TextFormField(
-          controller: controller,
-          obscureText: obscure,
-          autofocus: autofocus,
-          keyboardType: keyboardType,
-          validator: validator,
-          onFieldSubmitted: onSubmitted,
-          style: TextStyle(color: AppTheme.textPrimary, fontSize: 14),
-          decoration: InputDecoration(
-            hintText: hint,
-            hintStyle:
-                TextStyle(color: AppTheme.textFaint, fontSize: 13),
-            isDense: true,
-            filled: true,
-            fillColor: AppTheme.surfaceInput,
-            suffixIcon: suffix,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.border),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.accent),
-            ),
-            errorBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.danger),
-            ),
-            focusedErrorBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppTheme.rSm),
-              borderSide: BorderSide(color: AppTheme.danger),
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

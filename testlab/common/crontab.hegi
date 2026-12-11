@@ -1,0 +1,7 @@
+# Jadwal contoh lab HegiKetok
+*/5 * * * * echo "ping $(date)" >> /tmp/lab-ping.log
+30 2 * * * /bin/true # cadangan basis data
+0 4 * * 0 /bin/true # bersihkan cache mingguan
+0 3 1 * * /bin/true # laporan bulanan
+# 15 3 * * * /bin/true # rotasi log (nonaktif)
+@reboot /bin/true

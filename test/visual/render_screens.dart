@@ -1,0 +1,365 @@
+// Tinjauan visual: render layar-layar utama ke PNG (tema gelap & terang)
+// dengan data contoh. BUKAN bagian dari `flutter test` biasa (nama berkas
+// tanpa akhiran _test); jalankan sengaja:
+//
+//   flutter test test/visual/render_screens.dart
+//
+// Hasil: build/visual/*.png
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kSecondaryMouseButton;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:nexus_term/src/features/server_info/server_info_view.dart';
+import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
+import 'package:nexus_term/src/features/workspace/split_tab.dart';
+import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/models/ssh_credentials.dart';
+import 'package:nexus_term/src/models/ssh_host.dart';
+
+import '../support/app_harness.dart';
+import '../support/demo_panels.dart';
+import '../support/demo_sessions.dart';
+import '../support/visual.dart';
+
+/// Pasang app untuk dipotret: font asli, bayangan asli, kerapatan 2x.
+Future<void> pumpApp(
+  WidgetTester tester, {
+  required String theme, // 'dark' | 'light'
+  List<SshHost>? hosts,
+  List<InitialWorkspaceTab> tabs = const [],
+  double width = 1280,
+  double height = 800,
+  bool settle = true,
+}) async {
+  // Mesin uji menggambar bayangan sebagai garis hitam pejal; untuk tinjauan
+  // visual kita mau bayangan asli. WAJIB dikembalikan sebelum tes selesai
+  // (lihat [visual]).
+  debugDisableShadows = false;
+  await pumpWorkspace(
+    tester,
+    theme: theme,
+    hosts: hosts,
+    tabs: tabs,
+    width: width,
+    height: height,
+    pixelRatio: 2.0,
+    settle: settle,
+    wrap: (app) => RepaintBoundary(key: shotBoundaryKey, child: app),
+  );
+}
+
+/// Bungkus badan tes visual: memulihkan pengaturan debug mesin uji, dan
+/// melepas pohon widget agar timer (kursor terminal, dsb.) tidak tertinggal.
+Future<void> visual(WidgetTester tester, Future<void> Function() body) async {
+  try {
+    await body();
+  } finally {
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+    debugDisableShadows = true;
+  }
+}
+
+SshCredentials _creds(SshHost h) => demoCreds(h);
+
+/// Tiga tab: tersambung, gagal login, sedang menyambung.
+List<InitialWorkspaceTab> demoTabs() {
+  final hosts = {for (final h in sampleHosts()) h.id: h};
+  final web = hosts['web1']!, db = hosts['db']!, k8s = hosts['k8s']!;
+  final bastion = hosts['bastion']!;
+  // Sesi lewat bastion + tmux persisten + agent forwarding → lencana di bar.
+  final webCreds = SshCredentials(
+    host: web.host,
+    username: web.username,
+    privateKey: 'x',
+    forwardAgent: true,
+    jumpHosts: [_creds(bastion)],
+  );
+  return [
+    InitialWorkspaceTab(
+        TerminalTab(
+            DemoConnectedSsh(webCreds, label: web.label, persistent: true)),
+        hostId: web.id),
+    InitialWorkspaceTab(TerminalTab(demoFailedSsh(_creds(db), label: db.label)),
+        hostId: db.id),
+    InitialWorkspaceTab(
+        TerminalTab(demoConnectingSsh(_creds(k8s), label: k8s.label)),
+        hostId: k8s.id),
+    InitialWorkspaceTab(TerminalTab(DemoLocalSession())),
+  ];
+}
+
+void main() {
+  setUpAll(() async {
+    final ok = await loadRealFonts();
+    if (!ok) {
+      // ignore: avoid_print
+      print('⚠️  Font sistem tidak ditemukan — hasil render memakai font uji.');
+    }
+  });
+
+  final mac = TargetPlatformVariant.only(TargetPlatform.macOS);
+
+  /// Daftarkan satu skenario visual untuk kedua tema.
+  void scene(String name,
+      Future<void> Function(WidgetTester tester, String theme) body) {
+    for (final theme in ['dark', 'light']) {
+      testWidgets('$name ($theme)', (tester) async {
+        await visual(tester, () => body(tester, theme));
+      }, variant: mac);
+    }
+  }
+
+  scene('home', (tester, theme) async {
+    await pumpApp(tester, theme: theme);
+    await shoot(tester, 'home-$theme');
+  });
+
+  scene('home kosong', (tester, theme) async {
+    await pumpApp(tester, theme: theme, hosts: const []);
+    await shoot(tester, 'home-empty-$theme');
+  });
+
+  scene('workspace bertab', (tester, theme) async {
+    await pumpApp(tester, theme: theme, tabs: demoTabs(), settle: false);
+    await shoot(tester, 'ws-connected-$theme');
+    await tester.tap(find.text('db-primary').last);
+    await settleBriefly(tester);
+    await shoot(tester, 'ws-failed-$theme');
+    await tester.tap(find.text('k8s-control-1').last);
+    await settleBriefly(tester);
+    await shoot(tester, 'ws-connecting-$theme');
+    await tester.tap(find.text('Local').last);
+    await settleBriefly(tester);
+    await shoot(tester, 'ws-local-$theme');
+  });
+
+  scene('split', (tester, theme) async {
+    final hosts = {for (final h in sampleHosts()) h.id: h};
+    final a = hosts['web1']!, b = hosts['web2']!;
+    await pumpApp(tester, theme: theme, settle: false, tabs: [
+      InitialWorkspaceTab(
+          SplitTab(
+            TerminalTab(DemoConnectedSsh(_creds(a), label: a.label)),
+            TerminalTab(DemoConnectedSsh(_creds(b), label: b.label)),
+          ),
+          hostId: a.id),
+    ]);
+    await shoot(tester, 'ws-split-$theme');
+    // Nyalakan "ketik ke semua" lewat tombol di bar panel.
+    await tester.tap(find.byTooltip('Ketik ke semua panel sekaligus').first);
+    await settleBriefly(tester);
+    await shoot(tester, 'ws-split-sync-$theme');
+  });
+
+  scene('split atas-bawah (SSH + lokal)', (tester, theme) async {
+    final hosts = {for (final h in sampleHosts()) h.id: h};
+    final a = hosts['db']!;
+    await pumpApp(tester, theme: theme, settle: false, tabs: [
+      InitialWorkspaceTab(
+          SplitTab(
+            TerminalTab(DemoConnectedSsh(_creds(a), label: a.label)),
+            TerminalTab(DemoLocalSession()),
+            direction: Axis.vertical,
+          ),
+          hostId: a.id),
+    ]);
+    await shoot(tester, 'ws-split-vertical-$theme');
+  });
+
+  scene('editor host', (tester, theme) async {
+    Finder field(String name) => find.byKey(Key('host-editor.$name'));
+
+    await pumpApp(tester, theme: theme);
+    await tester.tap(find.text('Host baru'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-empty-$theme');
+
+    await tester.enterText(field('host'), 'root@10.0.1.13');
+    await tester.enterText(field('username'), 'deploy!Rahasia1');
+    await tester.enterText(field('password'), 'rahasia');
+    await tester.enterText(field('label'), 'web-03');
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-warnings-$theme');
+
+    await tester.enterText(field('host'), '10.0.1.13');
+    await tester.enterText(field('username'), 'deploy');
+    await tester.tap(find.text('SSH Key'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Buat key baru (ed25519)'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-key-$theme');
+
+    // Opsi lanjutan terbuka (di layar tinggi supaya semuanya terlihat).
+    await tester.ensureVisible(field('advancedToggle'));
+    await tester.pumpAndSettle();
+    await tester.tap(field('advancedToggle'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Agent forwarding'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-advanced-$theme');
+  });
+
+  scene('editor host: hasil tes & galat', (tester, theme) async {
+    Finder field(String name) => find.byKey(Key('host-editor.$name'));
+
+    await pumpApp(tester, theme: theme, height: 720);
+    await tester.tap(find.text('Host baru'));
+    await tester.pumpAndSettle();
+    // Simpan tanpa mengisi → validasi kolom wajib.
+    await tester.tap(find.text('Simpan'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-validation-$theme');
+
+    await tester.enterText(field('host'), '10.0.1.13');
+    await tester.enterText(field('username'), 'deploy');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tes koneksi'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'editor-test-note-$theme');
+  });
+
+  scene('koneksi cepat', (tester, theme) async {
+    await pumpApp(tester, theme: theme);
+    await tester.tap(find.text('SSH'));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'quick-connect-$theme');
+
+    await tester.enterText(
+        find.byKey(const Key('quick-connect.host')), 'deploy@10.0.1.13:2200');
+    await tester.pumpAndSettle();
+    await shoot(tester, 'quick-connect-warning-$theme');
+    await tester.tap(find.byKey(const Key('quick-connect.password')));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'quick-connect-split-$theme');
+  });
+
+  scene('pengaturan', (tester, theme) async {
+    await pumpApp(tester, theme: theme, height: 900);
+    await pressChord(tester, LogicalKeyboardKey.comma);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'settings-$theme');
+
+    await tester.scrollUntilVisible(
+      find.text('PINTASAN KEYBOARD'),
+      300,
+      scrollable: find.descendant(
+        of: find.byType(Drawer),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await shoot(tester, 'settings-shortcuts-$theme');
+  });
+
+  scene('command palette', (tester, theme) async {
+    await pumpApp(tester, theme: theme);
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'palette-$theme');
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'palette-selected-$theme');
+
+    await tester.enterText(find.byKey(const Key('palette.search')), 'te');
+    await tester.pumpAndSettle();
+    await shoot(tester, 'palette-filter-$theme');
+
+    await tester.enterText(find.byKey(const Key('palette.search')), 'zzz');
+    await tester.pumpAndSettle();
+    await shoot(tester, 'palette-empty-$theme');
+  });
+
+  scene('command palette di workspace', (tester, theme) async {
+    await pumpApp(tester, theme: theme, tabs: demoTabs(), settle: false);
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await settleBriefly(tester);
+    await tester.enterText(find.byKey(const Key('palette.search')), 'spl');
+    await settleBriefly(tester);
+    await shoot(tester, 'palette-workspace-$theme');
+  });
+
+  scene('menu kartu host', (tester, theme) async {
+    await pumpApp(tester, theme: theme);
+    await tester.tap(find.byTooltip('Aksi').first);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'card-menu-$theme');
+  });
+  // ── Panel server (data contoh) ─────────────────────────────────────────
+  scene('panel server', (tester, theme) async {
+    final panels = {
+      'info': demoServerInfoTab(),
+      'docker': demoDockerTab(),
+      'services': demoServicesTab(),
+      'cron': demoCronTab(),
+      'users': demoUsersTab(),
+      'sftp': demoSftpTab(),
+    };
+    await pumpApp(tester, theme: theme, settle: false, height: 900, tabs: [
+      for (final t in panels.values) InitialWorkspaceTab(t, hostId: 'web1'),
+    ]);
+    var index = 0;
+    for (final name in panels.keys) {
+      index++;
+      await pressChord(tester, LogicalKeyboardKey(0x30 + index));
+      await settleBriefly(tester);
+      await shoot(tester, 'panel-$name-$theme');
+    }
+  });
+
+  scene('info server: beban tinggi', (tester, theme) async {
+    await pumpApp(tester, theme: theme, settle: false, height: 900, tabs: [
+      InitialWorkspaceTab(demoServerInfoTab(stressed: true), hostId: 'web1'),
+    ]);
+    await shoot(tester, 'panel-info-stressed-$theme');
+
+    // Bagian bawah: penyimpanan & jaringan.
+    await tester.scrollUntilVisible(
+      find.text('JARINGAN'),
+      400,
+      scrollable: find
+          .descendant(
+            of: find.byType(ServerInfoView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await settleBriefly(tester);
+    await shoot(tester, 'panel-info-bottom-$theme');
+  });
+
+  scene('info server: jendela sempit', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme, settle: false, width: 900, height: 900, tabs: [
+      InitialWorkspaceTab(demoServerInfoTab(), hostId: 'web1'),
+    ]);
+    await shoot(tester, 'panel-info-narrow-$theme');
+  });
+  // ── Ukuran jendela terkecil (800×520) ──────────────────────────────────
+  scene('jendela terkecil', (tester, theme) async {
+    await pumpApp(tester, theme: theme, width: 800, height: 520);
+    await shoot(tester, 'min-home-$theme');
+  });
+
+  scene('jendela terkecil: workspace', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme, width: 800, height: 520, tabs: demoTabs(), settle: false);
+    await shoot(tester, 'min-ws-$theme');
+    await pressChord(tester, LogicalKeyboardKey.keyB); // sembunyikan sidebar
+    await settleBriefly(tester);
+    await shoot(tester, 'min-ws-nosidebar-$theme');
+  });
+  scene('menu klik-kanan terminal', (tester, theme) async {
+    await pumpApp(tester, theme: theme, tabs: demoTabs(), settle: false);
+    await tester.tapAt(
+      const Offset(700, 420),
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await settleBriefly(tester);
+    await shoot(tester, 'terminal-menu-$theme');
+  });
+}

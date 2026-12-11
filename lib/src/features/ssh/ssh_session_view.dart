@@ -7,11 +7,12 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../snippets/snippets_dialog.dart';
 import '../terminal/session_view.dart';
+import '../workspace/pane_scope.dart';
 import 'port_forward_dialog.dart';
 import 'ssh_terminal_session.dart';
 
-/// Tampilan sesi SSH: terminal + banner handshake (sebelum terhubung) + bar
-/// port-forward (saran dari output & daftar forward aktif).
+/// Tampilan sesi SSH: bar sesi (identitas, status, aksi) + panel handshake
+/// (sebelum terhubung) + banner kegagalan + bar port-forward + terminal.
 class SshSessionView extends StatelessWidget {
   const SshSessionView({super.key, required this.session});
 
@@ -21,20 +22,25 @@ class SshSessionView extends StatelessWidget {
   Widget build(BuildContext context) {
     return Column(
       children: [
-        _ActionBar(session: session),
-        // Banner handshake: tampil sampai koneksi selesai.
+        _SessionBar(session: session),
+        // Panel handshake: tampil sampai koneksi selesai. Saat gagal, pesan
+        // galatnya disampaikan banner di bawah — jadi tidak diulang di sini.
         ListenableBuilder(
-          listenable: session.progress,
+          listenable: Listenable.merge([session.progress, session.failure]),
           builder: (context, _) {
             if (session.progress.finished) return const SizedBox.shrink();
+            if (session.progress.steps.isEmpty) return const SizedBox.shrink();
             return Container(
               width: double.infinity,
               decoration: BoxDecoration(
                 color: AppTheme.surface,
                 border: Border(bottom: BorderSide(color: AppTheme.border)),
               ),
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: HandshakeStepper(progress: session.progress),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+              child: HandshakeStepper(
+                progress: session.progress,
+                showFailureDetail: session.failure.value == null,
+              ),
             );
           },
         ),
@@ -55,41 +61,176 @@ class SshSessionView extends StatelessWidget {
   }
 }
 
-/// Bar aksi tipis untuk sesi SSH: pintasan Snippets (ketik/jalankan perintah).
-class _ActionBar extends StatelessWidget {
-  const _ActionBar({required this.session});
+/// Alamat ringkas sebuah sesi: `user@host`, port hanya bila bukan 22.
+String sessionAddress(SshTerminalSession session) {
+  final c = session.credentials;
+  final host = c.port == 22 ? c.host : '${c.host}:${c.port}';
+  return c.username.isEmpty ? host : '${c.username}@$host';
+}
+
+/// Bar tipis di atas terminal SSH. Kiri: status + ke mana kita tersambung
+/// (termasuk lewat bastion/tmux bila ada). Kanan: aksi sesi, dan — bila sesi
+/// ini adalah panel split — kontrol panel.
+class _SessionBar extends StatelessWidget {
+  const _SessionBar({required this.session});
 
   final SshTerminalSession session;
 
   @override
   Widget build(BuildContext context) {
+    final c = session.credentials;
     return Container(
-      height: 34,
+      height: 36,
       decoration: BoxDecoration(
         color: AppTheme.surface,
         border: Border(bottom: BorderSide(color: AppTheme.border)),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: Row(
-        children: [
-          const Spacer(),
-          ToolButton(
-            icon: Icons.swap_horiz_rounded,
-            label: 'Port Forward',
-            onTap: () => showPortForwardDialog(context, session.forwards),
-          ),
-          const SizedBox(width: 6),
-          ToolButton(
-            icon: Icons.code_rounded,
-            label: 'Snippets',
-            onTap: () => showSnippetsDialog(
-              context,
-              onType: (cmd) => session.sendCommand(cmd, run: false),
-              onRun: (cmd) => session.sendCommand(cmd, run: true),
+      padding: const EdgeInsets.only(left: 12, right: 6),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          // Panel sempit (mis. split): aksi jadi ikon saja, lencana disembunyikan.
+          final compact = box.maxWidth < 600;
+          return Row(
+            children: [
+              // Kelompok kiri mengambil seluruh ruang sisa, sehingga aksi di
+              // kanan selalu menempel ke tepi dan alamat terpotong paling
+              // akhir.
+              Expanded(
+                child: Row(
+                  children: [
+                    ListenableBuilder(
+                      listenable: Listenable.merge([
+                        session.connected,
+                        session.failure,
+                      ]),
+                      builder: (context, _) => _StatusChip(
+                        state: session.connected.value
+                            ? _BarState.connected
+                            : (session.failure.value != null
+                                  ? _BarState.failed
+                                  : _BarState.connecting),
+                        showLabel: box.maxWidth >= 420,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Tooltip(
+                        message: sessionAddress(session),
+                        waitDuration: const Duration(milliseconds: 600),
+                        child: Text(
+                          sessionAddress(session),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppTheme.textMuted,
+                            fontSize: 12,
+                            fontFamily: 'Menlo',
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (!compact) ...[
+                      if (c.jumpHosts.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Tooltip(
+                          message:
+                              'Lewat bastion: '
+                              '${c.jumpHosts.map((j) => j.host).join(' → ')}',
+                          child: const Tag('bastion', icon: Icons.alt_route),
+                        ),
+                      ],
+                      if (session.persistent) ...[
+                        const SizedBox(width: 6),
+                        const Tooltip(
+                          message:
+                              'Sesi persisten: program tetap hidup di server '
+                              'saat koneksi putus',
+                          child: Tag('tmux', icon: Icons.auto_mode_rounded),
+                        ),
+                      ],
+                      if (c.forwardAgent) ...[
+                        const SizedBox(width: 6),
+                        const Tooltip(
+                          message: 'Agent forwarding aktif untuk sesi ini',
+                          child: Tag('agent', icon: Icons.forward_rounded),
+                        ),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+              if (compact) ...[
+                GhostIconButton(
+                  icon: Icons.swap_horiz_rounded,
+                  size: 16,
+                  tooltip: 'Port Forward',
+                  onTap: () => showPortForwardDialog(context, session.forwards),
+                ),
+                GhostIconButton(
+                  icon: Icons.code_rounded,
+                  size: 16,
+                  tooltip: 'Snippets',
+                  onTap: () => _openSnippets(context),
+                ),
+              ] else ...[
+                ToolButton(
+                  icon: Icons.swap_horiz_rounded,
+                  label: 'Port Forward',
+                  onTap: () => showPortForwardDialog(context, session.forwards),
+                ),
+                ToolButton(
+                  icon: Icons.code_rounded,
+                  label: 'Snippets',
+                  onTap: () => _openSnippets(context),
+                ),
+              ],
+              const PaneControls(),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  void _openSnippets(BuildContext context) => showSnippetsDialog(
+    context,
+    onType: (cmd) => session.sendCommand(cmd, run: false),
+    onRun: (cmd) => session.sendCommand(cmd, run: true),
+  );
+}
+
+enum _BarState { connecting, connected, failed }
+
+/// Titik + label status koneksi sesi.
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.state, this.showLabel = true});
+
+  final _BarState state;
+  final bool showLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final (color, label) = switch (state) {
+      _BarState.connected => (AppTheme.success, 'Tersambung'),
+      _BarState.connecting => (AppTheme.warning, 'Menyambung…'),
+      _BarState.failed => (AppTheme.danger, 'Tidak tersambung'),
+    };
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        StatusDot(color, size: 8),
+        if (showLabel) ...[
+          const SizedBox(width: 7),
+          Text(
+            label,
+            style: TextStyle(
+              color: AppTheme.textPrimary,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
-      ),
+      ],
     );
   }
 }
@@ -217,12 +358,17 @@ class _ActiveChip extends StatelessWidget {
           ),
           if (forward.connections > 0) ...[
             const SizedBox(width: 6),
-            Text('(${forward.connections})',
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 11)),
+            Text(
+              '(${forward.connections})',
+              style: TextStyle(color: AppTheme.textMuted, fontSize: 11),
+            ),
           ],
           IconButton(
-            icon: Icon(Icons.stop_circle_outlined,
-                size: 15, color: AppTheme.textMuted),
+            icon: Icon(
+              Icons.stop_circle_outlined,
+              size: 15,
+              color: AppTheme.textMuted,
+            ),
             tooltip: 'Hentikan forward',
             padding: const EdgeInsets.only(left: 4),
             constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
@@ -271,16 +417,20 @@ class ConnectionFailureBanner extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(failure.message,
-                    style: TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600)),
+                Text(
+                  failure.message,
+                  style: TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 if (failure.hint != null) ...[
                   const SizedBox(height: 2),
-                  Text(failure.hint!,
-                      style:
-                          TextStyle(color: AppTheme.textMuted, fontSize: 12)),
+                  Text(
+                    failure.hint!,
+                    style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+                  ),
                 ],
               ],
             ),

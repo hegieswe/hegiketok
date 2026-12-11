@@ -13,7 +13,11 @@ import 'theme/app_theme.dart';
 /// Nama "HegiKetok" dari bahasa Sunda *ketok* (mengetuk) — seperti mengetuk
 /// pintu server untuk minta izin masuk.
 class HegiKetokApp extends ConsumerWidget {
-  const HegiKetokApp({super.key});
+  const HegiKetokApp({super.key, this.home});
+
+  /// Layar awal pengganti (untuk pratinjau/pengujian tampilan). null = layar
+  /// kerja biasa.
+  final Widget? home;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -33,7 +37,7 @@ class HegiKetokApp extends ConsumerWidget {
         AppTheme.setPaletteFor(Theme.of(context).brightness);
         return child ?? const SizedBox.shrink();
       },
-      home: const WorkspaceScreen(),
+      home: home ?? const WorkspaceScreen(),
     );
   }
 }

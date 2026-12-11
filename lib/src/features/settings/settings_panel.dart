@@ -5,13 +5,14 @@ import '../../theme/app_theme.dart';
 import '../ssh/known_hosts_dialog.dart';
 import '../updates/update_checker.dart';
 import '../updates/update_ui.dart';
+import '../workspace/workspace_shortcuts.dart';
 import 'backup_actions.dart';
 import 'host_backups_dialog.dart';
 import 'settings_providers.dart';
 import 'terminal_themes.dart';
 
-/// Panel pengaturan tampilan (drawer kanan): mode tema aplikasi, ukuran font,
-/// dan pemilih tema terminal dengan pratinjau langsung.
+/// Panel pengaturan (drawer kanan): mode tema aplikasi, terminal (ukuran
+/// font + tema dengan pratinjau), keamanan, data, pintasan, dan pembaruan.
 class SettingsPanel extends ConsumerWidget {
   const SettingsPanel({super.key});
 
@@ -19,9 +20,18 @@ class SettingsPanel extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
     final notifier = ref.read(settingsProvider.notifier);
+    // Kecerahan app yang SEDANG berlaku (mode "Sistem" sudah terselesaikan).
+    final brightness = Theme.of(context).brightness;
+    final light = brightness == Brightness.light;
+    final currentTheme = settings.terminalPresetFor(brightness).name;
+    // Tema yang serasi dengan mode saat ini ditaruh lebih dulu.
+    final themes = [
+      ...kTerminalThemes.where((t) => t.isLight == light),
+      ...kTerminalThemes.where((t) => t.isLight != light),
+    ];
 
     return Drawer(
-      width: 348,
+      width: 364,
       backgroundColor: AppTheme.surface,
       shape: Border(left: BorderSide(color: AppTheme.border)),
       child: SafeArea(
@@ -29,21 +39,28 @@ class SettingsPanel extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 12, 14),
+              padding: const EdgeInsets.fromLTRB(20, 14, 10, 12),
               child: Row(
                 children: [
+                  Icon(Icons.tune_rounded, size: 18, color: AppTheme.accent),
+                  const SizedBox(width: 10),
                   Text(
-                    'Tampilan',
+                    'Pengaturan',
                     style: TextStyle(
                       color: AppTheme.textPrimary,
-                      fontSize: 17,
+                      fontSize: 16,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
                   const Spacer(),
                   IconButton(
-                    icon: Icon(Icons.close_rounded,
-                        size: 18, color: AppTheme.textMuted),
+                    tooltip: 'Tutup',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: AppTheme.textMuted,
+                    ),
                     onPressed: () => Navigator.of(context).maybePop(),
                   ),
                 ],
@@ -54,19 +71,30 @@ class SettingsPanel extends ConsumerWidget {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
                 children: [
-                  _sectionLabel('MODE TEMA'),
+                  _sectionLabel('TAMPILAN'),
                   const SizedBox(height: 10),
                   _ModeToggle(
                     mode: settings.themeMode,
                     onChanged: notifier.setThemeMode,
                   ),
                   const SizedBox(height: 24),
-                  _sectionLabel('UKURAN FONT'),
-                  const SizedBox(height: 4),
+                  _sectionLabel('TERMINAL'),
+                  const SizedBox(height: 6),
                   Row(
                     children: [
-                      Icon(Icons.text_fields_rounded,
-                          size: 16, color: AppTheme.textMuted),
+                      Icon(
+                        Icons.text_fields_rounded,
+                        size: 16,
+                        color: AppTheme.textMuted,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Ukuran font',
+                        style: TextStyle(
+                          color: AppTheme.textPrimary,
+                          fontSize: 12.5,
+                        ),
+                      ),
                       Expanded(
                         child: Slider(
                           value: settings.fontSize,
@@ -78,25 +106,34 @@ class SettingsPanel extends ConsumerWidget {
                         ),
                       ),
                       SizedBox(
-                        width: 38,
+                        width: 36,
                         child: Text(
                           '${settings.fontSize.toStringAsFixed(0)} pt',
+                          textAlign: TextAlign.right,
                           style: TextStyle(
-                              color: AppTheme.textPrimary, fontSize: 12),
+                            color: AppTheme.textMuted,
+                            fontSize: 12,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 22),
-                  _sectionLabel('TEMA TERMINAL'),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Tema untuk mode ${light ? 'terang' : 'gelap'}. Mode '
+                    '${light ? 'gelap' : 'terang'} menyimpan pilihannya '
+                    'sendiri.',
+                    style: TextStyle(color: AppTheme.textFaint, fontSize: 11.5),
+                  ),
                   const SizedBox(height: 10),
-                  for (final preset in kTerminalThemes)
-                    _ThemeCard(
-                      preset: preset,
-                      selected: preset.name == settings.themeName,
-                      onTap: () => notifier.setTheme(preset.name),
-                    ),
-                  const SizedBox(height: 22),
+                  _ThemeGrid(
+                    themes: themes,
+                    selected: currentTheme,
+                    onSelect: (name) =>
+                        notifier.setTheme(name, forMode: brightness),
+                  ),
+                  const SizedBox(height: 24),
                   _sectionLabel('KEAMANAN'),
                   const SizedBox(height: 10),
                   _SettingsTile(
@@ -105,7 +142,7 @@ class SettingsPanel extends ConsumerWidget {
                     subtitle: 'Kelola host key tepercaya (TOFU)',
                     onTap: () => showKnownHostsDialog(context),
                   ),
-                  const SizedBox(height: 22),
+                  const SizedBox(height: 24),
                   _sectionLabel('DATA'),
                   const SizedBox(height: 10),
                   _SettingsTile(
@@ -128,7 +165,11 @@ class SettingsPanel extends ConsumerWidget {
                     subtitle: 'Cadangan otomatis — pulihkan versi sebelumnya',
                     onTap: () => showHostBackupsDialog(context),
                   ),
-                  const SizedBox(height: 22),
+                  const SizedBox(height: 24),
+                  _sectionLabel('PINTASAN KEYBOARD'),
+                  const SizedBox(height: 10),
+                  const _ShortcutList(),
+                  const SizedBox(height: 24),
                   _sectionLabel('APLIKASI'),
                   const SizedBox(height: 10),
                   _SettingsTile(
@@ -155,14 +196,127 @@ class SettingsPanel extends ConsumerWidget {
   }
 
   Widget _sectionLabel(String text) => Text(
-        text,
-        style: TextStyle(
-          color: AppTheme.textFaint,
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 0.9,
-        ),
-      );
+    text,
+    style: TextStyle(
+      color: AppTheme.textFaint,
+      fontSize: 11,
+      fontWeight: FontWeight.w700,
+      letterSpacing: 0.9,
+    ),
+  );
+}
+
+/// Daftar pintasan keyboard (ringkas, dua kolom: aksi — tombol).
+class _ShortcutList extends StatelessWidget {
+  const _ShortcutList();
+
+  static const List<(String, WorkspaceCommand)> _rows = [
+    ('Cari host / jalankan perintah', WorkspaceCommand.palette),
+    ('Terminal lokal baru', WorkspaceCommand.newLocalTab),
+    ('Host baru', WorkspaceCommand.newHost),
+    ('Tutup tab atau panel', WorkspaceCommand.closeTab),
+    ('Pindah ke tab ke-n', WorkspaceCommand.selectTab),
+    ('Tab berikutnya', WorkspaceCommand.nextTab),
+    ('Tab sebelumnya', WorkspaceCommand.previousTab),
+    ('Split kanan', WorkspaceCommand.splitRight),
+    ('Split bawah', WorkspaceCommand.splitDown),
+    ('Tampil/sembunyi daftar host', WorkspaceCommand.toggleSidebar),
+    ('Cari (host di beranda, teks di terminal)', WorkspaceCommand.find),
+    ('Pengaturan', WorkspaceCommand.settings),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceInput,
+        borderRadius: BorderRadius.circular(AppTheme.rMd),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        children: [
+          for (final (label, command) in _rows)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surface,
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: AppTheme.border),
+                    ),
+                    child: Text(
+                      kShortcutLabels[command]!,
+                      style: TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Kisi dua kolom kartu tema terminal.
+class _ThemeGrid extends StatelessWidget {
+  const _ThemeGrid({
+    required this.themes,
+    required this.selected,
+    required this.onSelect,
+  });
+
+  final List<TerminalThemePreset> themes;
+  final String selected;
+  final ValueChanged<String> onSelect;
+
+  static const double _gap = 8;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        final width = (c.maxWidth - _gap) / 2;
+        return Wrap(
+          spacing: _gap,
+          runSpacing: _gap,
+          children: [
+            for (final preset in themes)
+              SizedBox(
+                width: width,
+                child: _ThemeCard(
+                  preset: preset,
+                  selected: preset.name == selected,
+                  onTap: () => onSelect(preset.name),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 /// Baris pengaturan yang bisa ditekan (membuka dialog/aksi).
@@ -204,15 +358,22 @@ class _SwitchTile extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title,
-                        style: TextStyle(
-                            color: AppTheme.textPrimary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600)),
+                    Text(
+                      title,
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                     const SizedBox(height: 1),
-                    Text(subtitle,
-                        style: TextStyle(
-                            color: AppTheme.textMuted, fontSize: 11.5)),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11.5,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -268,20 +429,30 @@ class _SettingsTile extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title,
-                        style: TextStyle(
-                            color: AppTheme.textPrimary,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600)),
+                    Text(
+                      title,
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                     const SizedBox(height: 1),
-                    Text(subtitle,
-                        style: TextStyle(
-                            color: AppTheme.textMuted, fontSize: 11.5)),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11.5,
+                      ),
+                    ),
                   ],
                 ),
               ),
-              Icon(Icons.chevron_right_rounded,
-                  size: 18, color: AppTheme.textFaint),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: AppTheme.textFaint,
+              ),
             ],
           ),
         ),
@@ -332,16 +503,20 @@ class _ModeToggle extends StatelessWidget {
             ),
             child: Column(
               children: [
-                Icon(icon,
-                    size: 16,
-                    color: selected ? AppTheme.onAccent : AppTheme.textMuted),
+                Icon(
+                  icon,
+                  size: 16,
+                  color: selected ? AppTheme.onAccent : AppTheme.textMuted,
+                ),
                 const SizedBox(height: 4),
-                Text(label,
-                    style: TextStyle(
-                        color:
-                            selected ? AppTheme.onAccent : AppTheme.textMuted,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600)),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: selected ? AppTheme.onAccent : AppTheme.textMuted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
               ],
             ),
           ),
@@ -364,8 +539,10 @@ class _ThemeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: 'Tema terminal ${preset.name}',
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(AppTheme.rMd),
@@ -377,35 +554,46 @@ class _ThemeCard extends StatelessWidget {
               width: selected ? 2 : 1,
             ),
           ),
+          // Padding menjaga ukuran isi tetap sama saat garis tepi menebal.
+          padding: EdgeInsets.all(selected ? 0 : 1),
           clipBehavior: Clip.antiAlias,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Container(
-                height: 58,
+                height: 46,
                 color: preset.background,
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     RichText(
+                      maxLines: 1,
+                      overflow: TextOverflow.clip,
+                      softWrap: false,
                       text: TextSpan(
                         style: const TextStyle(
-                            fontFamily: 'Menlo', fontSize: 11.5),
+                          fontFamily: 'Menlo',
+                          fontSize: 10.5,
+                        ),
                         children: [
                           TextSpan(
-                              text: 'hegi',
-                              style: TextStyle(color: preset.theme.green)),
+                            text: 'hegi',
+                            style: TextStyle(color: preset.theme.green),
+                          ),
                           TextSpan(
-                              text: '@ketok ',
-                              style: TextStyle(color: preset.foreground)),
+                            text: '@ketok ',
+                            style: TextStyle(color: preset.foreground),
+                          ),
                           TextSpan(
-                              text: '~ ',
-                              style: TextStyle(color: preset.theme.blue)),
+                            text: '~ ',
+                            style: TextStyle(color: preset.theme.blue),
+                          ),
                           TextSpan(
-                              text: r'$ ls',
-                              style: TextStyle(color: preset.foreground)),
+                            text: r'$ ls',
+                            style: TextStyle(color: preset.foreground),
+                          ),
                         ],
                       ),
                     ),
@@ -414,9 +602,9 @@ class _ThemeCard extends StatelessWidget {
                       children: [
                         for (final c in preset.swatches)
                           Container(
-                            width: 16,
-                            height: 7,
-                            margin: const EdgeInsets.only(right: 4),
+                            width: 13,
+                            height: 6,
+                            margin: const EdgeInsets.only(right: 3),
                             decoration: BoxDecoration(
                               color: c,
                               borderRadius: BorderRadius.circular(2),
@@ -429,24 +617,31 @@ class _ThemeCard extends StatelessWidget {
               ),
               Container(
                 color: selected ? AppTheme.accentSoft : AppTheme.bg,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
                 child: Row(
                   children: [
-                    Text(
-                      preset.name,
-                      style: TextStyle(
-                        color:
-                            selected ? AppTheme.accent : AppTheme.textPrimary,
-                        fontSize: 13,
-                        fontWeight:
-                            selected ? FontWeight.w600 : FontWeight.w500,
+                    Expanded(
+                      child: Text(
+                        preset.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: selected
+                              ? AppTheme.accent
+                              : AppTheme.textPrimary,
+                          fontSize: 12,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                        ),
                       ),
                     ),
-                    const Spacer(),
                     if (selected)
-                      Icon(Icons.check_circle,
-                          size: 16, color: AppTheme.accent),
+                      Icon(
+                        Icons.check_circle,
+                        size: 14,
+                        color: AppTheme.accent,
+                      ),
                   ],
                 ),
               ),

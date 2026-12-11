@@ -1,0 +1,105 @@
+# Lab uji HegiKetok: 10 server Linux sebagai container Docker.
+# Kelola lewat ./lab.sh (up / status / down / reset / ssh-config).
+# Semua port hanya terikat ke 127.0.0.1 — tidak terbuka ke jaringan lain.
+name: hegiketok-lab
+
+x-lab: &lab
+  restart: unless-stopped
+  init: true
+  networks: [lab]
+
+services:
+  lab-bastion:            # Alpine — jump host / bastion
+    <<: *lab
+    build: { context: ., dockerfile: images/alpine.Dockerfile }
+    hostname: lab-bastion
+    ports: ["127.0.0.1:2201:22"]
+    volumes: [./keys:/lab-keys:ro, bastion-hostkeys:/etc/ssh/lab_keys]
+
+  lab-web-01:             # Ubuntu 24.04 — tmux, cron
+    <<: *lab
+    build: { context: ., dockerfile: images/debian.Dockerfile, args: { BASE: "ubuntu:24.04" } }
+    hostname: lab-web-01
+    ports: ["127.0.0.1:2202:22"]
+    volumes: [./keys:/lab-keys:ro, web-01-hostkeys:/etc/ssh/lab_keys]
+
+  lab-web-02:             # Debian 12 — TANPA tmux (uji sesi persisten jatuh ke shell biasa)
+    <<: *lab
+    build: { context: ., dockerfile: images/debian.Dockerfile, args: { BASE: "debian:12", WITH_TMUX: "0" } }
+    hostname: lab-web-02
+    ports: ["127.0.0.1:2203:22"]
+    volumes: [./keys:/lab-keys:ro, web-02-hostkeys:/etc/ssh/lab_keys]
+
+  lab-db-01:              # Fedora 40
+    <<: *lab
+    build: { context: ., dockerfile: images/rhel.Dockerfile, args: { BASE: "fedora:40" } }
+    hostname: lab-db-01
+    ports: ["127.0.0.1:2204:22"]
+    volumes: [./keys:/lab-keys:ro, db-01-hostkeys:/etc/ssh/lab_keys]
+
+  lab-app-01:             # AlmaLinux 9
+    <<: *lab
+    build: { context: ., dockerfile: images/rhel.Dockerfile, args: { BASE: "almalinux:9" } }
+    hostname: lab-app-01
+    ports: ["127.0.0.1:2205:22"]
+    volumes: [./keys:/lab-keys:ro, app-01-hostkeys:/etc/ssh/lab_keys]
+
+  lab-suse-01:            # openSUSE Leap 15.6
+    <<: *lab
+    build: { context: ., dockerfile: images/suse.Dockerfile }
+    hostname: lab-suse-01
+    ports: ["127.0.0.1:2206:22"]
+    volumes: [./keys:/lab-keys:ro, suse-01-hostkeys:/etc/ssh/lab_keys]
+
+  lab-systemd-01:         # Ubuntu + systemd (panel Services, journalctl, unit gagal)
+    restart: unless-stopped
+    networks: [lab]
+    build: { context: ., dockerfile: images/systemd.Dockerfile }
+    hostname: lab-systemd-01
+    privileged: true
+    cgroup: host
+    tmpfs: [/run, /run/lock, /tmp]
+    ports: ["127.0.0.1:2207:22"]
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - ./keys:/lab-keys:ro
+      - systemd-01-hostkeys:/etc/ssh/lab_keys
+
+  lab-docker-01:          # Docker di dalam server (panel Docker)
+    <<: *lab
+    build: { context: ., dockerfile: images/docker.Dockerfile }
+    hostname: lab-docker-01
+    privileged: true
+    environment: { LAB_EXTRA_GROUPS: docker }
+    ports: ["127.0.0.1:2208:22"]
+    volumes: [./keys:/lab-keys:ro, docker-01-hostkeys:/etc/ssh/lab_keys, docker-01-data:/var/lib/docker]
+
+  lab-keyonly-01:         # Ubuntu — login HANYA dengan SSH key (password ditolak)
+    <<: *lab
+    build: { context: ., dockerfile: images/debian.Dockerfile, args: { BASE: "ubuntu:24.04" } }
+    hostname: lab-keyonly-01
+    environment: { LAB_PASSWORD_AUTH: "no" }
+    ports: ["127.0.0.1:2209:22"]
+    volumes: [./keys:/lab-keys:ro, keyonly-01-hostkeys:/etc/ssh/lab_keys]
+
+  lab-private-01:         # Debian — TANPA port; hanya bisa dicapai lewat lab-bastion
+    <<: *lab
+    build: { context: ., dockerfile: images/debian.Dockerfile, args: { BASE: "debian:12" } }
+    hostname: lab-private-01
+    volumes: [./keys:/lab-keys:ro, private-01-hostkeys:/etc/ssh/lab_keys]
+
+networks:
+  lab: {}
+
+volumes:
+  bastion-hostkeys: {}
+  web-01-hostkeys: {}
+  web-02-hostkeys: {}
+  db-01-hostkeys: {}
+  app-01-hostkeys: {}
+  suse-01-hostkeys: {}
+  systemd-01-hostkeys: {}
+  docker-01-hostkeys: {}
+  docker-01-data: {}
+  keyonly-01-hostkeys: {}
+  private-01-hostkeys: {}

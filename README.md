@@ -33,17 +33,29 @@ takes the opposite approach:
 
 ### Terminal and sessions
 
-- **Local terminal** running your real shell, with nine built-in color themes
-  and adjustable font size.
+- **Local terminal** running your real shell, with thirteen built-in color
+  themes (nine dark, four light) and adjustable font size. The terminal theme
+  follows the app's light or dark mode, and each mode remembers its own choice.
 - **Tabbed workspace** for local shells, SSH sessions, and server panels.
-- **Split panes**, side by side or stacked, with a draggable divider and
-  **synchronized input** to type into both panes at once.
-- **Search in scrollback** (`⌘F`) and a **command palette** (`⌘K`).
+  Keyboard focus follows the active tab, and each tab remembers where it was.
+- **Split panes**, side by side or stacked, with a draggable divider, a marker
+  on the pane that receives your typing, and **synchronized input** to type
+  into both panes at once.
+- **Command palette** (`⌘K`, or the search box in the title bar): find a host
+  or an action and run it without leaving the keyboard.
+- **Search in scrollback** (`⌘F`), and a **right-click menu** in the terminal
+  for copy, paste, select all, search, and clear.
 - **Snippets**: saved commands you can run in the active session.
+- **Keyboard shortcuts** for tabs, splits, and navigation; see
+  [Keyboard shortcuts](#keyboard-shortcuts).
 
 ### SSH
 
 - **Saved hosts** with tags, search, and a per-host OS icon.
+- **Quick connect** for a one-off session without saving a host.
+- **Paste-friendly address field**: paste `user@host:2222` or a whole
+  `ssh -p 2222 user@host` command and it is split into host, username, and
+  port.
 - **Connection test** in the host editor, plus warnings for usernames and
   addresses that look mistyped, so mistakes surface before you save.
 - **Actionable connection errors**: a failed login names the username that was
@@ -59,8 +71,9 @@ takes the opposite approach:
 - **Host key verification** on first use, with a manageable known-hosts list.
 - **Local port forwarding.**
 - **Import from `~/.ssh/config`.**
-- **Live connection status**: a host shows as online only while its session is
-  actually connected.
+- **Live connection status**: tabs, the sidebar, and host cards show whether a
+  host is connecting, connected, or failed. A host with no open session is
+  shown as idle, not as an error.
 
 ### tmux
 
@@ -88,6 +101,26 @@ Opened per host over the same SSH connection:
 - **Update check** against this repository's GitHub Releases, with in-app
   download and checksum verification.
 - **Light, dark, and system themes.**
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘K` | Command palette (search hosts and actions) |
+| `⌘T` | New local terminal tab |
+| `⌘N` | New host |
+| `⌘W` | Close the active tab, or the focused pane of a split |
+| `⌘1` … `⌘8`, `⌘9` | Go to tab 1 … 8, or the last tab |
+| `⌃Tab`, `⌃⇧Tab` | Next tab, previous tab (also `⇧⌘]` and `⇧⌘[`) |
+| `⌘D`, `⇧⌘D` | Split right, split down |
+| `⌘B` | Show or hide the host sidebar |
+| `⌘F` | Search hosts on the home screen, or text in a terminal |
+| `⌘,` | Settings |
+
+In the command palette, `↑` and `↓` move the selection, `Enter` runs it, and
+`Esc` closes it. Shortcuts use `⌘`, which shells do not use, so they never
+take keystrokes away from the terminal. They are inactive while a dialog is
+open.
 
 ## Platform support
 
@@ -137,12 +170,23 @@ flutter analyze
 flutter test
 ```
 
-Most tests are self-contained, including widget tests that drive the host
-editor and dialogs. The integration tests (SSH, SFTP, key install,
+Most tests are self-contained, including widget tests that drive the whole
+app (keyboard shortcuts, tab focus, the host editor, dialogs, and the server
+panels with sample data). The integration tests (SSH, SFTP, key install,
 agent forwarding, tmux) expect an OpenSSH server on `127.0.0.1:2222` with user
 `nexus` and password `nexus123`, and tmux installed for the tmux tests. When
 that server is not running they are reported as skipped. These are throwaway
 credentials for a local test container only.
+
+### Visual review
+
+To check a UI change without launching the app, render the main screens to
+PNG files in both themes. This uses the real macOS system fonts and sample
+data only, and is not part of the normal test run:
+
+```bash
+flutter test test/visual/render_screens.dart   # writes build/visual/*.png
+```
 
 ## Security and privacy
 
@@ -175,7 +219,7 @@ lib/
     ├── data/               # host/snippet repositories, credentials, encrypted vault
     ├── ssh/                # connector, known hosts, key tools, tmux protocol
     └── features/
-        ├── workspace/      # tabs, splits, title bar
+        ├── workspace/      # tabs, splits, title bar, keyboard shortcuts
         ├── hosts/          # host list, editor, key tools, ssh config import
         ├── terminal/       # local shell and terminal view
         ├── ssh/            # SSH sessions, port forwarding, tmux control mode

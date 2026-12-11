@@ -223,8 +223,8 @@ class _ContainerCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          Row(
-            children: [
+          ActionRow(
+            leading: [
               if (c.isRunning) ...[
                 ToolButton(
                     icon: Icons.stop_rounded,
@@ -244,7 +244,8 @@ class _ContainerCard extends StatelessWidget {
                   icon: Icons.article_outlined,
                   label: 'Logs',
                   onTap: () => _showLogs(context)),
-              const Spacer(),
+            ],
+            trailing: [
               ToolButton(
                   icon: Icons.delete_outline_rounded,
                   label: 'Hapus',

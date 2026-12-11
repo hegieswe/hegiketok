@@ -1,10 +1,13 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../session/link_state.dart';
 import '../../session/terminal_session.dart';
 import '../../session/workspace_tab.dart';
 import '../../theme/app_theme.dart';
+import '../ssh/ssh_terminal_session.dart';
 import '../terminal/terminal_tab.dart';
+import 'pane_scope.dart';
 
 /// Membungkus DUA [WorkspaceTab] dalam satu tab dengan pembatas yang bisa
 /// digeser (split pane ala Termius/iTerm/tmux). Bisa berdampingan ([Axis.
@@ -12,8 +15,12 @@ import '../terminal/terminal_tab.dart';
 /// kecil untuk kembali ke satu panel. Mendukung synchronized-input (broadcast
 /// ketikan ke kedua panel, ala tmux `synchronize-panes`).
 class SplitTab implements WorkspaceTab {
-  SplitTab(this.left, this.right,
-      {this.onUnsplit, this.direction = Axis.horizontal});
+  SplitTab(
+    this.left,
+    this.right, {
+    this.onUnsplit,
+    this.direction = Axis.horizontal,
+  });
 
   final WorkspaceTab left;
   final WorkspaceTab right;
@@ -26,6 +33,15 @@ class SplitTab implements WorkspaceTab {
   /// tab tunggal, [drop] dilepas sumber dayanya. Diisi oleh workspace.
   void Function(WorkspaceTab keep, WorkspaceTab drop)? onUnsplit;
 
+  /// Diisi oleh tampilan split selama terpasang: menutup panel yang sedang
+  /// memegang fokus keyboard.
+  bool Function()? _closeFocused;
+
+  /// Tutup panel yang sedang difokus (panel satunya menjadi tab tunggal).
+  /// Mengembalikan false bila tidak ada panel yang memegang fokus — pemanggil
+  /// lalu memutuskan sendiri (mis. menutup seluruh tab).
+  bool closeFocusedPane() => _closeFocused?.call() ?? false;
+
   @override
   String get title => '${left.title} | ${right.title}';
 
@@ -37,48 +53,32 @@ class SplitTab implements WorkspaceTab {
   @override
   Widget build(BuildContext context) => _SplitView(tab: this);
 
-  /// Online bila salah satu panel tersambung (panel tanpa pelacakan koneksi
-  /// dianggap selalu online).
-  _MergedConnection? _merged;
+  /// Keadaan gabungan kedua panel (lihat [mergeLink]). Panel tanpa pelacakan
+  /// koneksi dianggap tersambung.
+  DerivedLink? _merged;
 
   @override
-  ValueListenable<bool> get connection =>
-      _merged ??= _MergedConnection(left.connection, right.connection);
+  ValueListenable<LinkState> get link => _merged ??= DerivedLink(
+    () => mergeLink(
+      left.link?.value ?? LinkState.connected,
+      right.link?.value ?? LinkState.connected,
+    ),
+    [?left.link, ?right.link],
+  );
 
-  /// Lepas penggabung koneksi tanpa menutup panel anak — dipakai saat unsplit,
+  /// Lepas penggabung status tanpa menutup panel anak — dipakai saat unsplit,
   /// di mana salah satu panel tetap hidup sebagai tab tunggal.
-  void releaseConnection() {
-    _merged?.detach();
+  void releaseLink() {
+    _merged?.dispose();
     _merged = null;
   }
 
   @override
   void dispose() {
-    _merged?.detach();
+    _merged?.dispose(); // sebelum anak-anaknya dibuang
+    _merged = null;
     left.dispose();
     right.dispose();
-  }
-}
-
-/// Menggabungkan status koneksi dua panel: true bila salah satu tersambung.
-class _MergedConnection extends ValueNotifier<bool> {
-  _MergedConnection(this.a, this.b) : super(_eval(a, b)) {
-    a?.addListener(_update);
-    b?.addListener(_update);
-  }
-
-  final ValueListenable<bool>? a;
-  final ValueListenable<bool>? b;
-
-  static bool _eval(ValueListenable<bool>? a, ValueListenable<bool>? b) =>
-      (a?.value ?? true) || (b?.value ?? true);
-
-  void _update() => value = _eval(a, b);
-
-  void detach() {
-    a?.removeListener(_update);
-    b?.removeListener(_update);
-    dispose();
   }
 }
 
@@ -94,6 +94,18 @@ class _SplitView extends StatefulWidget {
 class _SplitViewState extends State<_SplitView> {
   double _ratio = 0.5;
   bool _sync = false;
+
+  // Tiap panel punya lingkup fokus sendiri: panel yang baru dibuat langsung
+  // menerima ketikan, dan bisa diketahui panel mana yang sedang aktif.
+  final _firstFocus = FocusScopeNode(
+    debugLabel: 'pane-1',
+    traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+  );
+  final _secondFocus = FocusScopeNode(
+    debugLabel: 'pane-2',
+    traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+  );
+
   static const double _dividerWidth = 6;
   static const double _minPaneFraction = 0.2;
 
@@ -111,9 +123,45 @@ class _SplitViewState extends State<_SplitView> {
   bool get _canSync => _leftSession != null && _rightSession != null;
 
   @override
+  void initState() {
+    super.initState();
+    widget.tab._closeFocused = _closeFocusedPane;
+  }
+
+  @override
+  void didUpdateWidget(_SplitView old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.tab, widget.tab)) {
+      if (old.tab._closeFocused == _closeFocusedPane) {
+        old.tab._closeFocused = null;
+      }
+      widget.tab._closeFocused = _closeFocusedPane;
+    }
+  }
+
+  @override
   void dispose() {
+    if (widget.tab._closeFocused == _closeFocusedPane) {
+      widget.tab._closeFocused = null;
+    }
     _wireSync(false); // lepas keran agar tidak menggantung
+    _firstFocus.dispose();
+    _secondFocus.dispose();
     super.dispose();
+  }
+
+  bool _closeFocusedPane() {
+    final tab = widget.tab;
+    if (tab.onUnsplit == null) return false;
+    if (_secondFocus.hasFocus) {
+      tab.onUnsplit!(tab.left, tab.right);
+      return true;
+    }
+    if (_firstFocus.hasFocus) {
+      tab.onUnsplit!(tab.right, tab.left);
+      return true;
+    }
+    return false;
   }
 
   void _toggleSync() {
@@ -138,26 +186,13 @@ class _SplitViewState extends State<_SplitView> {
 
   @override
   Widget build(BuildContext context) {
-    final horizontal = widget.tab.direction == Axis.horizontal;
-    return Stack(
-      children: [
-        Positioned.fill(child: _panes(horizontal)),
-        if (_canSync)
-          Positioned(
-            top: 6,
-            left: 0,
-            right: 0,
-            child: Center(child: _syncToggle()),
-          ),
-      ],
-    );
+    return _panes(widget.tab.direction == Axis.horizontal);
   }
 
   Widget _panes(bool horizontal) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final total =
-            horizontal ? constraints.maxWidth : constraints.maxHeight;
+        final total = horizontal ? constraints.maxWidth : constraints.maxHeight;
         final avail = total - _dividerWidth;
         final firstExtent = (avail * _ratio).clamp(
           avail * _minPaneFraction,
@@ -167,7 +202,11 @@ class _SplitViewState extends State<_SplitView> {
           width: horizontal ? firstExtent : null,
           height: horizontal ? null : firstExtent,
           child: _Pane(
-            child: widget.tab.left.build(context),
+            tab: widget.tab.left,
+            focusNode: _firstFocus,
+            canSync: _canSync,
+            syncOn: _sync,
+            onToggleSync: _toggleSync,
             onClose: () =>
                 widget.tab.onUnsplit?.call(widget.tab.right, widget.tab.left),
           ),
@@ -185,7 +224,11 @@ class _SplitViewState extends State<_SplitView> {
         );
         final second = Expanded(
           child: _Pane(
-            child: widget.tab.right.build(context),
+            tab: widget.tab.right,
+            focusNode: _secondFocus,
+            canSync: _canSync,
+            syncOn: _sync,
+            onToggleSync: _toggleSync,
             onClose: () =>
                 widget.tab.onUnsplit?.call(widget.tab.left, widget.tab.right),
           ),
@@ -197,71 +240,103 @@ class _SplitViewState extends State<_SplitView> {
       },
     );
   }
-
-  Widget _syncToggle() {
-    final on = _sync;
-    return Material(
-      color: on
-          ? AppTheme.accent.withValues(alpha: 0.92)
-          : AppTheme.surface.withValues(alpha: 0.9),
-      borderRadius: BorderRadius.circular(AppTheme.rPill),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppTheme.rPill),
-        onTap: _toggleSync,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.sync_alt_rounded,
-                  size: 14,
-                  color: on ? AppTheme.onAccent : AppTheme.textMuted),
-              const SizedBox(width: 6),
-              Text(
-                on ? 'Ketik ke semua: AKTIF' : 'Ketik ke semua',
-                style: TextStyle(
-                  color: on ? AppTheme.onAccent : AppTheme.textMuted,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
-/// Satu panel split dengan tombol tutup kecil mengambang di pojok kanan atas.
+/// Satu panel split. Menyediakan [PaneScope] agar kontrol panel (tutup,
+/// ketik-ke-semua) tampil di bar milik konten, bukan mengambang menimpanya.
 class _Pane extends StatelessWidget {
-  const _Pane({required this.child, required this.onClose});
+  const _Pane({
+    required this.tab,
+    required this.focusNode,
+    required this.onClose,
+    required this.canSync,
+    required this.syncOn,
+    required this.onToggleSync,
+  });
 
-  final Widget child;
+  final WorkspaceTab tab;
+  final FocusScopeNode focusNode;
   final VoidCallback onClose;
+  final bool canSync;
+  final bool syncOn;
+  final VoidCallback onToggleSync;
+
+  /// Sesi SSH punya bar sendiri yang menampilkan [PaneControls]; panel lain
+  /// (terminal lokal) diberi header tipis di sini.
+  bool get _contentHasBar {
+    final t = tab;
+    return t is TerminalTab && t.session is SshTerminalSession;
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        Positioned.fill(child: child),
-        Positioned(
-          top: 6,
-          right: 6,
-          child: Material(
-            color: AppTheme.surface.withValues(alpha: 0.85),
-            shape: const CircleBorder(),
-            child: IconButton(
-              icon: Icon(Icons.close_rounded, size: 15, color: AppTheme.textMuted),
-              tooltip: 'Tutup panel ini',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
-              padding: EdgeInsets.zero,
-              onPressed: onClose,
+    return FocusScope(
+      node: focusNode,
+      // Garis aksen tipis di tepi atas menandai panel yang sedang menerima
+      // ketikan (saat ketik-ke-semua aktif, keduanya menerima).
+      child: ListenableBuilder(
+        listenable: focusNode,
+        builder: (context, child) => DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            border: Border(
+              top: BorderSide(
+                color: focusNode.hasFocus || syncOn
+                    ? AppTheme.accent
+                    : Colors.transparent,
+                width: 2,
+              ),
             ),
           ),
+          child: child,
         ),
-      ],
+        child: _content(),
+      ),
+    );
+  }
+
+  Widget _content() {
+    return PaneScope(
+      onClose: onClose,
+      canSync: canSync,
+      syncOn: syncOn,
+      onToggleSync: onToggleSync,
+      child: Builder(
+        builder: (context) {
+          final content = tab.build(context);
+          if (_contentHasBar) return content;
+          return Column(
+            children: [
+              Container(
+                height: 32,
+                decoration: BoxDecoration(
+                  color: AppTheme.surface,
+                  border: Border(bottom: BorderSide(color: AppTheme.border)),
+                ),
+                padding: const EdgeInsets.only(left: 12, right: 4),
+                child: Row(
+                  children: [
+                    Icon(tab.icon, size: 13, color: AppTheme.textFaint),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        tab.title,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: AppTheme.textMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    const PaneControls(),
+                  ],
+                ),
+              ),
+              Expanded(child: content),
+            ],
+          );
+        },
+      ),
     );
   }
 }
@@ -295,10 +370,8 @@ class _DividerState extends State<_Divider> {
       onExit: (_) => setState(() => _hover = false),
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
-        onHorizontalDragUpdate:
-            h ? (d) => widget.onDrag(d.delta.dx) : null,
-        onVerticalDragUpdate:
-            h ? null : (d) => widget.onDrag(d.delta.dy),
+        onHorizontalDragUpdate: h ? (d) => widget.onDrag(d.delta.dx) : null,
+        onVerticalDragUpdate: h ? null : (d) => widget.onDrag(d.delta.dy),
         child: bar,
       ),
     );

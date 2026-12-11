@@ -1,0 +1,10 @@
+# Sengaja gagal, supaya panel Services punya contoh unit "failed".
+[Unit]
+Description=Nightly database backup
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "gagal: target backup 10.9.9.9 tidak terjangkau" >&2; exit 1'
+
+[Install]
+WantedBy=multi-user.target
