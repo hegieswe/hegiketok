@@ -14,6 +14,7 @@ import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/session/link_state.dart';
 import 'package:nexus_term/src/ssh/connection_progress.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
+import 'package:nexus_term/src/ssh/ssh_errors.dart';
 
 import '../support/fake_kube_api.dart';
 
@@ -495,6 +496,61 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(notified, 0);
     expect(ssh.sockets.single.closed, isTrue);
+  });
+
+  test('dispose selagi openSsh masih tertunda → koneksi SSH yang datang '
+      'belakangan langsung ditutup', () async {
+    final gate = Completer<void>();
+    final ssh = _FakeSsh();
+    final s = ClusterSession(
+      ctx(),
+      ClusterSettings(contextKey: 'k', sshHostId: 'h'),
+      openSsh: (id) async {
+        await gate.future;
+        return ssh.open(id);
+      },
+      environment: () async => const {},
+      dialer: counting,
+    );
+    final f = s.connect();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(s.progress.steps.single.label, startsWith('Terowongan SSH'));
+    s.dispose();
+    gate.complete();
+    await f;
+    expect(ssh.sockets.single.closed, isTrue);
+    expect(dials, isEmpty);
+  });
+
+  test('connecting sudah true pada notifikasi pertama; connect() re-entran '
+      'dari pendengar mendapat future yang sama', () async {
+    final s = make(ctx());
+    final seen = <bool>[];
+    Future<void>? inner;
+    s.addListener(() {
+      seen.add(s.connecting);
+      inner ??= s.connect();
+    });
+    final outer = s.connect();
+    expect(identical(inner, outer), isTrue);
+    await outer;
+    expect(seen.first, isTrue);
+    expect(seen.last, isFalse, reason: 'notifikasi akhir: sudah selesai');
+    expect(s.connecting, isFalse);
+    expect(api.requestUris.where((u) => u.path == '/version').length, 1);
+  });
+
+  test('kegagalan SSH: host key ditolak bukan "tak terjangkau"', () async {
+    final ssh = _FakeSsh()
+      ..error = const HostKeyRejectedException('bastion:22', changed: true);
+    final s = make(
+      ctx(),
+      ssh: ssh,
+      settings: ClusterSettings(contextKey: 'k', sshHostId: 'h'),
+    );
+    await s.connect();
+    expect(s.failure?.kind, KubeFailureKind.tls);
+    expect(s.failure?.message, contains('BERUBAH'));
   });
 
   test('connect() saat sedang berjalan → future yang sama; '

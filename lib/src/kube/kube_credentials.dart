@@ -16,7 +16,15 @@ class KubeCredential {
     this.expiresAt,
     this.username,
     this.password,
-  });
+  }) : serial = _nextSerial++;
+
+  static int _nextSerial = 0;
+
+  /// Urutan pembuatan (naik monoton). Kredensial yang dibuat lebih akhir
+  /// selalu punya [serial] lebih besar — dipakai transport agar permintaan
+  /// yang masih membawa kredensial lama tidak memutar balik sertifikat
+  /// klien ke versi sebelum rotasi.
+  final int serial;
 
   String? token;
   String? clientCertPem;

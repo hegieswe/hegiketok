@@ -396,9 +396,13 @@ class KubeTransport {
   /// klien dirotasi), jadi jangan disimpan — ambil lagi tiap permintaan.
   HttpClient get httpClient => _httpClient;
 
-  /// HttpClient lama (sertifikat klien lama). Koneksi yang masih berjalan
-  /// (mis. watch) dibiarkan selesai; ditutup paksa saat [close].
+  /// HttpClient lama (sertifikat klien lama), sudah `close()` biasa: ia
+  /// menutup sendiri begitu koneksinya (mis. watch) selesai. Referensinya
+  /// disimpan hanya agar [close] bisa memutus paksa koneksi yang masih
+  /// tersisa; dibatasi [_maxRetired] — yang tertua diputus paksa.
   final _retired = <HttpClient>[];
+  static const _maxRetired = 4;
+  bool _closed = false;
 
   HttpClient _newClient(SecurityContext context) => HttpClient()
     ..findProxy = ((_) => 'DIRECT')
@@ -410,10 +414,17 @@ class KubeTransport {
   /// `SecurityContext` dan HttpClient dibangun ulang; koneksi lama tidak
   /// dipakai lagi. Bila PEM baru rusak, [KubeTransportException] dilempar dan
   /// transport tetap memakai kredensial lama.
+  ///
+  /// Kredensial yang lebih tua ([KubeCredential.serial] lebih kecil) dari
+  /// yang sedang dipakai diabaikan: permintaan paralel yang masih membawa
+  /// kredensial pra-rotasi tidak membangun ulang ke sertifikat lama.
+  /// Setelah [close], tidak melakukan apa-apa.
   void useCredential(KubeCredential? cred) {
+    if (_closed || cred == null) return;
     final cur = _credential;
-    if (cur?.clientCertPem == cred?.clientCertPem &&
-        cur?.clientKeyPem == cred?.clientKeyPem) {
+    if (cur != null && cred.serial < cur.serial) return;
+    if (cur?.clientCertPem == cred.clientCertPem &&
+        cur?.clientKeyPem == cred.clientKeyPem) {
       _credential = cred;
       return;
     }
@@ -423,6 +434,9 @@ class KubeTransport {
     _credential = cred;
     old.close();
     _retired.add(old);
+    while (_retired.length > _maxRetired) {
+      _retired.removeAt(0).close(force: true);
+    }
   }
 
   /// Nama yang dipakai untuk SNI dan verifikasi sertifikat.
@@ -545,6 +559,7 @@ class KubeTransport {
   }
 
   void close() {
+    _closed = true;
     _httpClient.close(force: true);
     for (final c in _retired) {
       c.close(force: true);
