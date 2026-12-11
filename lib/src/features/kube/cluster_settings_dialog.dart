@@ -210,7 +210,7 @@ class _ClusterSettingsDialogState
                         const SizedBox(height: 6),
                         Text(
                           'Isi bila bastion mencapai API server di alamat '
-                          'lain. Kosong = ${_serverLabel(widget.ctx)} '
+                          'lain. Kosong = ${_hostLabel(widget.ctx.cluster.server)} '
                           '(dari kubeconfig).',
                           style:
                               TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
@@ -487,11 +487,14 @@ class _ClusterSettingsDialogState
   }
 }
 
-/// Host server tanpa skema; port hanya bila bukan 443.
+/// Server tanpa skema; port hanya bila bukan 443, path hanya bila ada
+/// (pembeda cluster yang berbagi satu host, mis. Rancher).
 String _serverLabel(KubeContext ctx) => kubeServerLabel(ctx.cluster.server);
 
-String kubeServerLabel(Uri u) {
-  if (u.host.isEmpty) return u.toString();
+String kubeServerLabel(Uri u) =>
+    u.host.isEmpty ? u.toString() : '${_hostLabel(u)}${kubeServerPath(u)}';
+
+String _hostLabel(Uri u) {
   final host = u.host.contains(':') ? '[${u.host}]' : u.host;
   return u.port == 443 || u.port == 0 ? host : '$host:${u.port}';
 }

@@ -87,6 +87,20 @@ class KubeContext {
   String get key => '$sourcePath#$name';
 }
 
+/// Path server tanpa garis miring akhir; akar ("/") = kosong.
+String kubeServerPath(Uri u) => u.path.replaceFirst(RegExp(r'/+$'), '');
+
+/// Identitas server untuk mengenali konteks yang dialihkan ke server lain:
+/// skema + host + port + path (Rancher melayani banyak cluster di satu host
+/// dengan path berbeda). Userinfo (bisa berisi sandi), query, dan fragmen
+/// tidak pernah ikut.
+String kubeServerIdentity(Uri u) => Uri(
+  scheme: u.scheme,
+  host: u.host,
+  port: u.port,
+  path: kubeServerPath(u),
+).toString();
+
 /// Apakah [a] dan [b] menghasilkan koneksi yang sama: server, TLS, proxy, dan
 /// semua isian pengguna/kredensial. Namespace bawaan diabaikan — ia tidak
 /// mengubah ke mana atau sebagai siapa tab tersambung.
@@ -98,7 +112,9 @@ bool sameConnection(KubeContext a, KubeContext b) {
   final ua = a.user, ub = b.user;
   final ea = ua.exec, eb = ub.exec;
   return ca.name == cb.name &&
-      ca.server == cb.server &&
+      kubeServerIdentity(ca.server) == kubeServerIdentity(cb.server) &&
+      ca.server.userInfo == cb.server.userInfo &&
+      ca.server.query == cb.server.query &&
       ca.caData == cb.caData &&
       ca.caFile == cb.caFile &&
       ca.insecureSkipTlsVerify == cb.insecureSkipTlsVerify &&

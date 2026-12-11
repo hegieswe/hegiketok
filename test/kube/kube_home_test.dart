@@ -409,6 +409,32 @@ void main() {
       expect(s.protectionConfirmed, isTrue);
     });
 
+    testWidgets('hanya path server berubah: kartu & dialog menyebut path',
+        (tester) async {
+      final ctx = KubeContext(
+        sourcePath: dev.sourcePath,
+        name: dev.name,
+        cluster: KubeCluster(
+          name: 'r',
+          server: Uri.parse('https://rancher.example/k8s/clusters/c-xyz'),
+        ),
+        user: dev.user,
+      );
+      await pumpKubeHome(tester, load: () => KubeconfigLoad(contexts: [ctx]), prefs: {
+        'kube.cluster.${Uri.encodeComponent(ctx.key)}':
+            '{"protection":"careful","protectionConfirmed":true,'
+                '"server":"https://rancher.example/k8s/clusters/c-abc"}',
+      });
+      expect(
+          inCard(ctx, find.text('rancher.example/k8s/clusters/c-xyz')),
+          findsOneWidget);
+      await openSettings(tester, ctx);
+      expect(
+          find.textContaining('berubah dari rancher.example/k8s/clusters/c-abc '
+              'ke rancher.example/k8s/clusters/c-xyz'),
+          findsOneWidget);
+    });
+
     testWidgets('entri lama: tanpa peringatan; server dicatat saat disimpan',
         (tester) async {
       final env = await pumpKubeHome(tester, prefs: {

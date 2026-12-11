@@ -256,6 +256,27 @@ void main() {
       );
     });
 
+    test('path server ikut dibandingkan; garis miring akhir tidak', () {
+      const abc = 'https://r/k8s/clusters/c-abc';
+      expect(
+        sameConnection(
+          make(server: abc),
+          make(server: 'https://r/k8s/clusters/c-xyz'),
+        ),
+        isFalse,
+      );
+      expect(
+        sameConnection(make(server: abc), make(server: '$abc/')),
+        isTrue,
+      );
+      expect(sameConnection(make(), make(server: 'https://a:6443/')), isTrue);
+      // Userinfo adalah kredensial: tetap dibandingkan.
+      expect(
+        sameConnection(make(), make(server: 'https://u:p@a:6443')),
+        isFalse,
+      );
+    });
+
     test('tiap isian koneksi/kredensial yang berubah terdeteksi', () {
       for (final other in [
         make(server: 'https://b:6443'),

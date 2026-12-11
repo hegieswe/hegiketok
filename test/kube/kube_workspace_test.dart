@@ -431,6 +431,37 @@ void main() {
       await tester.runAsync(b.close);
     });
 
+    testWidgets('hanya path server berubah: ditandai, dialog menyebut path', (
+      tester,
+    ) async {
+      await openThenReload(
+        tester,
+        (o) => KubeContext(
+          sourcePath: o.sourcePath,
+          name: o.name,
+          namespace: o.namespace,
+          cluster: KubeCluster(
+            name: o.cluster.name,
+            server: o.cluster.server.replace(path: '/k8s/clusters/c-xyz'),
+          ),
+          user: o.user,
+        ),
+      );
+      expect(find.text('Terbuka dengan konfigurasi lama'), findsOneWidget);
+      await choose(tester);
+      final host = '127.0.0.1:${api.url.port}';
+      expect(
+        find.textContaining(
+          'memakai server $host, sedangkan kubeconfig kini menunjuk ke '
+          '$host/k8s/clusters/c-xyz.',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Tampilkan tab lama'));
+      await settleBriefly(tester);
+      await closeAll(tester);
+    });
+
     testWidgets('hanya token berubah: ditandai tanpa menampilkan nilainya', (
       tester,
     ) async {
