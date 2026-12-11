@@ -1,0 +1,852 @@
+// API server Kubernetes palsu untuk tes: HttpServer HTTP biasa (tanpa TLS) di
+// 127.0.0.1. Klien memakai `KubeTransport` + `directDialer()` ke `url`-nya.
+//
+// Yang didukung:
+// - `/version`, discovery aggregated v2 (`aggregatedDiscovery`) maupun lama
+//   (`/api`, `/api/v1`, `/apis`, `/apis/<g>/<v>`), termasuk tipe yang
+//   didaftarkan lewat `addObjects` (CRD) dan grup OpenShift (`openShift`).
+// - GET objek, LIST ber-`limit`/`continue`, WATCH (chunked, satu event JSON per
+//   baris, BOOKMARK tiap `bookmarkInterval` bila `allowWatchBookmarks`).
+// - 401 bila `requiredToken` diisi dan token tidak cocok; 403 untuk prefix
+//   path yang di-`forbid`; 410 sekali saat `expireResourceVersion`;
+//   respons LIST terpotong sekali saat `truncateNextList`; `latency`.
+// - `SelfSubjectAccessReview` lewat `accessPolicy`.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:nexus_term/src/kube/kube_client.dart';
+
+class _Event {
+  _Event(this.rv, this.type, this.kind, this.object);
+  final int rv;
+  final String type;
+  final KubeResourceType kind;
+  final Map<String, dynamic> object;
+}
+
+class _Watch {
+  _Watch(this.type, this.namespace, this.socket);
+  final KubeResourceType type;
+  final String? namespace;
+
+  /// Socket yang sudah dilepas dari HttpServer; body chunked ditulis manual
+  /// agar header langsung terkirim dan putusnya klien langsung terdeteksi.
+  final Socket socket;
+  final timers = <Timer>[];
+  bool closed = false;
+}
+
+class FakeKubeApi {
+  FakeKubeApi._(this._server, {required bool openShift}) {
+    for (final t in [...builtInTypes, if (openShift) ...openShiftTypes]) {
+      _register(t);
+    }
+    addObjects(namespaces, [
+      for (final n in ['default', 'kube-system'])
+        {
+          'metadata': {'name': n},
+          'status': {'phase': 'Active'},
+        },
+    ]);
+  }
+
+  static Future<FakeKubeApi> start({bool openShift = false}) async {
+    final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final api = FakeKubeApi._(s, openShift: openShift);
+    s.listen((r) => unawaited(api._handle(r)));
+    return api;
+  }
+
+  // --- Tipe bawaan -----------------------------------------------------
+
+  static const _rw = [
+    'create',
+    'delete',
+    'deletecollection',
+    'get',
+    'list',
+    'patch',
+    'update',
+    'watch',
+  ];
+
+  static const pods = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Pod',
+    plural: 'pods',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const namespaces = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Namespace',
+    plural: 'namespaces',
+    namespaced: false,
+    verbs: _rw,
+  );
+  static const nodes = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Node',
+    plural: 'nodes',
+    namespaced: false,
+    verbs: _rw,
+  );
+  static const services = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Service',
+    plural: 'services',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const configMaps = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'ConfigMap',
+    plural: 'configmaps',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const secrets = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Secret',
+    plural: 'secrets',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const events = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Event',
+    plural: 'events',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const deployments = KubeResourceType(
+    group: 'apps',
+    version: 'v1',
+    kind: 'Deployment',
+    plural: 'deployments',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const statefulSets = KubeResourceType(
+    group: 'apps',
+    version: 'v1',
+    kind: 'StatefulSet',
+    plural: 'statefulsets',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const daemonSets = KubeResourceType(
+    group: 'apps',
+    version: 'v1',
+    kind: 'DaemonSet',
+    plural: 'daemonsets',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const replicaSets = KubeResourceType(
+    group: 'apps',
+    version: 'v1',
+    kind: 'ReplicaSet',
+    plural: 'replicasets',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const jobs = KubeResourceType(
+    group: 'batch',
+    version: 'v1',
+    kind: 'Job',
+    plural: 'jobs',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const cronJobs = KubeResourceType(
+    group: 'batch',
+    version: 'v1',
+    kind: 'CronJob',
+    plural: 'cronjobs',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const ingresses = KubeResourceType(
+    group: 'networking.k8s.io',
+    version: 'v1',
+    kind: 'Ingress',
+    plural: 'ingresses',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const routes = KubeResourceType(
+    group: 'route.openshift.io',
+    version: 'v1',
+    kind: 'Route',
+    plural: 'routes',
+    namespaced: true,
+    verbs: _rw,
+  );
+  static const projects = KubeResourceType(
+    group: 'project.openshift.io',
+    version: 'v1',
+    kind: 'Project',
+    plural: 'projects',
+    namespaced: false,
+    verbs: ['create', 'delete', 'get', 'list', 'patch', 'update', 'watch'],
+  );
+
+  static const builtInTypes = [
+    pods,
+    namespaces,
+    nodes,
+    services,
+    configMaps,
+    secrets,
+    events,
+    deployments,
+    statefulSets,
+    daemonSets,
+    replicaSets,
+    jobs,
+    cronJobs,
+    ingresses,
+  ];
+  static const openShiftTypes = [routes, projects];
+
+  /// Subresource yang diumumkan discovery (harus dibuang klien).
+  static const _subresources = {
+    'pods': ['log', 'exec', 'portforward', 'status'],
+    'deployments': ['scale', 'status'],
+  };
+
+  // --- Konfigurasi tes ---------------------------------------------------
+
+  final HttpServer _server;
+
+  Uri get url => Uri.parse('http://127.0.0.1:${_server.port}');
+
+  /// true: `/api` & `/apis` menjawab APIGroupDiscoveryList bila diminta lewat
+  /// `Accept`. false: hanya discovery lama.
+  bool aggregatedDiscovery = true;
+
+  String gitVersion = 'v1.31.4';
+  String? versionMinor;
+
+  /// Bila diisi, hanya `Authorization: Bearer <requiredToken>` yang diterima.
+  String? requiredToken;
+
+  /// Header Authorization tiap permintaan (null bila tidak ada), berurutan.
+  final authorizations = <String?>[];
+
+  /// Kebijakan `SelfSubjectAccessReview` (menerima `resourceAttributes`).
+  bool Function(Map<String, dynamic> attributes) accessPolicy = (_) => true;
+
+  /// `resourceAttributes` setiap SelfSubjectAccessReview yang diterima.
+  final accessReviews = <Map<String, dynamic>>[];
+
+  /// LIST berikutnya dipotong di tengah body (koneksi diputus). Sekali pakai.
+  bool truncateNextList = false;
+
+  /// Permintaan berikutnya yang membawa `continue` atau WATCH dengan
+  /// `resourceVersion` dijawab 410 Expired. Sekali pakai.
+  bool expireResourceVersion = false;
+
+  /// Jeda sebelum setiap respons.
+  Duration latency = Duration.zero;
+
+  /// Selang BOOKMARK untuk watch yang dibuka setelah nilai ini diubah.
+  Duration bookmarkInterval = const Duration(seconds: 2);
+
+  final _forbidden = <String>[];
+
+  /// Semua permintaan dengan path berawalan [pathPrefix] dijawab 403.
+  void forbid(String pathPrefix) => _forbidden.add(pathPrefix);
+
+  // --- Status ------------------------------------------------------------
+
+  final _types = <KubeResourceType>[];
+  final _objects = <KubeResourceType, Map<String, Map<String, dynamic>>>{};
+  final _log = <_Event>[];
+  final _watches = <_Watch>[];
+  final _paths = <String>[];
+  int _rv = 100;
+  int _uid = 0;
+
+  /// resourceVersion terkini.
+  String get resourceVersion => '$_rv';
+
+  int get activeWatches => _watches.length;
+
+  /// Jumlah permintaan yang path-nya berawalan [pathPrefix] (tanpa query).
+  int requestCount(String pathPrefix) =>
+      _paths.where((p) => p.startsWith(pathPrefix)).length;
+
+  void _register(KubeResourceType t) {
+    if (!_types.contains(t)) _types.add(t);
+    _objects.putIfAbsent(t, () => {});
+  }
+
+  static String _key(Map<String, dynamic> o) {
+    final m = o['metadata'] as Map;
+    return '${m['namespace'] ?? ''}/${m['name']}';
+  }
+
+  /// Tambah objek (tipe baru otomatis muncul di discovery, mis. CRD).
+  void addObjects(KubeResourceType type, List<Map<String, dynamic>> objects) {
+    _register(type);
+    for (final o in objects) {
+      emit(type, o, event: 'ADDED');
+    }
+  }
+
+  /// Ubah store dan kirim event watch. [event] null → ADDED bila objek baru,
+  /// MODIFIED bila sudah ada; 'DELETED' menghapusnya.
+  void emit(KubeResourceType type, Map<String, dynamic> obj, {String? event}) {
+    _register(type);
+    final store = _objects[type]!;
+    final o = jsonDecode(jsonEncode(obj)) as Map<String, dynamic>;
+    final meta = (o['metadata'] ??= <String, dynamic>{}) as Map;
+    final key = _key(o);
+    final type0 = event ?? (store.containsKey(key) ? 'MODIFIED' : 'ADDED');
+    meta['resourceVersion'] = '${++_rv}';
+    meta['uid'] ??= store[key]?['metadata']?['uid'] ?? 'uid-${++_uid}';
+    if (type0 == 'DELETED') {
+      store.remove(key);
+    } else {
+      store[key] = o;
+    }
+    final e = _Event(_rv, type0, type, o);
+    _log.add(e);
+    for (final w in List.of(_watches)) {
+      _deliver(w, e);
+    }
+  }
+
+  /// Tutup semua koneksi watch (seperti API server yang memutus watch).
+  Future<void> dropWatches() async {
+    for (final w in List.of(_watches)) {
+      await _endWatch(w);
+    }
+  }
+
+  Future<void> close() async {
+    await dropWatches();
+    await _server.close(force: true);
+  }
+
+  // --- Penanganan permintaan -------------------------------------------
+
+  Future<void> _handle(HttpRequest req) async {
+    final res = req.response;
+    try {
+      _paths.add(req.uri.path);
+      authorizations.add(req.headers.value(HttpHeaders.authorizationHeader));
+      if (latency > Duration.zero) await Future<void>.delayed(latency);
+      final token = requiredToken;
+      if (token != null &&
+          req.headers.value(HttpHeaders.authorizationHeader) !=
+              'Bearer $token') {
+        await _status(res, 401, 'Unauthorized', 'Unauthorized');
+        return;
+      }
+      final path = req.uri.path;
+      if (_forbidden.any(path.startsWith)) {
+        await _forbid(req);
+        return;
+      }
+      if (path == '/version' && req.method == 'GET') {
+        return await _json(res, {
+          'major': '1',
+          'minor':
+              versionMinor ??
+              RegExp(r'v\d+\.(\d+)').firstMatch(gitVersion)?[1] ??
+              '0',
+          'gitVersion': gitVersion,
+          'platform': 'linux/amd64',
+        });
+      }
+      if (path == '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews' &&
+          req.method == 'POST') {
+        return await _accessReview(req);
+      }
+      if (await _discovery(req)) return;
+      if (req.method == 'GET') return await _get(req);
+      await _notFoundResource(res);
+    } catch (_) {
+      try {
+        await res.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _json(
+    HttpResponse res,
+    Object body, {
+    int status = 200,
+    String contentType = 'application/json',
+  }) async {
+    final bytes = utf8.encode(jsonEncode(body));
+    res
+      ..statusCode = status
+      ..headers.set(HttpHeaders.contentTypeHeader, contentType)
+      ..contentLength = bytes.length
+      ..add(bytes);
+    await res.close();
+  }
+
+  Future<void> _status(
+    HttpResponse res,
+    int code,
+    String reason,
+    String message, {
+    Map<String, dynamic>? details,
+  }) => _json(res, status: code, {
+    'kind': 'Status',
+    'apiVersion': 'v1',
+    'metadata': <String, dynamic>{},
+    'status': 'Failure',
+    'message': message,
+    'reason': reason,
+    'details': ?details,
+    'code': code,
+  });
+
+  Future<void> _notFoundResource(HttpResponse res) => _status(
+    res,
+    404,
+    'NotFound',
+    'the server could not find the requested resource',
+  );
+
+  Future<void> _forbid(HttpRequest req) {
+    final p = _parse(req.uri.path);
+    final watch = _isWatch(req.uri);
+    final verb = switch (req.method) {
+      'GET' when watch => 'watch',
+      'GET' => p?.name == null ? 'list' : 'get',
+      'POST' => 'create',
+      'PUT' => 'update',
+      'PATCH' => 'patch',
+      'DELETE' => 'delete',
+      _ => req.method.toLowerCase(),
+    };
+    final plural = p?.type.plural ?? '';
+    final group = p?.type.group ?? '';
+    final ns = p?.namespace;
+    return _status(
+      req.response,
+      403,
+      'Forbidden',
+      '$plural is forbidden: User "fake" cannot $verb resource "$plural" in '
+          'API group "$group"${ns == null ? ' at the cluster scope' : ' in the namespace "$ns"'}',
+      details: {
+        if (p?.name != null) 'name': p!.name,
+        'group': group,
+        'kind': plural,
+      },
+    );
+  }
+
+  Future<void> _accessReview(HttpRequest req) async {
+    final body =
+        jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+    final attrs =
+        (body['spec']?['resourceAttributes'] as Map?)
+            ?.cast<String, dynamic>() ??
+        <String, dynamic>{};
+    accessReviews.add(attrs);
+    final allowed = accessPolicy(attrs);
+    return _json(req.response, status: 201, {
+      ...body,
+      'status': {
+        'allowed': allowed,
+        if (!allowed) 'reason': 'ditolak oleh kebijakan tes',
+      },
+    });
+  }
+
+  // --- Discovery ---------------------------------------------------------
+
+  List<String> _groupOrder() {
+    final out = <String>[];
+    for (final t in _types) {
+      if (t.group.isNotEmpty && !out.contains(t.group)) out.add(t.group);
+    }
+    return out;
+  }
+
+  List<String> _versionsOf(String group) {
+    final out = <String>[];
+    for (final t in _types) {
+      if (t.group == group && !out.contains(t.version)) out.add(t.version);
+    }
+    return out;
+  }
+
+  Map<String, dynamic> _aggregatedGroup(String group) => {
+    'metadata': {if (group.isNotEmpty) 'name': group},
+    'versions': [
+      for (final v in _versionsOf(group))
+        {
+          'version': v,
+          'freshness': 'Current',
+          'resources': [
+            for (final t in _types.where(
+              (t) => t.group == group && t.version == v,
+            ))
+              {
+                'resource': t.plural,
+                'responseKind': {
+                  'group': t.group,
+                  'version': t.version,
+                  'kind': t.kind,
+                },
+                'scope': t.namespaced ? 'Namespaced' : 'Cluster',
+                'singularResource': t.kind.toLowerCase(),
+                'verbs': t.verbs,
+                if (_subresources[t.plural] case final subs?)
+                  'subresources': [
+                    for (final s in subs)
+                      {
+                        'subresource': s,
+                        'verbs': ['get'],
+                      },
+                  ],
+              },
+          ],
+        },
+    ],
+  };
+
+  Map<String, dynamic> _resourceList(String group, String version) => {
+    'kind': 'APIResourceList',
+    'apiVersion': 'v1',
+    'groupVersion': group.isEmpty ? version : '$group/$version',
+    'resources': [
+      for (final t in _types.where(
+        (t) => t.group == group && t.version == version,
+      )) ...[
+        {
+          'name': t.plural,
+          'singularName': t.kind.toLowerCase(),
+          'namespaced': t.namespaced,
+          'kind': t.kind,
+          'verbs': t.verbs,
+        },
+        for (final s in _subresources[t.plural] ?? const <String>[])
+          {
+            'name': '${t.plural}/$s',
+            'singularName': '',
+            'namespaced': t.namespaced,
+            'kind': t.kind,
+            'verbs': ['get'],
+          },
+      ],
+    ],
+  };
+
+  static const _aggregatedType =
+      'application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList';
+
+  Future<bool> _discovery(HttpRequest req) async {
+    if (req.method != 'GET') return false;
+    final path = req.uri.path;
+    final wantsAggregated =
+        aggregatedDiscovery &&
+        (req.headers.value(HttpHeaders.acceptHeader) ?? '').contains(
+          'g=apidiscovery.k8s.io;v=v2;',
+        );
+    if (path == '/api') {
+      if (wantsAggregated) {
+        await _json(req.response, contentType: _aggregatedType, {
+          'kind': 'APIGroupDiscoveryList',
+          'apiVersion': 'apidiscovery.k8s.io/v2',
+          'metadata': <String, dynamic>{},
+          'items': [_aggregatedGroup('')],
+        });
+      } else {
+        await _json(req.response, {
+          'kind': 'APIVersions',
+          'versions': ['v1'],
+          'serverAddressByClientCIDRs': <Object>[],
+        });
+      }
+      return true;
+    }
+    if (path == '/apis') {
+      if (wantsAggregated) {
+        await _json(req.response, contentType: _aggregatedType, {
+          'kind': 'APIGroupDiscoveryList',
+          'apiVersion': 'apidiscovery.k8s.io/v2',
+          'metadata': <String, dynamic>{},
+          'items': [for (final g in _groupOrder()) _aggregatedGroup(g)],
+        });
+      } else {
+        await _json(req.response, {
+          'kind': 'APIGroupList',
+          'apiVersion': 'v1',
+          'groups': [
+            for (final g in _groupOrder())
+              {
+                'name': g,
+                'versions': [
+                  for (final v in _versionsOf(g))
+                    {'groupVersion': '$g/$v', 'version': v},
+                ],
+                'preferredVersion': {
+                  'groupVersion': '$g/${_versionsOf(g).first}',
+                  'version': _versionsOf(g).first,
+                },
+              },
+          ],
+        });
+      }
+      return true;
+    }
+    if (path == '/api/v1') {
+      await _json(req.response, _resourceList('', 'v1'));
+      return true;
+    }
+    final m = RegExp(r'^/apis/([^/]+)/([^/]+)$').firstMatch(path);
+    if (m != null && _versionsOf(m[1]!).contains(m[2])) {
+      await _json(req.response, _resourceList(m[1]!, m[2]!));
+      return true;
+    }
+    return false;
+  }
+
+  // --- GET / LIST / WATCH -------------------------------------------------
+
+  ({KubeResourceType type, String? namespace, String? name})? _parse(
+    String path,
+  ) {
+    final segs = path.split('/').where((s) => s.isNotEmpty).toList();
+    String group;
+    String version;
+    List<String> rest;
+    if (segs.length >= 3 && segs[0] == 'api') {
+      group = '';
+      version = segs[1];
+      rest = segs.sublist(2);
+    } else if (segs.length >= 4 && segs[0] == 'apis') {
+      group = segs[1];
+      version = segs[2];
+      rest = segs.sublist(3);
+    } else {
+      return null;
+    }
+    String? ns;
+    if (rest.length >= 3 && rest[0] == 'namespaces') {
+      ns = Uri.decodeComponent(rest[1]);
+      rest = rest.sublist(2);
+    }
+    if (rest.isEmpty || rest.length > 2) return null;
+    final type = _types.where(
+      (t) => t.group == group && t.version == version && t.plural == rest[0],
+    );
+    if (type.isEmpty) return null;
+    return (
+      type: type.first,
+      namespace: ns,
+      name: rest.length == 2 ? Uri.decodeComponent(rest[1]) : null,
+    );
+  }
+
+  static bool _isWatch(Uri uri) {
+    final w = uri.queryParameters['watch'];
+    return w == 'true' || w == '1';
+  }
+
+  Map<String, dynamic> _withKind(KubeResourceType t, Map<String, dynamic> o) =>
+      {'kind': t.kind, 'apiVersion': t.apiVersion, ...o};
+
+  Iterable<Map<String, dynamic>> _matching(KubeResourceType t, String? ns) =>
+      _objects[t]!.values.where(
+        (o) => ns == null || (o['metadata'] as Map)['namespace'] == ns,
+      );
+
+  Future<void> _get(HttpRequest req) async {
+    final p = _parse(req.uri.path);
+    if (p == null) return _notFoundResource(req.response);
+    if (p.name != null) {
+      final o = _objects[p.type]!['${p.namespace ?? ''}/${p.name}'];
+      if (o == null) {
+        return _status(
+          req.response,
+          404,
+          'NotFound',
+          '${p.type.plural} "${p.name}" not found',
+          details: {
+            'name': p.name,
+            'group': p.type.group,
+            'kind': p.type.plural,
+          },
+        );
+      }
+      return _json(req.response, _withKind(p.type, o));
+    }
+    if (_isWatch(req.uri)) return _watch(req, p.type, p.namespace);
+    return _list(req, p.type, p.namespace);
+  }
+
+  Future<void> _expired(HttpResponse res) {
+    expireResourceVersion = false;
+    return _status(res, 410, 'Expired', 'too old resource version: 1 ($_rv)');
+  }
+
+  Future<void> _list(HttpRequest req, KubeResourceType type, String? ns) async {
+    final q = req.uri.queryParameters;
+    final cont = q['continue'];
+    if (expireResourceVersion && cont != null && cont.isNotEmpty) {
+      return _expired(req.response);
+    }
+    final all = _matching(type, ns).toList();
+    var offset = 0;
+    if (cont != null && cont.isNotEmpty) {
+      offset = int.tryParse(utf8.decode(base64.decode(cont))) ?? 0;
+    }
+    final limit = int.tryParse(q['limit'] ?? '') ?? 0;
+    final end = limit > 0 && offset + limit < all.length
+        ? offset + limit
+        : all.length;
+    final more = end < all.length;
+    final body = utf8.encode(
+      jsonEncode({
+        'kind': '${type.kind}List',
+        'apiVersion': type.apiVersion,
+        'metadata': {
+          'resourceVersion': resourceVersion,
+          if (more) 'continue': base64.encode(utf8.encode('$end')),
+          if (more) 'remainingItemCount': all.length - end,
+        },
+        'items': all.sublist(offset.clamp(0, all.length), end),
+      }),
+    );
+    final res = req.response
+      ..statusCode = 200
+      ..headers.set(HttpHeaders.contentTypeHeader, 'application/json')
+      ..contentLength = body.length;
+    if (truncateNextList) {
+      truncateNextList = false;
+      final sock = await res.detachSocket();
+      sock.add(body.sublist(0, body.length ~/ 2));
+      await sock.flush();
+      sock.destroy();
+      return;
+    }
+    res.add(body);
+    await res.close();
+  }
+
+  Future<void> _watch(
+    HttpRequest req,
+    KubeResourceType type,
+    String? ns,
+  ) async {
+    final q = req.uri.queryParameters;
+    final rv = q['resourceVersion'];
+    final fromStart = rv == null || rv.isEmpty || rv == '0';
+    if (expireResourceVersion && !fromStart) {
+      return _expired(req.response);
+    }
+    final res = req.response
+      ..statusCode = 200
+      ..headers.set(HttpHeaders.contentTypeHeader, 'application/json')
+      ..headers.chunkedTransferEncoding = true
+      ..persistentConnection = false;
+    // Header dikirim segera (seperti API server asli).
+    final Socket socket;
+    try {
+      socket = await res.detachSocket();
+    } catch (_) {
+      return;
+    }
+    final w = _Watch(type, ns, socket);
+    _watches.add(w);
+    socket.listen(
+      (_) {},
+      onDone: () => _forget(w),
+      onError: (_) => _forget(w),
+      cancelOnError: true,
+    );
+    socket.done.then((_) => _forget(w), onError: (_) => _forget(w));
+
+    if (fromStart) {
+      for (final o in _matching(type, ns).toList()) {
+        _write(w, {'type': 'ADDED', 'object': _withKind(type, o)});
+      }
+    } else {
+      final since = int.tryParse(rv) ?? 0;
+      for (final e in _log.where((e) => e.rv > since).toList()) {
+        _deliver(w, e);
+      }
+    }
+    if (q['allowWatchBookmarks'] == 'true') {
+      w.timers.add(
+        Timer.periodic(bookmarkInterval, (_) {
+          _write(w, {
+            'type': 'BOOKMARK',
+            'object': {
+              'kind': type.kind,
+              'apiVersion': type.apiVersion,
+              'metadata': {'resourceVersion': resourceVersion},
+            },
+          });
+        }),
+      );
+    }
+    final timeout = int.tryParse(q['timeoutSeconds'] ?? '');
+    if (timeout != null && timeout > 0) {
+      w.timers.add(Timer(Duration(seconds: timeout), () => _endWatch(w)));
+    }
+  }
+
+  void _deliver(_Watch w, _Event e) {
+    if (e.kind != w.type) return;
+    final ns = (e.object['metadata'] as Map)['namespace'];
+    if (w.namespace != null && ns != w.namespace) return;
+    _write(w, {'type': e.type, 'object': _withKind(e.kind, e.object)});
+  }
+
+  void _write(_Watch w, Map<String, dynamic> event) {
+    if (w.closed) return;
+    final data = utf8.encode('${jsonEncode(event)}\n');
+    try {
+      w.socket
+        ..write('${data.length.toRadixString(16)}\r\n')
+        ..add(data)
+        ..write('\r\n');
+    } catch (_) {
+      _forget(w);
+    }
+  }
+
+  /// Klien pergi / galat: lepas watch dan hancurkan socket-nya.
+  void _forget(_Watch w, {bool destroy = true}) {
+    if (w.closed) return;
+    w.closed = true;
+    for (final t in w.timers) {
+      t.cancel();
+    }
+    _watches.remove(w);
+    if (destroy) w.socket.destroy();
+  }
+
+  /// Server mengakhiri watch dengan rapi (chunk penutup).
+  Future<void> _endWatch(_Watch w) async {
+    if (w.closed) return;
+    _forget(w, destroy: false);
+    try {
+      w.socket.write('0\r\n\r\n');
+      await w.socket.flush();
+      await w.socket.close();
+    } catch (_) {
+      w.socket.destroy();
+    }
+  }
+}
