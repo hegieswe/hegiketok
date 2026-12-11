@@ -55,6 +55,35 @@ const _execUser = KubeUser(
 );
 
 void main() {
+  test('dialer yang gagal seketika → KubeFailure, tanpa galat async tak '
+      'tertangani', () async {
+    final ctx = KubeContext(
+      sourcePath: '/tes/config',
+      name: 'n',
+      cluster: KubeCluster(name: 'c', server: Uri.parse('http://10.9.9.9:1')),
+      user: const KubeUser(name: 'u', token: 't'),
+    );
+    final c = KubeClient(
+      context: ctx,
+      transport: KubeTransport(
+        cluster: ctx.cluster,
+        dial: (h, p) async => throw const SocketException('Connection refused'),
+      ),
+      credentials: KubeCredentialProvider(ctx.user),
+    );
+    addTearDown(c.close);
+    await expectLater(
+      c.version(),
+      throwsA(
+        isA<KubeFailure>().having(
+          (f) => f.kind,
+          'kind',
+          KubeFailureKind.unreachable,
+        ),
+      ),
+    );
+  });
+
   late FakeKubeApi api;
   final clients = <KubeClient>[];
 

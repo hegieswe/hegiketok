@@ -426,6 +426,52 @@ void main() {
       expect((await _get(without, '/'))['client'], isNull);
     });
 
+    test('useCredential: sertifikat klien berganti → koneksi baru memakai '
+        'sertifikat baru; token saja berganti → HttpClient tetap', () async {
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caData: pki.caB64,
+      );
+      final t = make(cluster, _redirect(server.port, []));
+      expect((await _get(t, '/'))['client'], isNull);
+      final before = t.httpClient;
+
+      // Token saja (tanpa sertifikat) → tidak perlu membangun ulang.
+      t.useCredential(KubeCredential(token: 'x'));
+      expect(identical(t.httpClient, before), isTrue);
+      expect(t.credential?.token, 'x');
+
+      final rotated = KubeCredential(
+        clientCertPem: pki.clientCertPem,
+        clientKeyPem: pki.clientKeyPem,
+      );
+      t.useCredential(rotated);
+      expect(identical(t.httpClient, before), isFalse);
+      expect(identical(t.credential, rotated), isTrue);
+      expect((await _get(t, '/'))['client'], contains('CN=hegi-test'));
+
+      // PEM sama (objek lain) → tetap.
+      final same = t.httpClient;
+      t.useCredential(
+        KubeCredential(
+          clientCertPem: pki.clientCertPem,
+          clientKeyPem: pki.clientKeyPem,
+        ),
+      );
+      expect(identical(t.httpClient, same), isTrue);
+
+      // PEM rusak → galat config; transport lama tetap dipakai.
+      expect(
+        () => t.useCredential(
+          KubeCredential(clientCertPem: 'rusak', clientKeyPem: 'rusak'),
+        ),
+        throwsA(isA<KubeTransportException>()),
+      );
+      expect(identical(t.httpClient, same), isTrue);
+      expect((await _get(t, '/'))['client'], contains('CN=hegi-test'));
+    });
+
     test('insecure + CA kustom → ditolak seperti kubectl', () {
       for (final cluster in [
         KubeCluster(
