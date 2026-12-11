@@ -21,6 +21,8 @@ class ProtectionBanner extends StatelessWidget {
     required this.contextName,
     this.globalReadOnly = false,
     this.suggested = false,
+    this.serverChanged = false,
+    this.ignoredApiAddress = false,
     this.onOpenSettings,
   });
 
@@ -31,11 +33,21 @@ class ProtectionBanner extends StatelessWidget {
   /// Tingkat hanya saran otomatis (nama mirip produksi), belum ditinjau.
   final bool suggested;
 
+  /// Konteks menunjuk ke server lain daripada saat tingkatnya dipilih; tampil
+  /// di semua tingkat, termasuk Hati-hati.
+  final bool serverChanged;
+
+  /// Alamat API lewat bastion milik server lama sedang diabaikan.
+  final bool ignoredApiAddress;
+
   /// Buka pengaturan cluster (tombol "Ubah"); null = tanpa tombol.
   final VoidCallback? onOpenSettings;
 
-  static bool needed(ProtectionLevel level, {required bool globalReadOnly}) =>
-      globalReadOnly || level != ProtectionLevel.careful;
+  static bool needed(
+    ProtectionLevel level, {
+    required bool globalReadOnly,
+    bool serverChanged = false,
+  }) => globalReadOnly || serverChanged || level != ProtectionLevel.careful;
 
   @override
   Widget build(BuildContext context) {
@@ -45,7 +57,7 @@ class ProtectionBanner extends StatelessWidget {
     final Color? border;
     final IconData icon;
     final String title;
-    final String body;
+    String body;
     if (prod) {
       bg = AppTheme.danger;
       fg = onDanger();
@@ -67,6 +79,15 @@ class ProtectionBanner extends StatelessWidget {
           ? 'Mode hanya-baca global juga aktif.'
           : 'Aksi pengubah, shell ke container, dan terminal kubectl '
                 'dinonaktifkan untuk cluster ini.';
+    } else if (!globalReadOnly) {
+      // Hati-hati hanya punya pita bila servernya berubah.
+      final c = AppTheme.warning;
+      bg = c.withValues(alpha: 0.14);
+      fg = AppTheme.textPrimary;
+      border = c.withValues(alpha: 0.35);
+      icon = Icons.warning_amber_rounded;
+      title = 'HATI-HATI · $contextName';
+      body = '';
     } else {
       final c = AppTheme.warning;
       bg = c.withValues(alpha: 0.14);
@@ -77,6 +98,15 @@ class ProtectionBanner extends StatelessWidget {
       body =
           'Aksi pengubah, shell, dan terminal kubectl dinonaktifkan di '
           'semua cluster.';
+    }
+    if (serverChanged) {
+      body = [
+        'Server konteks ini berbeda dari saat tingkatnya dipilih; tinjau '
+            'tingkat perlindungannya.',
+        if (ignoredApiAddress)
+          'Alamat API lewat bastion yang lama diabaikan sampai ditinjau.',
+        if (body.isNotEmpty) body,
+      ].join(' ');
     }
     final accent = prod
         ? fg
@@ -115,10 +145,14 @@ class ProtectionBanner extends StatelessWidget {
                   ),
                 ),
               ),
-              if (suggested) ...[
+              if (suggested || serverChanged) ...[
                 const SizedBox(width: 6),
                 Text(
-                  narrow ? '(disarankan)' : '(disarankan dari nama konteks)',
+                  serverChanged
+                      ? '(server berubah)'
+                      : narrow
+                      ? '(disarankan)'
+                      : '(disarankan dari nama konteks)',
                   maxLines: 1,
                   style: TextStyle(
                     color: fg.withValues(alpha: 0.85),
@@ -143,9 +177,10 @@ class ProtectionBanner extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (onOpenSettings != null && level != ProtectionLevel.careful)
+              if (onOpenSettings != null &&
+                  (serverChanged || level != ProtectionLevel.careful))
                 KubeInlineButton(
-                  label: suggested ? 'Tinjau' : 'Ubah',
+                  label: suggested || serverChanged ? 'Tinjau' : 'Ubah',
                   color: prod ? fg : accent,
                   onTap: onOpenSettings!,
                 ),

@@ -11,6 +11,18 @@ extension ProtectionLevelLabel on ProtectionLevel {
       };
 }
 
+/// Urutan keketatan: Hanya-baca > Produksi > Hati-hati. Produksi masih
+/// mengizinkan perubahan (setelah mengetik nama), Hanya-baca tidak sama
+/// sekali. Eksplisit — jangan bergantung pada urutan enum.
+int protectionStrictness(ProtectionLevel l) => switch (l) {
+      ProtectionLevel.careful => 0,
+      ProtectionLevel.production => 1,
+      ProtectionLevel.readOnly => 2,
+    };
+
+ProtectionLevel stricterProtection(ProtectionLevel a, ProtectionLevel b) =>
+    protectionStrictness(a) >= protectionStrictness(b) ? a : b;
+
 /// Aksi yang dijaga gerbang perlindungan.
 enum KubeAction {
   viewLogs,

@@ -380,6 +380,48 @@ void main() {
       expect(inCard(prod, find.text('Produksi')), findsOneWidget);
     });
 
+    testWidgets('server berubah: kartu & dialog memberi alasan; menyimpan '
+        'mencatat server baru dan mengonfirmasi', (tester) async {
+      final env = await pumpKubeHome(tester, prefs: {
+        'kube.cluster.${Uri.encodeComponent(dev.key)}':
+            '{"protection":"careful","sshHostId":"bastion",'
+                '"apiServerViaBastion":"10.0.0.5:6443",'
+                '"protectionConfirmed":true,'
+                '"server":"https://lama.example:6443"}',
+      });
+      expect(pillColor(tester, dev, 'Hati-hati (server berubah)'),
+          AppTheme.warning);
+      expect(inCard(dev, find.text('alamat API lama diabaikan')),
+          findsOneWidget);
+      await openSettings(tester, dev);
+      expect(
+          find.textContaining(
+              'berubah dari lama.example:6443 ke 10.0.0.1:6443'),
+          findsOneWidget);
+      expect(find.textContaining('dipilih untuk server lama'), findsOneWidget);
+      expect(find.text('10.0.0.5:6443'), findsOneWidget);
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('server berubah'), findsNothing);
+      final s = env.repo.forContext(dev);
+      expect(s.server, 'https://10.0.0.1:6443');
+      expect(s.serverChanged, isFalse);
+      expect(s.protectionConfirmed, isTrue);
+    });
+
+    testWidgets('entri lama: tanpa peringatan; server dicatat saat disimpan',
+        (tester) async {
+      final env = await pumpKubeHome(tester, prefs: {
+        'kube.cluster.${Uri.encodeComponent(dev.key)}':
+            '{"protection":"readOnly","protectionConfirmed":true}',
+      });
+      expect(find.textContaining('server berubah'), findsNothing);
+      await openSettings(tester, dev);
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(env.repo.forContext(dev).server, 'https://10.0.0.1:6443');
+    });
+
     testWidgets('Batal tidak menyimpan apa pun', (tester) async {
       final env = await pumpKubeHome(tester);
       await openSettings(tester, dev);

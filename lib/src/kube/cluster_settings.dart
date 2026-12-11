@@ -7,6 +7,12 @@ import 'protection.dart';
 
 const Object _keep = Object();
 
+/// Identitas server untuk mengenali konteks yang dialihkan ke server lain:
+/// skema + host + port. Path, query, dan userinfo (bisa berisi sandi) tidak
+/// pernah ikut.
+String kubeServerIdentity(Uri u) =>
+    Uri(scheme: u.scheme, host: u.host, port: u.port).toString();
+
 /// Pengaturan per konteks. Tidak berisi rahasia.
 class ClusterSettings {
   const ClusterSettings({
@@ -15,6 +21,8 @@ class ClusterSettings {
     this.sshHostId,
     this.apiServerViaBastion,
     this.protectionConfirmed = true,
+    this.server,
+    this.serverChanged = false,
   });
 
   final String contextKey;
@@ -25,6 +33,21 @@ class ClusterSettings {
   /// False bila tingkat hanya saran otomatis (nama mirip produksi) dan
   /// belum ditinjau pengguna.
   final bool protectionConfirmed;
+
+  /// [kubeServerIdentity] server saat pengaturan ini ditinjau; null = entri
+  /// lama yang belum mencatatnya.
+  final String? server;
+
+  /// Konteks kini menunjuk ke server lain daripada [server] (diturunkan saat
+  /// dibaca, tidak disimpan). Tingkatnya sudah yang paling ketat dan menunggu
+  /// tinjauan.
+  final bool serverChanged;
+
+  /// Alamat API lewat bastion yang boleh DIPAKAI menyambung. Alamat yang
+  /// dipilih untuk server lama diabaikan sampai ditinjau: kalau tidak,
+  /// kredensial konteks baru bisa terkirim ke API server lama.
+  String? get activeApiServerViaBastion =>
+      serverChanged ? null : apiServerViaBastion;
 
   /// Salinan dengan perubahan. Untuk [sshHostId] dan [apiServerViaBastion],
   /// argumen yang tidak diberikan mempertahankan nilai lama, sedangkan
@@ -44,6 +67,17 @@ class ClusterSettings {
             ? this.apiServerViaBastion
             : apiServerViaBastion as String?,
         protectionConfirmed: protectionConfirmed ?? this.protectionConfirmed,
+        server: server,
+        serverChanged: serverChanged,
+      );
+
+  /// Sudah ditinjau pengguna untuk server [ctx] saat ini.
+  ClusterSettings reviewedFor(KubeContext ctx) => ClusterSettings(
+        contextKey: contextKey,
+        protection: protection,
+        sshHostId: sshHostId,
+        apiServerViaBastion: apiServerViaBastion,
+        server: kubeServerIdentity(ctx.cluster.server),
       );
 
   Map<String, Object?> toJson() => {
@@ -51,6 +85,7 @@ class ClusterSettings {
         'sshHostId': sshHostId,
         'apiServerViaBastion': apiServerViaBastion,
         'protectionConfirmed': protectionConfirmed,
+        if (server != null) 'server': server,
       };
 }
 
@@ -119,12 +154,20 @@ class ClusterSettingsRepository {
       final host = j['sshHostId'];
       final api = j['apiServerViaBastion'];
       final confirmed = j['protectionConfirmed'];
+      final rawServer = j['server'];
+      final server = rawServer is String ? rawServer : null;
+      final changed =
+          server != null && server != kubeServerIdentity(ctx.cluster.server);
       return ClusterSettings(
         contextKey: ctx.key,
-        protection: level,
+        server: server,
+        serverChanged: changed,
+        protection: changed
+            ? stricterProtection(level, _defaults(ctx).protection)
+            : level,
         sshHostId: host is String ? host : null,
         apiServerViaBastion: api is String ? api : null,
-        protectionConfirmed: confirmed is bool ? confirmed : true,
+        protectionConfirmed: !changed && (confirmed is bool ? confirmed : true),
       );
     } catch (_) {
       return _defaults(ctx);

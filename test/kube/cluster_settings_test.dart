@@ -131,4 +131,94 @@ void main() {
     expect(swapped.sshHostId, 'h2');
     expect(swapped.apiServerViaBastion, '10.0.0.5:6443');
   });
+
+  group('server konteks berubah', () {
+    KubeContext at(String server, {String name = 'kerja'}) => KubeContext(
+          sourcePath: '/a',
+          name: name,
+          cluster: KubeCluster(name: 'c', server: Uri.parse(server)),
+          user: const KubeUser(name: 'u'),
+        );
+    final old = at('https://api.dev.example:6443');
+    final toProd = at('https://api.prod.example:6443');
+    final toDev = at('https://api.dev2.example:6443');
+
+    Future<ClusterSettingsRepository> saved(ProtectionLevel l) async {
+      final r = await repo();
+      await r.save(ClusterSettings(
+        contextKey: old.key,
+        protection: l,
+        sshHostId: 'h1',
+        apiServerViaBastion: '10.0.0.5:6443',
+      ).reviewedFor(old));
+      return r;
+    }
+
+    test('tingkat = yang lebih ketat dari tersimpan & saran; belum ditinjau',
+        () async {
+      for (final (level, ctx, want) in [
+        (ProtectionLevel.careful, toProd, ProtectionLevel.production),
+        (ProtectionLevel.careful, toDev, ProtectionLevel.careful),
+        (ProtectionLevel.production, toDev, ProtectionLevel.production),
+        (ProtectionLevel.readOnly, toProd, ProtectionLevel.readOnly),
+        (ProtectionLevel.readOnly, toDev, ProtectionLevel.readOnly),
+      ]) {
+        final s = (await saved(level)).forContext(ctx);
+        expect(s.protection, want, reason: '$level → ${ctx.cluster.server}');
+        expect(s.protectionConfirmed, isFalse);
+        expect(s.serverChanged, isTrue);
+      }
+    });
+
+    test('alamat API lama tetap terlihat tetapi tidak dipakai menyambung',
+        () async {
+      final r = await saved(ProtectionLevel.careful);
+      final s = r.forContext(toProd);
+      expect(s.sshHostId, 'h1');
+      expect(s.apiServerViaBastion, '10.0.0.5:6443');
+      expect(s.activeApiServerViaBastion, isNull);
+      expect(r.forContext(old).activeApiServerViaBastion, '10.0.0.5:6443');
+      // Setelah ditinjau untuk server baru: berlaku lagi, tanpa peringatan.
+      await r.save(s.reviewedFor(toProd));
+      final after = r.forContext(toProd);
+      expect(after.serverChanged, isFalse);
+      expect(after.protectionConfirmed, isTrue);
+      expect(after.activeApiServerViaBastion, '10.0.0.5:6443');
+    });
+
+    test('server sama (penulisan, path, userinfo berbeda) → tanpa peringatan',
+        () async {
+      final r = await repo();
+      final a = at('https://API.example');
+      await r.save(ClusterSettings(contextKey: a.key).reviewedFor(a));
+      final s = r.forContext(at('https://user:rahasia@api.example:443/'));
+      expect(s.serverChanged, isFalse);
+      expect(s.protectionConfirmed, isTrue);
+    });
+
+    test('userinfo tidak pernah disimpan', () async {
+      final r = await repo();
+      final a = at('https://user:rahasia@api.example:6443/x?token=t');
+      await r.save(ClusterSettings(contextKey: a.key).reviewedFor(a));
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(p.getKeys().single)!;
+      expect(raw, contains('https://api.example:6443'));
+      expect(raw, isNot(contains('rahasia')));
+      expect(raw, isNot(contains('token')));
+    });
+
+    test('entri lama tanpa server: perilaku tetap', () async {
+      final r = await repo({
+        'kube.cluster.${Uri.encodeComponent(toProd.key)}':
+            '{"protection":"careful","sshHostId":"h1",'
+                '"apiServerViaBastion":"10.0.0.5:6443",'
+                '"protectionConfirmed":true}',
+      });
+      final s = r.forContext(toProd);
+      expect(s.protection, ProtectionLevel.careful);
+      expect(s.protectionConfirmed, isTrue);
+      expect(s.serverChanged, isFalse);
+      expect(s.activeApiServerViaBastion, '10.0.0.5:6443');
+    });
+  });
 }

@@ -338,6 +338,25 @@ void main() {
     }
   });
 
+  test('alamat API milik server lama diabaikan: bastion men-dial server '
+      'konteks', () async {
+    final forwarded = <String>[];
+    final s = make(
+      ctx(server: Uri.parse('http://api.baru.test:6443')),
+      forwarded: forwarded,
+      settings: ClusterSettings(
+        contextKey: 'k',
+        sshHostId: 'h',
+        apiServerViaBastion: '10.0.0.5:6443',
+        server: 'http://api.lama.test:6443',
+        serverChanged: true,
+      ),
+    );
+    await s.connect();
+    expect(s.failure, isNull, reason: '${s.failure}');
+    expect(forwarded.toSet(), {'api.baru.test:6443'});
+  });
+
   test(
     'apiServerViaBastion tidak valid → gagal di langkah terowongan',
     () async {

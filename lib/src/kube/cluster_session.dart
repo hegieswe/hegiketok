@@ -342,7 +342,7 @@ class ClusterSession extends ChangeNotifier {
 
   (String, int) _bastionTarget() {
     final server = context.cluster.server;
-    final via = settings.apiServerViaBastion?.trim();
+    final via = settings.activeApiServerViaBastion?.trim();
     if (via == null || via.isEmpty) return (server.host, server.port);
     final parsed = parseHostPort(via);
     if (parsed == null) {

@@ -458,6 +458,40 @@ void main() {
       await closeAll(tester);
     });
 
+    for (final width in [1280.0, 800.0]) {
+      testWidgets('tingkat tersimpan untuk server lain: pita di tab menyebut '
+          'alasannya, juga di Hati-hati ($width)', (tester) async {
+        await startApi(tester);
+        final s = fakeSession(api, namespace: 'default');
+        await pumpWorkspace(
+          tester,
+          settle: false,
+          width: width,
+          height: 520,
+          tabs: [InitialWorkspaceTab(ClusterTab(s))],
+          initialPrefs: {
+            'kube.cluster.${Uri.encodeComponent(s.context.key)}':
+                '{"protection":"careful","protectionConfirmed":true,'
+                '"server":"https://lama.example:6443"}',
+          },
+        );
+        final banner = find.byType(ProtectionBanner);
+        expect(
+          find.descendant(of: banner, matching: find.text('(server berubah)')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.tap(
+          find.descendant(of: banner, matching: find.text('Tinjau')),
+        );
+        await settleBriefly(tester);
+        await tester.tap(find.text('Simpan'));
+        await settleBriefly(tester);
+        expect(banner, findsNothing);
+        await closeAll(tester);
+      });
+    }
+
     testWidgets('jalur beranda memakai aturan yang sama', (tester) async {
       await startApi(tester);
       final ctx = fakeContext(api, namespace: 'default');
