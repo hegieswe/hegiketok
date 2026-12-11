@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../features/settings/settings_providers.dart';
 import 'cluster_settings.dart';
 import 'kubeconfig.dart';
+import 'shell_env.dart';
 
 final clusterSettingsRepositoryProvider = Provider<ClusterSettingsRepository>(
   (ref) => ClusterSettingsRepository(ref.watch(sharedPrefsProvider)),
@@ -53,10 +54,32 @@ class GlobalReadOnlyNotifier extends Notifier<bool> {
 typedef KubeconfigLoader = Future<KubeconfigLoad> Function(
     List<String> extraFiles);
 
-final kubeconfigLoaderProvider = Provider<KubeconfigLoader>(
-  (ref) => (extraFiles) async {
-    final home = Platform.environment['HOME'] ?? '';
-    final env = Platform.environment['KUBECONFIG'];
+/// Lingkungan shell login (memuat `KUBECONFIG` dari .zshrc dsb. — app yang
+/// dibuka dari Finder/Dock tidak mewarisinya). Sama dengan yang dipakai
+/// [ClusterSession]/kredensial. Dapat diganti di pengujian agar tidak ada
+/// shell sungguhan yang dijalankan.
+final kubeEnvironmentProvider = Provider<Future<Map<String, String>> Function()>(
+  (ref) => loginShellEnvironment,
+);
+
+final kubeconfigLoaderProvider = Provider<KubeconfigLoader>((ref) {
+  final environment = ref.read(kubeEnvironmentProvider);
+  return (extraFiles) async {
+    // Dipanggil malas: shell login baru dijalankan saat kubeconfig pertama
+    // kali dibaca (beranda Kubernetes tampil), bukan saat app mulai.
+    Map<String, String> shellEnv;
+    try {
+      shellEnv = await environment();
+    } catch (_) {
+      shellEnv = const {};
+    }
+    String? pick(String k) {
+      final v = shellEnv[k];
+      return (v != null && v.isNotEmpty) ? v : Platform.environment[k];
+    }
+
+    final home = pick('HOME') ?? '';
+    final env = pick('KUBECONFIG');
     final load = await loadKubeconfigs(
       home: home,
       kubeconfigEnv: env,
@@ -68,8 +91,8 @@ final kubeconfigLoaderProvider = Provider<KubeconfigLoader>(
       kubeconfigEnv: env,
       exists: (p) => File(p).existsSync(),
     );
-  },
-);
+  };
+});
 
 /// Tanpa `KUBECONFIG` dan tanpa `~/.kube/config`, pengguna sekadar belum
 /// memakai Kubernetes — itu bukan berkas rusak. Buang problem untuk path
@@ -109,12 +132,21 @@ class KubeconfigNotifier extends AsyncNotifier<KubeconfigLoad> {
   Future<KubeconfigLoad> _load() =>
       ref.read(kubeconfigLoaderProvider)(_repo.extraKubeconfigFiles());
 
+  /// Naik tiap pembacaan; hanya hasil pembacaan terakhir yang dipakai
+  /// (muat ulang yang tumpang-tindih bisa selesai tidak berurutan).
+  int _generation = 0;
+
   @override
-  Future<KubeconfigLoad> build() => _load();
+  Future<KubeconfigLoad> build() {
+    _generation++;
+    return _load();
+  }
 
   /// Baca ulang semua kubeconfig (mis. setelah berkasnya diubah di luar app).
   Future<void> reload() async {
-    state = await AsyncValue.guard(_load);
+    final gen = ++_generation;
+    final result = await AsyncValue.guard(_load);
+    if (gen == _generation) state = result;
   }
 
   /// Berkas kubeconfig tambahan yang dipilih pengguna.

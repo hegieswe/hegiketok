@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_providers.dart';
 import '../../kube/cluster_session.dart' show parseHostPort;
-import '../../kube/cluster_settings.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
 import '../../kube/protection.dart';
@@ -110,13 +109,17 @@ class _ClusterSettingsDialogState
   Future<void> _save() async {
     if (!(_formKey.currentState?.validate() ?? true)) return;
     final api = _apiVia.text.trim();
-    final s = ClusterSettings(
-      contextKey: widget.ctx.key,
-      protection: _level,
-      protectionConfirmed: _confirmed,
-      sshHostId: _sshHostId,
-      apiServerViaBastion: _sshHostId == null || api.isEmpty ? null : api,
-    );
+    // Turunkan dari pengaturan yang ada agar kolom lain (kini atau nanti)
+    // tidak hilang.
+    final s = ref
+        .read(clusterSettingsProvider.notifier)
+        .forContext(widget.ctx)
+        .copyWith(
+          protection: _level,
+          protectionConfirmed: _confirmed,
+          sshHostId: _sshHostId,
+          apiServerViaBastion: _sshHostId == null || api.isEmpty ? null : api,
+        );
     setState(() {
       _saving = true;
       _saveError = null;
@@ -539,10 +542,16 @@ class _KubeconfigFilesDialogState
                   children: [
                     Text(
                       'Selalu dibaca: ~/.kube/config, atau berkas-berkas di '
-                      '\$KUBECONFIG bila variabel itu diset. Berkas di bawah '
-                      'ini dibaca sebagai tambahan. HegiKetok tidak pernah '
-                      'mengubah berkas kubeconfig.',
+                      '\$KUBECONFIG (dari shell login) bila variabel itu '
+                      'diset. Berkas di bawah ini dibaca sebagai tambahan. '
+                      'HegiKetok tidak pernah mengubah berkas kubeconfig.',
                       style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Folder tersembunyi seperti ~/.kube tidak terlihat di '
+                      'pemilih berkas — tekan ⌘⇧. untuk menampilkannya.',
+                      style: TextStyle(color: AppTheme.textFaint, fontSize: 11.5),
                     ),
                     const SizedBox(height: 16),
                     const SectionLabel('Berkas tambahan'),

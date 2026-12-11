@@ -139,8 +139,14 @@ void main() {
     _expectShown([]);
     expect(_search, findsNothing);
     expect(tester.takeException(), isNull);
-    // Tombol untuk mulai menambah host tersedia.
+    // Tombol untuk mulai menambah host tersedia — sekali saja (kepala tidak
+    // mengulang tombol besar di tengah).
     expect(find.textContaining('Host'), findsWidgets);
+    expect(find.text('Host baru'), findsOneWidget);
+    expect(find.text('Import config'), findsOneWidget);
+    expect(find.text('Import'), findsNothing);
+    // Sakelar ke Kubernetes tetap ada walau belum ada host.
+    expect(find.byKey(const Key('home.view.kube')), findsOneWidget);
   });
 
   testWidgets('"Host baru" membuka editor', (tester) async {
