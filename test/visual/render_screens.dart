@@ -11,6 +11,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'dart:async';
+
+import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
@@ -23,6 +26,8 @@ import 'package:nexus_term/src/models/ssh_host.dart';
 import '../support/app_harness.dart';
 import '../support/demo_panels.dart';
 import '../support/demo_sessions.dart';
+import '../support/fake_kube_api.dart';
+import '../support/kube_view_fixtures.dart';
 import '../support/visual.dart';
 
 /// Pasang app untuk dipotret: font asli, bayangan asli, kerapatan 2x.
@@ -153,6 +158,8 @@ List<Override> _kubeOverrides(KubeconfigLoad load) => [
 
 void main() {
   setUpAll(() async {
+    // Tab cluster bicara HTTP sungguhan ke FakeKubeApi (127.0.0.1).
+    useRealHttpForFakeApi();
     final ok = await loadRealFonts();
     if (!ok) {
       // ignore: avoid_print
@@ -472,5 +479,134 @@ void main() {
     await shoot(tester, 'kube-min-ssh-$theme');
     await openKube(tester);
     await shoot(tester, 'kube-min-$theme');
+  });
+
+  // ── Tab cluster (FakeKubeApi di 127.0.0.1; tanpa ~/.kube & shell) ──────
+  /// Pasang workspace dengan satu tab cluster ke [api]; tunggu baris tampil
+  /// (kecuali [waitRows] false).
+  Future<void> pumpCluster(
+    WidgetTester tester,
+    String theme,
+    FakeKubeApi api, {
+    String name = 'hegilab',
+    String? namespace,
+    Map<String, Object> prefs = const {},
+    Future<Map<String, String>> Function()? environment,
+    bool waitRows = true,
+    double width = 1280,
+    double height = 800,
+  }) async {
+    final session = fakeSession(
+      api,
+      name: name,
+      namespace: namespace,
+      environment: environment,
+    );
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        width: width,
+        height: height,
+        prefs: prefs,
+        overrides: _kubeOverrides(const KubeconfigLoad()),
+        tabs: [InitialWorkspaceTab(ClusterTab(session))]);
+    if (waitRows) {
+      await pumpUntil(tester, () => find.text('worker-crash').evaluate().isNotEmpty,
+          reason: 'baris pod');
+      await pumpUntil(tester, () => api.activeWatches > 0, reason: 'watch');
+      await pumpReal(tester, 5);
+    } else {
+      await pumpReal(tester, 5);
+    }
+  }
+
+  Future<FakeKubeApi> labApi(WidgetTester tester) async {
+    late FakeKubeApi api;
+    await tester.runAsync(() async => api = await FakeKubeApi.start());
+    seedLab(api);
+    return api;
+  }
+
+  Future<void> closeCluster(WidgetTester tester, FakeKubeApi api) async {
+    await tester.pumpWidget(const SizedBox());
+    await pumpUntil(tester, () => api.openConnections == 0,
+        reason: 'koneksi tertutup');
+    await tester.runAsync(api.close);
+  }
+
+  scene('kube cluster menyambung', (tester, theme) async {
+    final api = await labApi(tester);
+    final env = Completer<Map<String, String>>();
+    await pumpCluster(tester, theme, api,
+        environment: () => env.future, waitRows: false);
+    await shoot(tester, 'kube-cluster-connecting-$theme');
+    env.complete(const {});
+    await closeCluster(tester, api);
+  });
+
+  scene('kube cluster pods', (tester, theme) async {
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api);
+    await shoot(tester, 'kube-cluster-pods-$theme');
+
+    await tester.tap(find.byKey(const Key('kube.ns-picker')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await shoot(tester, 'kube-cluster-ns-picker-$theme');
+    await tester.tap(find.text('Batal'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Watch putus → pita "mungkin usang".
+    await tester.runAsync(api.dropWatches);
+    await pumpUntil(tester,
+        () => find.textContaining('mungkin usang').evaluate().isNotEmpty,
+        reason: 'usang');
+    await shoot(tester, 'kube-cluster-stale-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube cluster izin & galat', (tester, theme) async {
+    final api = await labApi(tester);
+    api.accessPolicy = (a) =>
+        !(['team-a', 'team-b'].contains(a['namespace']) &&
+            ['deployments', 'secrets', 'jobs'].contains(a['resource']));
+    api.forbid('/api/v1/namespaces/team-b/pods');
+    await pumpCluster(tester, theme, api, namespace: 'team-a', waitRows: false);
+    await pumpUntil(tester, () => find.text('api-0').evaluate().isNotEmpty,
+        reason: 'team-a');
+    await tester.tap(find.byKey(const Key('kube.ns-picker')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(const Key('kube.ns.check.team-b')));
+    await tester.tap(find.byKey(const Key('kube.ns.apply')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await pumpUntil(tester,
+        () => find.textContaining('tidak bisa dipantau').evaluate().isNotEmpty,
+        reason: 'galat per ns');
+    await pumpReal(tester, 10);
+    await shoot(tester, 'kube-cluster-partial-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube cluster produksi', (tester, theme) async {
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api,
+        name: 'acme-prod',
+        namespace: 'default',
+        prefs: {
+          _kubeKey('/tes/config', 'acme-prod'): '{"protection":"production"}',
+        });
+    await shoot(tester, 'kube-cluster-prod-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube cluster jendela terkecil', (tester, theme) async {
+    final api = await labApi(tester);
+    await pumpCluster(tester, theme, api,
+        name: 'acme-prod', width: 800, height: 520);
+    await shoot(tester, 'kube-cluster-min-$theme');
+    await closeCluster(tester, api);
   });
 }

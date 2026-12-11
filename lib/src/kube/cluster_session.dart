@@ -409,6 +409,16 @@ class ClusterSession extends ChangeNotifier {
     return s;
   }
 
+  /// Lepaskan [s] yang tidak lagi tampil (tipe/namespace lain dipilih):
+  /// LIST/WATCH-nya dihentikan dan instansnya dibuang; [store] berikutnya
+  /// untuk kunci yang sama membuat instans baru. Store yang bukan milik sesi
+  /// ini diabaikan.
+  void release(ResourceStore s) {
+    final before = _stores.length;
+    _stores.removeWhere((_, v) => identical(v, s));
+    if (_stores.length != before) s.dispose();
+  }
+
   void _closePending() {
     _pendingClient?.close();
     _pendingClient = null;
