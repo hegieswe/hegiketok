@@ -75,6 +75,21 @@ Future<Map<String, dynamic>> _read(
 
 String _screen(ExecSession s) => s.terminal.buffer.getText();
 
+/// Tanya ukurannya di dalam container sampai [size]. App mengirim ukuran
+/// sebelum ketikannya, tetapi lewat kanal lain: di node yang sibuk, shell bisa
+/// membaca ketikan lebih dulu dan menjawab dengan ukuran lama.
+Future<void> _sizeBecomes(ExecSession s, String size) async {
+  var asked = Stopwatch();
+  await _until(() {
+    if (_screen(s).contains(size)) return true;
+    if (!asked.isRunning || asked.elapsed > const Duration(seconds: 1)) {
+      s.writeInput('stty size\r');
+      asked = Stopwatch()..start();
+    }
+    return false;
+  }, () => 'ukuran $size, di layar: ${_screen(s).trim()}');
+}
+
 /// Nomor di akhir baris `n-<nomor>`.
 List<int> _numbers(Iterable<LogLine> lines) => [
   for (final l in lines) int.parse(l.text.split('-').last),
@@ -443,11 +458,10 @@ Future<void> main() async {
   /// `stty`, ganti ukuran, dan kode keluar.
   Future<void> shellBasics(_Rig rig) async {
     final s = await rig.opened(pod);
-    s.writeInput('stty size\r');
-    await _until(() => _screen(s).contains('31 101'), () => 'ukuran');
+    await _sizeBecomes(s, '31 101');
     s.terminal.resize(90, 20);
-    s.writeInput('stty size; hostname\r');
-    await _until(() => _screen(s).contains('20 90'), () => 'ukuran baru');
+    await _sizeBecomes(s, '20 90');
+    s.writeInput('hostname\r');
     await _until(
       () => RegExp('^$pod\$', multiLine: true).hasMatch(_screen(s)),
       () => 'hostname',
@@ -759,8 +773,7 @@ Future<void> main() async {
       expect(_screen(s), contains('sleep 3000'));
       s.writeInput('q');
       await back('TOP');
-      s.writeInput('stty size\r');
-      await _until(() => _screen(s).contains('31 101'), () => 'ukuran akhir');
+      await _sizeBecomes(s, '31 101');
       s.writeInput('exit 0\r');
       expect((await rig.ended(s)).exitCode, 0);
     });
