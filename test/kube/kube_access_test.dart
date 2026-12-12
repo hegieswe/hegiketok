@@ -7,9 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
+import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/protection.dart';
 import 'package:nexus_term/src/theme/app_theme.dart';
@@ -31,7 +33,7 @@ void main() {
   var level = ProtectionLevel.careful;
   var global = false;
   var server = 'https://a.example:6443';
-  var now = DateTime(2026, 12, 12);
+  var now = Duration.zero;
   late KubeAccess access;
   final asked = <AccessDecision>[];
 
@@ -39,13 +41,13 @@ void main() {
     level = ProtectionLevel.careful;
     global = false;
     server = 'https://a.example:6443';
-    now = DateTime(2026, 12, 12);
+    now = Duration.zero;
     asked.clear();
     access = KubeAccess(
       level: () => level,
       globalReadOnly: () => global,
-      serverIdentity: () => server,
-      now: () => now,
+      routeIdentity: () => server,
+      clock: () => now,
     );
   });
 
@@ -156,6 +158,42 @@ void main() {
     });
   });
 
+  test('confirm melempar: galatnya diteruskan, tanpa izin', () async {
+    level = ProtectionLevel.production;
+    await expectLater(
+      access.request(
+        KubeAction.shell,
+        target: 't',
+        confirm: (_) async => throw StateError('dialog gagal'),
+      ),
+      throwsStateError,
+    );
+    expect(await ask(KubeAction.shell), isNotNull);
+  });
+
+  test('dua permintaan bersamaan: jawabannya tidak tertukar', () async {
+    level = ProtectionLevel.production;
+    final answers = [Completer<bool>(), Completer<bool>(), Completer<bool>()];
+    final targets = ['a', 'b', 'c'];
+    final results = [
+      for (var i = 0; i < 3; i++)
+        access.request(
+          KubeAction.shell,
+          target: targets[i],
+          confirm: (_) => answers[i].future,
+        ),
+    ];
+    answers[1].complete(false);
+    expect(await results[1], isNull);
+    answers[0].complete(true);
+    final a = (await results[0])!;
+    expect(a.target, 'a');
+    a.consume(KubeAction.shell);
+    global = true;
+    answers[2].complete(true);
+    expect(await results[2], isNull);
+  });
+
   group('AccessGrant', () {
     // consume dan lease memeriksa hal yang sama.
     final uses = <String, void Function(AccessGrant, KubeAction)>{
@@ -178,16 +216,10 @@ void main() {
       test('$name: berlaku 30 detik', () async {
         final g = await grant();
         final late = await grant();
-        now = now.add(const Duration(seconds: 30));
+        now += const Duration(seconds: 30);
         use(g, KubeAction.shell);
-        now = now.add(const Duration(seconds: 1));
+        now += const Duration(seconds: 1);
         expect(() => use(late, KubeAction.shell), _denied);
-      });
-
-      test('$name: jam yang mundur tidak memperpanjang izin', () async {
-        final g = await grant();
-        now = now.subtract(const Duration(hours: 1));
-        expect(() => use(g, KubeAction.shell), _denied);
       });
 
       test('$name: mode global menyala sesudah izin keluar', () async {
@@ -241,7 +273,7 @@ void main() {
       )).lease(KubeAction.portForward);
       expect(l.action, KubeAction.portForward);
       expect(l.target, 'default/api-0');
-      now = now.add(const Duration(hours: 2));
+      now += const Duration(hours: 2);
       for (var i = 0; i < 3; i++) {
         final g = l.issue();
         expect(g.target, 'default/api-0');
@@ -263,6 +295,29 @@ void main() {
       global = false;
       l.issue().consume(KubeAction.shell);
       expect(access.inputAllowed(KubeAction.shell), isTrue);
+    });
+
+    test('izin dari sewa tidak bisa menjadi sewa baru', () async {
+      final parent = (await grant()).lease(KubeAction.shell);
+      AccessLease? child;
+      expect(() => child = parent.issue().lease(KubeAction.shell), _denied);
+      parent.revoke();
+      expect(child, isNull);
+      expect(parent.issue, _denied);
+    });
+
+    test('butuh ketik nama sesudah izin keluar → izin dan sewa berhenti',
+        () async {
+      for (final a in [KubeAction.mutate, KubeAction.destructive]) {
+        level = ProtectionLevel.careful;
+        final g = await grant(a);
+        final unused = await grant(a);
+        final l = g.lease(a);
+        level = ProtectionLevel.production;
+        expect(() => unused.consume(a), _denied);
+        expect(() => unused.lease(a), _denied);
+        expect(l.issue, _denied);
+      }
     });
 
     test('revoke mengakhiri sewa dan izin yang belum dipakai', () async {
@@ -317,101 +372,191 @@ void main() {
   group('ClusterTab', () {
     setUpAll(useRealHttpForFakeApi);
 
-    testWidgets('gerbang mengikuti pengaturan, mode global, dan server sesi, '
-        'juga saat tab tidak tampil', (tester) async {
-      late FakeKubeApi api;
-      late SharedPreferences prefs;
+    late FakeKubeApi api;
+    late SharedPreferences prefs;
+    late ClusterSession s;
+    late ClusterTab tab;
+    ProviderContainer? container;
+
+    /// Sesi yang membaca pengaturan tersimpan di setiap sambungan, seperti
+    /// di workspace.
+    Future<void> open(WidgetTester tester) async {
+      container = null;
       SharedPreferences.setMockInitialValues({});
       await tester.runAsync(() async {
         api = await FakeKubeApi.start();
         prefs = await SharedPreferences.getInstance();
       });
       seedLab(api);
-      final s = fakeSession(api, namespace: 'team-a');
-      final tab = ClusterTab(s);
-      final gate = tab.access;
-      expect(
-        gate.inputAllowed(KubeAction.shell),
-        isFalse,
-        reason: 'pengaturan belum terbaca → tertutup',
+      final ctx = fakeContext(api, namespace: 'team-a');
+      s = ClusterSession(
+        ctx,
+        ClusterSettings(contextKey: ctx.key),
+        currentSettings: (c) =>
+            container
+                ?.read(clusterSettingsProvider.notifier)
+                .forContext(c) ??
+            ClusterSettings(contextKey: c.key),
+        openSsh: (_, _) async => throw StateError('tidak ada SSH di tes'),
+        environment: () async => const {},
+        dialer: (_, _) => directDialer(),
       );
+      tab = ClusterTab(s);
+    }
 
-      Widget app(Widget body) => ProviderScope(
-        overrides: [
-          sharedPrefsProvider.overrideWithValue(prefs),
-          kubeconfigLoaderProvider.overrideWithValue(
-            (_) async => const KubeconfigLoad(contexts: [], problems: []),
+    Future<void> show(WidgetTester tester, Widget body, {Widget? bar}) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            sharedPrefsProvider.overrideWithValue(prefs),
+            kubeconfigLoaderProvider.overrideWithValue(
+              (_) async => const KubeconfigLoad(),
+            ),
+            kubeEnvironmentProvider.overrideWithValue(() async => const {}),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark,
+            home: Scaffold(
+              body: Column(
+                children: [
+                  ?bar,
+                  Expanded(child: body),
+                ],
+              ),
+            ),
           ),
-          kubeEnvironmentProvider.overrideWithValue(() async => const {}),
-        ],
-        child: MaterialApp(
-          theme: AppTheme.dark,
-          home: Scaffold(body: body),
         ),
       );
-      await tester.pumpWidget(app(Builder(builder: tab.build)));
-      await pumpUntil(tester, () => s.connected, reason: 'tersambung');
-      expect(gate.inputAllowed(KubeAction.shell), isTrue);
-
-      final container = ProviderScope.containerOf(
+      container = ProviderScope.containerOf(
         tester.element(find.byType(Scaffold).first),
       );
-      await tester.pumpWidget(app(const SizedBox())); // tab tidak tampil
-      var notified = 0;
-      gate.addListener(() => notified++);
+    }
 
-      unawaited(container.read(globalReadOnlyProvider.notifier).set(true));
-      expect(notified, 1, reason: 'terkunci seketika, tanpa menunggu bingkai');
-      expect(gate.inputAllowed(KubeAction.shell), isFalse);
-      await container.read(globalReadOnlyProvider.notifier).set(false);
-      expect(notified, 2);
+    Future<void> save(ClusterSettings v) =>
+        container!.read(clusterSettingsProvider.notifier).save(v);
 
-      await container
-          .read(clusterSettingsProvider.notifier)
-          .save(
-            ClusterSettings(
-              contextKey: s.context.key,
-              protection: ProtectionLevel.production,
-            ),
-          );
-      expect(notified, 3);
-      expect(gate.check(KubeAction.shell), isA<NeedsClick>());
+    Future<AccessLease> lease() async => (await tab.access.request(
+      KubeAction.portForward,
+      target: 't',
+      confirm: (_) async => true,
+    ))!.lease(KubeAction.portForward);
 
-      Future<AccessLease> lease() async => (await gate.request(
-        KubeAction.shell,
-        target: 't',
-        confirm: (_) async => true,
-      ))!.lease(KubeAction.shell);
-
-      final same = await lease();
-      final old = s.context;
-      unawaited(s.connectTo(old));
-      same.issue(); // server yang sama: sambung ulang tidak menggugurkan
-      final c = old.cluster;
-      unawaited(
-        s.connectTo(
-          KubeContext(
-            name: old.name,
-            cluster: KubeCluster(
-              name: c.name,
-              server: c.server.replace(path: '/lain'),
-            ),
-            user: old.user,
-            namespace: old.namespace,
-            sourcePath: old.sourcePath,
-          ),
-        ),
-      );
-      unawaited(s.connectTo(old));
-      expect(same.issue, _denied);
-
-      final last = await lease();
-      tab.dispose();
-      expect(last.issue, _denied);
+    Future<void> close(WidgetTester tester) async {
       await tester.pumpWidget(const SizedBox());
+      tab.dispose();
       await pumpUntil(tester, () => api.openConnections == 0, reason: 'tutup');
       await tester.runAsync(api.close);
       await tester.pump(const Duration(seconds: 1));
+    }
+
+    testWidgets('tertutup penuh sebelum digambar; pendengar di luar isi tab '
+        'diberi tahu tanpa mengganggu build', (tester) async {
+      await open(tester);
+      final gate = tab.access;
+      for (final a in KubeAction.values) {
+        expect(gate.check(a, target: 't'), isA<Denied>(), reason: a.name);
+        expect(gate.inputAllowed(a), isFalse, reason: a.name);
+      }
+      final bar = ListenableBuilder(
+        listenable: gate,
+        builder: (_, _) =>
+            Text(gate.inputAllowed(KubeAction.shell) ? 'buka' : 'kunci'),
+      );
+      await show(tester, const SizedBox(), bar: bar);
+      expect(find.text('kunci'), findsOneWidget);
+      await show(tester, Builder(builder: tab.build), bar: bar);
+      expect(tester.takeException(), isNull);
+      await tester.pump();
+      expect(find.text('buka'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('mengikuti pengaturan dan mode global, juga saat tab tidak '
+        'tampil', (tester) async {
+      await open(tester);
+      final gate = tab.access;
+      await show(tester, Builder(builder: tab.build));
+      await pumpUntil(tester, () => s.connected, reason: 'tersambung');
+      expect(gate.inputAllowed(KubeAction.shell), isTrue);
+      await show(tester, const SizedBox());
+      var notified = 0;
+      gate.addListener(() => notified++);
+
+      unawaited(container!.read(globalReadOnlyProvider.notifier).set(true));
+      expect(notified, 1, reason: 'terkunci seketika, tanpa menunggu bingkai');
+      expect(gate.inputAllowed(KubeAction.shell), isFalse);
+      await container!.read(globalReadOnlyProvider.notifier).set(false);
+      expect(notified, 2);
+      await save(
+        ClusterSettings(
+          contextKey: s.context.key,
+          protection: ProtectionLevel.production,
+        ),
+      );
+      expect(notified, 3);
+      expect(gate.check(KubeAction.shell), isA<NeedsClick>());
+
+      final last = await lease();
+      await close(tester);
+      expect(last.issue, _denied);
+    });
+
+    testWidgets('sewa terikat pada server dan jalur yang dipakai sesi', (
+      tester,
+    ) async {
+      await open(tester);
+      await show(tester, Builder(builder: tab.build));
+      await pumpUntil(tester, () => s.connected, reason: 'tersambung');
+      final ctx = s.context;
+      final direct = ClusterSettings(contextKey: ctx.key);
+
+      // Server lain, walau langsung kembali.
+      var l = await lease();
+      unawaited(s.connectTo(ctx));
+      l.issue(); // jalur yang sama
+      unawaited(
+        s.connectTo(
+          KubeContext(
+            name: ctx.name,
+            cluster: KubeCluster(
+              name: ctx.cluster.name,
+              server: ctx.cluster.server.replace(path: '/lain'),
+            ),
+            user: ctx.user,
+            namespace: ctx.namespace,
+            sourcePath: ctx.sourcePath,
+          ),
+        ),
+      );
+      unawaited(s.connectTo(ctx));
+      expect(l.issue, _denied);
+
+      // Tiap perubahan jalur baru berlaku saat sesi menyambung ulang.
+      for (final next in [
+        direct.copyWith(sshHostId: 'bastion-1'),
+        direct.copyWith(sshHostId: 'bastion-2'),
+        direct.copyWith(
+          sshHostId: 'bastion-2',
+          apiServerViaBastion: '10.0.0.5:6443',
+        ),
+        direct,
+      ]) {
+        l = await lease();
+        await save(next);
+        l.issue(); // tersimpan, belum dipakai
+        unawaited(s.connectTo(ctx));
+        expect(l.issue, _denied, reason: '${next.toJson()}');
+        final again = await lease();
+        unawaited(s.connectTo(ctx));
+        again.issue();
+      }
+
+      // Alamat lewat bastion tanpa bastion tidak dipakai: bukan jalur lain.
+      l = await lease();
+      await save(direct.copyWith(apiServerViaBastion: '10.0.0.5:6443'));
+      unawaited(s.connectTo(ctx));
+      l.issue();
+      await close(tester);
     });
   });
 }
