@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
+import '../../kube/kubectl_fallback.dart';
 import '../../kube/port_forwarder.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
@@ -52,15 +53,52 @@ class ClusterTab implements WorkspaceTab {
     settings: () => _container?.read(clusterSettingsRepositoryProvider),
   );
 
+  /// Pengganti WebSocket untuk shell dan port-forward di server lama.
+  late final kubectlFallback = KubectlFallback(
+    session,
+    createContext: (s, {namespace, required grant}) =>
+        _host().createContext(s, namespace: namespace, grant: grant),
+    startPty:
+        (
+          exe, {
+          arguments = const [],
+          workingDirectory,
+          environment,
+          rows = 25,
+          columns = 80,
+        }) => _host().startPty(
+          exe,
+          arguments: arguments,
+          workingDirectory: workingDirectory,
+          environment: environment,
+          rows: rows,
+          columns: columns,
+        ),
+    startProcess:
+        (exe, args, {environment, includeParentEnvironment = true}) =>
+            _host().startProcess(
+              exe,
+              args,
+              environment: environment,
+              includeParentEnvironment: includeParentEnvironment,
+            ),
+  );
+  KubectlHost _host() => _container!.read(kubectlHostProvider);
+
   late final shells = ShellLauncher(
     session: session,
     access: access,
     dock: dock,
+    kubectl: kubectlFallback,
   );
 
   /// Tetap jalan selama tab ini tersembunyi, dan selama cluster menyambung
   /// ulang ke server yang sama.
-  late final forwards = KubeForwardManager(session: session, access: access);
+  late final forwards = KubeForwardManager(
+    session: session,
+    access: access,
+    kubectl: kubectlFallback,
+  );
 
   late final forwarding = ForwardLauncher(
     session: session,
@@ -74,7 +112,7 @@ class ClusterTab implements WorkspaceTab {
     session: session,
     access: access,
     dock: dock,
-    host: () => _container!.read(kubectlHostProvider),
+    host: _host,
   );
 
   /// Port-forward yang belum berhenti, untuk bilah tab.
@@ -163,13 +201,15 @@ class ClusterTab implements WorkspaceTab {
     session.removeListener(access.refresh);
     access.dispose();
     _unbind();
-    // Shell, berkas konteks, dan terowongan kubectl berhenti lebih dulu; yang
+    // Proses, berkas konteks, dan terowongan kubectl berhenti lebih dulu; yang
     // macet tidak menahan sesi selamanya.
-    if (KubectlTerminalItem.anyLive(session)) {
+    if (KubectlTerminalItem.anyLive(session) ||
+        KubectlFallback.anyLive(session)) {
       unawaited(
-        KubectlTerminalItem.closeAll(
-          session: session,
-        ).whenComplete(session.dispose),
+        Future.wait([
+          KubectlTerminalItem.closeAll(session: session),
+          KubectlFallback.closeAll(session: session),
+        ]).whenComplete(session.dispose),
       );
     } else {
       session.dispose();

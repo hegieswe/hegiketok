@@ -18,7 +18,8 @@ import 'dart:io' show ServerSocket, Socket;
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
-import 'package:nexus_term/src/features/kube/exec_view.dart' show ShellView;
+import 'package:nexus_term/src/features/kube/exec_view.dart'
+    show ShellDockItem, ShellPhase, ShellView;
 import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
@@ -42,6 +43,7 @@ import '../support/app_harness.dart';
 import '../support/demo_panels.dart';
 import '../support/demo_sessions.dart';
 import '../support/fake_kube_api.dart';
+import '../support/fake_kubectl.dart';
 import '../support/fake_kubectl_terminal.dart';
 import '../support/fake_pod_logs.dart';
 import '../support/kube_view_fixtures.dart';
@@ -1513,6 +1515,132 @@ void main() {
       await pumpReal(tester, 10);
       await shoot(tester, 'kube-forward-tab-other$size-$theme');
       await closeCluster(tester, api);
+    });
+  }
+
+  // ── Cadangan lewat kubectl ─────────────────────────────────────────────
+  for (final min in [false, true]) {
+    final size = min ? '-min' : '';
+    final label = min ? ' jendela terkecil' : '';
+
+    /// Pod `web-1-a` di server yang menolak WebSocket, dengan kubectl palsu.
+    Future<(KubectlLab, FakeKubeApi, ClusterTab)> pumpOld(
+      WidgetTester tester,
+      String theme, {
+      bool prod = false,
+    }) async {
+      final lab = KubectlLab()..installFake();
+      const base = '/api/v1/namespaces/default/pods/web-1-a';
+      late FakeKubeApi api;
+      late ClusterTab tab;
+      await tester.runAsync(() async {
+        api = await FakeKubeApi.start();
+        api
+          ..emit(FakeKubeApi.pods, forwardPod('web-1-a', 'uid-1'))
+          ..override('$base/exec', '', status: 426)
+          ..override('$base/portforward', '', status: 426);
+        tab = ClusterTab(await lab.sessionFor(api, namespace: 'default'));
+      });
+      await pumpApp(tester,
+          theme: theme,
+          settle: false,
+          width: min ? 800 : 1280,
+          height: min ? 520 : 800,
+          overrides: [
+            ..._kubeOverrides(const KubeconfigLoad()),
+            kubectlHostProvider.overrideWithValue(lab.fakeHost),
+          ],
+          prefs: {
+            'kube.cluster.${Uri.encodeComponent(tab.session.context.key)}':
+                '{"protection":"${prod ? 'production' : 'careful'}"}',
+          },
+          tabs: [InitialWorkspaceTab(tab)]);
+      await pumpUntil(tester, () => find.text('web-1-a').evaluate().isNotEmpty,
+          reason: 'baris pod');
+      await tester.tap(find.text('web-1-a'));
+      await pumpReal(tester, 10);
+      return (lab, api, tab);
+    }
+
+    Future<void> closeOld(
+        WidgetTester tester, KubectlLab lab, FakeKubeApi api) async {
+      await closeCluster(tester, api);
+      await tester.runAsync(lab.expectClean);
+      lab.dispose();
+    }
+
+    ShellPhase? phase(ClusterTab tab) => switch (tab.dock.active) {
+          final ShellDockItem i => i.phase,
+          _ => null,
+        };
+
+    scene('kube kubectl shell$label', (tester, theme) async {
+      final (lab, api, tab) = await pumpOld(tester, theme, prod: true);
+      lab.hold();
+      await tester.tap(find.byKey(const Key('kube.detail.shell')));
+      final ok = find.byKey(const Key('kube.access.confirm'));
+      await pumpUntil(tester, () => ok.evaluate().isNotEmpty, reason: 'dialog');
+      await pumpReal(tester, 20);
+      await tester.tap(ok);
+      await pumpUntil(tester, () => lab.calls.isNotEmpty, reason: 'kubectl');
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-viakubectl-connecting$size-$theme');
+      lab.release();
+      await pumpUntil(tester, () => phase(tab) == ShellPhase.open,
+          reason: 'shell');
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-viakubectl-shell$size-$theme');
+      (tab.dock.active! as ShellDockItem).session.writeInput('exit 3\n');
+      await pumpUntil(tester, () => phase(tab) == ShellPhase.ended,
+          reason: 'berakhir');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-viakubectl-ended$size-$theme');
+      await closeOld(tester, lab, api);
+    });
+
+    for (final (name, mode) in [('missing', null), ('failed', 'fail')]) {
+      scene('kube kubectl galat $name$label', (tester, theme) async {
+        final (lab, api, tab) = await pumpOld(tester, theme);
+        mode == null ? lab.kubectl.deleteSync() : lab.mode = mode;
+        await tester.tap(find.byKey(const Key('kube.detail.shell')));
+        await pumpUntil(tester, () => phase(tab) == ShellPhase.ended,
+            reason: 'gagal');
+        await pumpReal(tester, 15);
+        await shoot(tester, 'kube-viakubectl-$name$size-$theme');
+        final f = await addForward(tester, tab, FakeKubeApi.pods, 'web-1-a',
+            18080);
+        await dialForward(tester, f);
+        await pumpUntil(tester, () => f.lastError != null, reason: 'galat');
+        await pumpReal(tester, 15);
+        await tester.tap(find.textContaining('Port-forward (').first);
+        await pumpReal(tester, 15);
+        await shoot(tester, 'kube-viakubectl-forward-$name$size-$theme');
+        await closeOld(tester, lab, api);
+      });
+    }
+
+    scene('kube kubectl port-forward$label', (tester, theme) async {
+      final (lab, api, tab) = await pumpOld(tester, theme, prod: true);
+      final ok = find.byKey(const Key('kube.access.confirm'));
+      await tester.tap(find.byKey(const Key('kube.detail.forward')));
+      final submit = find.byKey(const Key('kube.forward.submit'));
+      await pumpUntil(tester, () => submit.evaluate().isNotEmpty,
+          reason: 'dialog');
+      await pumpReal(tester, 20);
+      await tester.tap(submit);
+      await pumpUntil(tester, () => ok.evaluate().isNotEmpty,
+          reason: 'konfirmasi');
+      await pumpReal(tester, 20);
+      await tester.tap(ok);
+      await pumpUntil(tester, () => tab.forwards.forwards.isNotEmpty,
+          reason: 'forward');
+      final f = tab.forwards.forwards.single;
+      final s = await dialForward(tester, f);
+      await pumpUntil(tester, () => f.viaKubectl, reason: 'lewat kubectl');
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-viakubectl-forward$size-$theme');
+      s.destroy();
+      await closeOld(tester, lab, api);
     });
   }
 

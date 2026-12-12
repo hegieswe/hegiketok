@@ -17,6 +17,7 @@ import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kubectl_context.dart';
 import '../../kube/protection.dart';
+import '../../kube/shell_env.dart' show ProcessStarter;
 import '../../kube/shell_launch.dart';
 import '../terminal/local_terminal_session.dart';
 import 'access_dialog.dart';
@@ -31,6 +32,7 @@ class KubectlHost {
     this.createContext = KubectlContext.create,
     this.openShell = _openLoginShell,
     this.startPty = Pty.start,
+    this.startProcess = Process.start,
   });
 
   final Future<KubectlContext> Function(
@@ -41,6 +43,9 @@ class KubectlHost {
   createContext;
   final Future<ShellLaunch> Function(KubectlContext context) openShell;
   final PtyStarter startPty;
+
+  /// Untuk kubectl tanpa terminal (port-forward lewat kubectl).
+  final ProcessStarter startProcess;
 
   static Future<ShellLaunch> _openLoginShell(KubectlContext context) {
     final env = Platform.environment;

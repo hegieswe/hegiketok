@@ -15,6 +15,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'cluster_dock.dart';
 import 'kube_action_button.dart';
+import 'kubectl_tag.dart';
 import 'log_list.dart' show readableColor, shortenMiddle;
 import 'resource_summary.dart' show kubeToast;
 import 'server_text.dart' show plainServerText;
@@ -443,6 +444,7 @@ class _ForwardViewState extends State<ForwardView> {
       f.total,
       f.pod,
       f.podPort,
+      f.viaKubectl,
       f.lastError,
       f.lastNote,
       f.stopReason,
@@ -637,31 +639,42 @@ class _ForwardViewState extends State<ForwardView> {
         const SizedBox(height: 3),
         Padding(
           padding: const EdgeInsets.only(left: 23),
-          child: Text.rich(
-            TextSpan(
-              children: [
-                TextSpan(
-                  text: state,
-                  style: TextStyle(
-                    color: AppTheme.textPrimary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                TextSpan(
-                  text: stopped
-                      ? '  ·  ${f.total} koneksi pernah dilayani'
-                      : '  ·  ${f.active} koneksi aktif · ${f.total} total',
-                ),
-                TextSpan(
-                  text:
-                      '  ·  ${shortenMiddle(owner, 60)} '
-                      '(${plainServerText(t.namespace, 40)})',
-                ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (f.viaKubectl) ...[
+                const KubectlTag(),
+                const SizedBox(width: 8),
               ],
-            ),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: muted,
+              Expanded(
+                child: Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: state,
+                        style: TextStyle(
+                          color: AppTheme.textPrimary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      TextSpan(
+                        text: stopped
+                            ? '  ·  ${f.total} koneksi pernah dilayani'
+                            : '  ·  ${f.active} koneksi aktif · ${f.total} total',
+                      ),
+                      TextSpan(
+                        text:
+                            '  ·  ${shortenMiddle(owner, 60)} '
+                            '(${plainServerText(t.namespace, 40)})',
+                      ),
+                    ],
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: muted,
+                ),
+              ),
+            ],
           ),
         ),
         if (f.state == ForwardState.offline)

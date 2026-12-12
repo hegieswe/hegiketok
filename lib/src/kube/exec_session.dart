@@ -25,16 +25,15 @@ import 'kube_access.dart';
 import 'kube_channel.dart';
 import 'kube_client.dart';
 import 'kube_errors.dart';
+import 'kubectl_fallback.dart';
 import 'log_lines.dart' show sanitizeLogText;
 import 'protection.dart';
 
 const _shell = '/bin/sh';
-const _command = [
-  _shell,
-  '-c',
-  'TERM=xterm-256color; export TERM; '
-      'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi',
-];
+const _script =
+    'TERM=xterm-256color; export TERM; '
+    'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi';
+const _command = [_shell, '-c', _script];
 
 /// Masukan terbesar per pesan.
 const _pieceBytes = 32 * 1024;
@@ -109,6 +108,7 @@ class ExecSession implements TerminalSession {
     required this.pod,
     required this.container,
     required this.uid,
+    this._kubectl,
   }) {
     // Dipasang sejak awal: terminal bisa di-layout sebelum [start].
     terminal
@@ -119,6 +119,9 @@ class ExecSession implements TerminalSession {
   final KubeClient _client;
   final KubeAccess _access;
   final AccessGrant _grant;
+
+  /// Pengganti bila server tidak melayani WebSocket; null = tidak ada.
+  final KubectlFallback? _kubectl;
   final String namespace;
   final String pod;
   final String container;
@@ -165,6 +168,13 @@ class ExecSession implements TerminalSession {
   /// Terkunci untuk seterusnya (server atau jalurnya berganti): hanya shell
   /// baru yang bisa dipakai lagi.
   bool get lockedForGood => _lease?.expired ?? false;
+
+  final _viaKubectl = ValueNotifier(false);
+
+  /// Shell ini dibuka lewat kubectl, bukan WebSocket. Sudah true selama
+  /// menyambung, dan tetap setelah berakhir kecuali kubectl tidak pernah
+  /// dijalankan.
+  ValueListenable<bool> get viaKubectl => _viaKubectl;
 
   void Function(String data)? _onUserInput;
   @override
@@ -218,7 +228,7 @@ class ExecSession implements TerminalSession {
   }
 
   Future<void> _open(AccessLease lease) async {
-    final KubeChannel channel;
+    KubeChannel channel;
     try {
       channel = await _client.openExec(
         namespace: namespace,
@@ -231,15 +241,21 @@ class ExecSession implements TerminalSession {
       return _finish(ExecEnd(reason: e.reason));
     } on ChannelRejected catch (e) {
       // Satu-satunya galat yang menjamin perintahnya belum berjalan adalah
-      // `websocketUnsupported`; di sinilah jalur lain boleh dicoba, dengan
-      // `lease.issue()` yang baru, sebelum [_finish] mengakhiri sewanya. Jalur
-      // itu juga wajib lulus [_samePod] sebelum dipakai.
-      return _finish(
-        ExecEnd(
-          reason: e.failure.full,
-          websocketUnsupported: e.websocketUnsupported,
-        ),
-      );
+      // `websocketUnsupported`; hanya di sini jalur lain boleh dicoba, dengan
+      // sewa yang sama. Yang dibukanya juga harus lulus [_samePod] di bawah.
+      final kubectl = _kubectl;
+      if (!e.websocketUnsupported || kubectl == null) {
+        return _finish(
+          ExecEnd(
+            reason: e.failure.full,
+            websocketUnsupported: e.websocketUnsupported,
+          ),
+        );
+      }
+      if (_stopped) return;
+      final opened = await _openKubectl(kubectl, lease);
+      if (opened == null) return; // sudah dilaporkan
+      channel = opened;
     } catch (e) {
       return _finish(ExecEnd(reason: describeKubeError(e).full));
     }
@@ -263,6 +279,47 @@ class ExecSession implements TerminalSession {
     _frames = channel.frames.listen(_onFrame, onDone: _complete);
     unawaited(_pump());
     _connected.value = true;
+  }
+
+  /// Shell yang sama lewat kubectl. null = sesi ini sudah diakhiri.
+  Future<KubeChannel?> _openKubectl(
+    KubectlFallback kubectl,
+    AccessLease lease,
+  ) async {
+    _viaKubectl.value = true;
+    // Sudah jelas diganti: jangan menjalankan apa pun di pod yang baru.
+    final refusal = await _samePod();
+    if (_stopped) return null;
+    if (refusal != null) {
+      _viaKubectl.value = false;
+      _finish(ExecEnd(reason: refusal));
+      return null;
+    }
+    final k = kubectl.exec(
+      namespace: namespace,
+      pod: pod,
+      container: container,
+      shell: _shell,
+      script: _script,
+      size: _size!,
+      lease: lease,
+    );
+    _unverified = k; // [_release] menghentikannya, juga di tengah jalan
+    try {
+      await k.open();
+      return k;
+    } on KubectlFailed catch (e) {
+      if (!_disposed) _viaKubectl.value = k.started;
+      _finish(
+        e.noShell
+            ? _noShell()
+            : ExecEnd(reason: e.reason, websocketUnsupported: true),
+      );
+    } on AccessDenied catch (e) {
+      if (!_disposed) _viaKubectl.value = k.started;
+      _finish(ExecEnd(reason: e.reason));
+    }
+    return null;
   }
 
   /// Kanal yang podnya belum dipastikan.
@@ -699,6 +756,7 @@ class ExecSession implements TerminalSession {
       _connected.dispose();
       _inputLocked.dispose();
       _lockReason.dispose();
+      _viaKubectl.dispose();
       _ended.dispose();
     });
   }
