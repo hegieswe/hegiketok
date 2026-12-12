@@ -368,6 +368,10 @@ class FakeKubeApi {
   /// `plural` yang WATCH-nya dijawab 405 walau verb-nya diumumkan.
   final rejectWatch = <String>{};
 
+  /// `plural` yang LIST dan WATCH-nya dijawab 403, sedangkan GET satu objek
+  /// dan subresource-nya tetap boleh.
+  final forbiddenLists = <String>{};
+
   /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
   bool breakAggregatedApis = false;
 
@@ -1026,6 +1030,7 @@ class FakeKubeApi {
       }
       return _json(req.response, _withKind(p.type, o));
     }
+    if (forbiddenLists.contains(p.type.plural)) return _forbid(req);
     if (_isWatch(_uriOf(req))) {
       if (!p.type.supports('watch') || rejectWatch.contains(p.type.plural)) {
         return _status(

@@ -116,6 +116,7 @@ class ResourceStore extends ChangeNotifier {
     this.type, {
     Set<String> namespaces = const {},
     this.fieldSelector,
+    this.labelSelector,
     this.pageSize = 500,
     this.pollInterval = const Duration(minutes: 1),
     this.notifyInterval = const Duration(milliseconds: 50),
@@ -139,6 +140,9 @@ class ResourceStore extends ChangeNotifier {
 
   /// Saringan `fieldSelector` untuk LIST dan WATCH (mis. event satu objek).
   final String? fieldSelector;
+
+  /// Saringan `labelSelector` untuk LIST dan WATCH (mis. pod satu workload).
+  final String? labelSelector;
 
   /// Jumlah objek per halaman LIST.
   final int pageSize;
@@ -317,6 +321,7 @@ class ResourceStore extends ChangeNotifier {
           namespace: f.namespace,
           limit: pageSize,
           fieldSelector: fieldSelector,
+          labelSelector: labelSelector,
         )
         .listen(
           (page) {
@@ -443,6 +448,7 @@ class ResourceStore extends ChangeNotifier {
           namespace: f.namespace,
           resourceVersion: rv,
           fieldSelector: fieldSelector,
+          labelSelector: labelSelector,
           onOpen: () {
             if (_stale(f, gen)) return;
             f.watching = true;

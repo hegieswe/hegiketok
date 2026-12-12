@@ -282,6 +282,10 @@ class KubeClient {
   /// namespace tidak membuka puluhan LIST sekaligus.
   final listGate = KubeGate(6);
 
+  /// Giliran membuka log: workload berpuluh pod tidak membuka semuanya
+  /// sekaligus. Dilepas begitu [openLog] memanggil `onOpen` atau gagal.
+  final logGate = KubeGate(6);
+
   /// Batas waktu memperoleh kredensial (plugin exec 120 dtk + cadangan).
   static const credentialTimeout = Duration(seconds: 130);
 
@@ -838,8 +842,14 @@ class KubeClient {
   /// Stream selesai saat server mengakhirinya (container berhenti, atau
   /// tanpa `follow` semua baris sudah terkirim). Kegagalan menjadi satu galat
   /// [KubeFailure], tanpa isi log, lalu stream selesai. Menjeda langganan
-  /// menahan server; membatalkannya menutup koneksi.
-  Stream<List<int>> openLog(String namespace, String pod, LogQuery q) {
+  /// menahan server; membatalkannya menutup koneksi. [onOpen] dipanggil saat
+  /// server menerima permintaannya (header 200), walau log-nya masih sepi.
+  Stream<List<int>> openLog(
+    String namespace,
+    String pod,
+    LogQuery q, {
+    void Function()? onOpen,
+  }) {
     final abort = _Abort();
     late final StreamController<List<int>> c;
     StreamSubscription<List<int>>? sub;
@@ -896,6 +906,7 @@ class KubeClient {
         cancelOnError: true,
       );
       if (c.isPaused) sub!.pause();
+      onOpen?.call();
     }
 
     c = StreamController(
