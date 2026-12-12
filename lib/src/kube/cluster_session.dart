@@ -184,10 +184,18 @@ class ClusterSession extends ChangeNotifier {
   /// privat yang sama lewat bastion lain bisa menunjuk cluster lain. Berasal
   /// dari [settings], jadi pengaturan yang baru disimpan belum dihitung
   /// sampai sesi menyambung ulang. Hanya untuk dibandingkan (`==`).
-  Object get routeIdentity {
-    final server = _context.cluster.server;
-    final bastion = _settings.sshHostId ?? '';
-    final via = _settings.activeApiServerViaBastion?.trim() ?? '';
+  Object get routeIdentity => _routeOf(_context, _settings);
+
+  /// Menyambung ulang dengan [next] memakai server dan jalur yang sama dengan
+  /// sekarang, jadi port-forward yang terbuka bertahan.
+  bool keepsRoute(KubeContext next) =>
+      _routeOf(next, _currentSettings?.call(next) ?? _settings) ==
+      routeIdentity;
+
+  static Object _routeOf(KubeContext context, ClusterSettings settings) {
+    final server = context.cluster.server;
+    final bastion = settings.sshHostId ?? '';
+    final via = settings.activeApiServerViaBastion?.trim() ?? '';
     final api = via.isEmpty
         ? (server.host, server.port)
         : parseHostPort(via) ?? via;

@@ -10,6 +10,8 @@ import '../../theme/ui.dart';
 /// karena persetujuannya hanya untuk itu. [target]: satu baris `Label: nilai`
 /// per bagian, mis. `Namespace: shop\nPod: api-0`.
 ///
+/// [note]: akibatnya, bila tidak jelas dengan sendirinya.
+///
 /// [Allowed] → true tanpa dialog. [Denied] dan [NeedsTypedName] → false tanpa
 /// dialog. Dipakai sebagai `confirm` untuk `KubeAccess.request`, yang
 /// menghitung ulang keputusannya setelah dialog ditutup.
@@ -18,6 +20,7 @@ Future<bool> confirmAccess(
   AccessDecision d, {
   required String cluster,
   required String target,
+  String? note,
 }) async {
   switch (d) {
     case Allowed():
@@ -27,18 +30,19 @@ Future<bool> confirmAccess(
     case NeedsClick(:final message):
       final ok = await showDialog<bool>(
         context: c,
-        builder: (_) => _AccessDialog(message, cluster, target),
+        builder: (_) => _AccessDialog(message, cluster, target, note),
       );
       return ok == true;
   }
 }
 
 class _AccessDialog extends StatelessWidget {
-  const _AccessDialog(this.message, this.cluster, this.target);
+  const _AccessDialog(this.message, this.cluster, this.target, this.note);
 
   final String message;
   final String cluster;
   final String target;
+  final String? note;
 
   @override
   Widget build(BuildContext context) {
@@ -66,27 +70,18 @@ class _AccessDialog extends StatelessWidget {
       ),
       content: SizedBox(
         width: 420,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: AppTheme.danger.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            border: Border.all(color: AppTheme.danger.withValues(alpha: 0.5)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _row('Cluster', cluster),
-              for (final line in target.split('\n'))
-                switch (line.indexOf(': ')) {
-                  -1 => _row('', line),
-                  final at => _row(
-                    line.substring(0, at),
-                    line.substring(at + 2),
-                  ),
-                },
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _facts(),
+            if (note case final note?) ...[
+              const SizedBox(height: 10),
+              Text(
+                note,
+                style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
+              ),
             ],
-          ),
+          ],
         ),
       ),
       actions: [
@@ -110,6 +105,29 @@ class _AccessDialog extends StatelessWidget {
       ],
     );
   }
+
+  Widget _facts() => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    decoration: BoxDecoration(
+      color: AppTheme.danger.withValues(alpha: 0.08),
+      borderRadius: BorderRadius.circular(AppTheme.rSm),
+      border: Border.all(color: AppTheme.danger.withValues(alpha: 0.5)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _row('Cluster', cluster),
+        for (final line in target.split('\n'))
+          switch (line.indexOf(': ')) {
+            -1 => _row('', line),
+            final at => _row(
+              line.substring(0, at),
+              line.substring(at + 2),
+            ),
+          },
+      ],
+    ),
+  );
 
   Widget _row(String label, String value) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),

@@ -8,7 +8,7 @@ import '../../theme/app_theme.dart';
 ///
 /// [canRecheck]: penolakannya dari RBAC dan bisa berubah kapan saja, jadi
 /// [onTap] tetap dipanggil dan harus memeriksanya lagi.
-class KubeActionButton extends StatelessWidget {
+class KubeActionButton extends StatefulWidget {
   const KubeActionButton({
     super.key,
     required this.icon,
@@ -27,7 +27,22 @@ class KubeActionButton extends StatelessWidget {
   final bool canRecheck;
 
   @override
+  State<KubeActionButton> createState() => _KubeActionButtonState();
+}
+
+class _KubeActionButtonState extends State<KubeActionButton> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
+    final KubeActionButton(
+      :icon,
+      :label,
+      :tooltip,
+      :onTap,
+      :deniedReason,
+      :canRecheck,
+    ) = widget;
     final denied = deniedReason != null;
     final enabled = !denied || canRecheck;
     final color = denied ? AppTheme.textFaint : AppTheme.textPrimary;
@@ -36,7 +51,7 @@ class KubeActionButton extends StatelessWidget {
           ? tooltip
           : canRecheck
           ? '$deniedReason\nKlik untuk memeriksa izinnya lagi.'
-          : deniedReason!,
+          : deniedReason,
       child: Semantics(
         button: true,
         enabled: enabled,
@@ -44,7 +59,13 @@ class KubeActionButton extends StatelessWidget {
           color: Colors.transparent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppTheme.rSm),
-            side: BorderSide(color: AppTheme.border),
+            side: _focused
+                ? BorderSide(
+                    color: AppTheme.textPrimary,
+                    width: 2,
+                    strokeAlign: BorderSide.strokeAlignOutside,
+                  )
+                : BorderSide(color: AppTheme.border),
           ),
           child: InkWell(
             borderRadius: BorderRadius.circular(AppTheme.rSm),
@@ -52,6 +73,7 @@ class KubeActionButton extends StatelessWidget {
                 ? SystemMouseCursors.click
                 : SystemMouseCursors.forbidden,
             onTap: enabled ? onTap : null,
+            onFocusChange: (v) => setState(() => _focused = v),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               child: Row(

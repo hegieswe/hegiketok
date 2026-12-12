@@ -167,9 +167,11 @@ class KubeForward {
       _str(_meta(p)['name']),
   ];
 
-  /// Pod yang terakhir dipakai.
+  /// Pod yang terakhir dipakai, dan port-nya di sana.
   String? get pod => _pod;
   String? _pod;
+  int? get podPort => _podPort;
+  int? _podPort;
 
   ForwardState get state => _stopped
       ? ForwardState.stopped
@@ -442,6 +444,7 @@ class _Connection {
       _ticket?.release();
       _f
         .._pod = to.name
+        .._podPort = to.port
         .._podUid = to.uid;
       if (_f._avoid == to.uid) _f._avoid = null;
       _ready = true;

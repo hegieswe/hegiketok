@@ -162,16 +162,21 @@ Future<void> confirmCloseDockItem(
 /// Satu pertanyaan untuk semua [items] (bawaan: seluruh isi [dock]) yang
 /// [DockItem.needsCloseConfirm], sebelum tindakan yang mengakhirinya. true =
 /// lanjutkan; tanpa bertanya bila tidak ada yang perlu ditanyakan.
+///
+/// [where]: yang benar-benar diakhiri tindakan itu. [note]: keterangan
+/// tambahan, bila pertanyaannya jadi tampil.
 Future<bool> confirmEndDockItems(
   BuildContext context,
   DockController dock, {
   required String title,
   required String action,
   List<DockItem>? items,
+  bool Function(DockItem item)? where,
+  String? note,
 }) async {
   final live = [
     for (final i in items ?? dock.items)
-      if (i.needsCloseConfirm) i,
+      if (i.needsCloseConfirm && (where?.call(i) ?? true)) i,
   ];
   if (live.isEmpty) return true;
   if (dock._asking) return false; // ditekan dua kali
@@ -217,6 +222,10 @@ Future<bool> confirmEndDockItems(
               }.indexed) ...[
                 if (n > 0) const SizedBox(height: 8),
                 Text(w, style: muted()),
+              ],
+              if (note != null) ...[
+                const SizedBox(height: 8),
+                Text(note, style: muted()),
               ],
             ],
           ),

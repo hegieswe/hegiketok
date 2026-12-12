@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show ServerSocket, Socket;
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
@@ -30,6 +31,8 @@ import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
+import 'package:nexus_term/src/kube/port_forwarder.dart';
+import 'package:nexus_term/src/kube/protection.dart' show KubeAction;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
@@ -1108,6 +1111,256 @@ void main() {
       await enterShell(tester);
       await shoot(tester, 'kube-shell-none$size-$theme');
       await closeCluster(tester, again);
+    });
+  }
+
+  // ── Port-forward ───────────────────────────────────────────────────────
+  Map<String, dynamic> forwardPod(String name, String uid) => {
+        ...pod(name),
+        'metadata': {
+          'name': name,
+          'namespace': 'default',
+          'uid': uid,
+          'labels': {'app': 'toko'},
+        },
+        'spec': {
+          'containers': [
+            {
+              'name': 'app',
+              'image': 'contoh/toko:2.4',
+              'ports': [
+                {'name': 'http', 'containerPort': 18080},
+                {'name': 'https', 'containerPort': 18443},
+                {'name': 'metrics', 'containerPort': 19090},
+                {'name': 'dns', 'containerPort': 53, 'protocol': 'UDP'},
+              ],
+            },
+          ],
+        },
+        'status': {
+          ...pod(name)['status'] as Map<String, dynamic>,
+          'conditions': [
+            {'type': 'Ready', 'status': 'True'},
+          ],
+        },
+      };
+
+  Future<(FakeKubeApi, ClusterTab)> pumpForwards(
+    WidgetTester tester,
+    String theme, {
+    bool prod = false,
+    bool min = false,
+    List<InitialWorkspaceTab> before = const [],
+    List<InitialWorkspaceTab> after = const [],
+  }) async {
+    final api = await labApi(tester);
+    api.onChannel = (c) => c
+      ..send(0, [0, 0])
+      ..send(1, [0, 0]);
+    api
+      ..emit(FakeKubeApi.pods, forwardPod('toko-7d9f8c6b5-x2k4q', 'p1'))
+      ..emit(FakeKubeApi.pods,
+          forwardPod('layanan-pembayaran-internal-canary-6f7b9d5c44-zq8wn', 'p2'))
+      ..emit(FakeKubeApi.services, {
+        'metadata': {'name': 'toko', 'namespace': 'default', 'uid': 's1'},
+        'spec': {
+          'selector': {'app': 'toko'},
+          'ports': [
+            {'name': 'https', 'port': 18444, 'targetPort': 'https'},
+          ],
+        },
+      });
+    final name = prod ? 'acme-prod' : 'dev-cluster';
+    final tab = ClusterTab(fakeSession(api, name: name, namespace: 'default'));
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        width: min ? 800 : 1280,
+        height: min ? 520 : 800,
+        overrides: _kubeOverrides(const KubeconfigLoad()),
+        prefs: {
+          _kubeKey('/tes/config', name):
+              '{"protection":"${prod ? 'production' : 'careful'}",'
+                  '"protectionConfirmed":true}',
+        },
+        tabs: [...before, InitialWorkspaceTab(tab), ...after]);
+    if (before.isNotEmpty) {
+      await tester.tap(find.text(name).first);
+      await settleBriefly(tester);
+    }
+    await pumpUntil(tester,
+        () => find.text('toko-7d9f8c6b5-x2k4q').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await tester.tap(find.text('toko-7d9f8c6b5-x2k4q'));
+    await pumpReal(tester, 10);
+    return (api, tab);
+  }
+
+  Finder fwd(String key) => find.byKey(Key('kube.forward.$key'));
+
+  Future<void> forwardDialog(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('kube.detail.forward')));
+    await pumpUntil(tester, () => fwd('dialog').evaluate().isNotEmpty,
+        reason: 'dialog');
+    await pumpReal(tester, 20);
+  }
+
+  /// Buka langsung lewat mesinnya, tanpa dialog.
+  Future<KubeForward> addForward(
+    WidgetTester tester,
+    ClusterTab tab,
+    KubeResourceType type,
+    String name,
+    int port,
+  ) async {
+    late KubeForward f;
+    await tester.runAsync(() async {
+      final t = await tab.forwards.resolve(type, {
+        'metadata': {'name': name, 'namespace': 'default'},
+      }, ForwardPort(port));
+      final grant = await tab.access.request(KubeAction.portForward,
+          target: t.grantTarget, confirm: (_) async => true);
+      f = await tab.forwards.open(t, grant: grant!);
+    });
+    return f;
+  }
+
+  Future<Socket> dialForward(WidgetTester tester, KubeForward f) async {
+    late Socket s;
+    await tester.runAsync(
+        () async => s = await Socket.connect('127.0.0.1', f.localPort));
+    s.done.ignore();
+    s.listen((_) {}, onError: (_) {});
+    await pumpReal(tester, 25);
+    return s;
+  }
+
+  /// Satu dibuka lewat dialog; sisanya: bergalat, berjalan, dan berhenti.
+  Future<List<Socket>> fillForwards(
+      WidgetTester tester, FakeKubeApi api, ClusterTab tab) async {
+    final panjang = await addForward(tester, tab, FakeKubeApi.pods,
+        'layanan-pembayaran-internal-canary-6f7b9d5c44-zq8wn', 18080);
+    final toko =
+        await addForward(tester, tab, FakeKubeApi.services, 'toko', 18444);
+    final sockets = [
+      await dialForward(tester, toko),
+      await dialForward(tester, toko),
+    ];
+    sockets.add(await dialForward(tester, tab.forwards.forwards.first));
+    api.channels.last.send(
+        1,
+        utf8.encode('an error occurred forwarding 18080 -> 18080: failed to '
+            'connect to localhost:18080 inside namespace: read: connection '
+            'reset by peer'));
+    api.emit(FakeKubeApi.pods,
+        forwardPod('layanan-pembayaran-internal-canary-6f7b9d5c44-zq8wn', 'p3'));
+    sockets.add(await dialForward(tester, panjang));
+    await pumpReal(tester, 30);
+    await tester.pump(const Duration(seconds: 2));
+    await pumpReal(tester, 10);
+    return sockets;
+  }
+
+  for (final min in [false, true]) {
+    final size = min ? '-min' : '';
+    final label = min ? ' jendela terkecil' : '';
+    scene('kube port-forward$label', (tester, theme) async {
+      final (api, tab) = await pumpForwards(tester, theme, min: min);
+      await forwardDialog(tester);
+      await shoot(tester, 'kube-forward-dialog$size-$theme');
+      late ServerSocket busy;
+      await tester
+          .runAsync(() async => busy = await ServerSocket.bind('127.0.0.1', 0));
+      await tester.enterText(fwd('local'), '${busy.port}');
+      await tester.tap(fwd('submit'));
+      await pumpUntil(tester, () => fwd('error.local').evaluate().isNotEmpty,
+          reason: 'galat');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-error$size-$theme');
+      await tester.enterText(fwd('local'), '');
+      await tester.tap(fwd('submit'));
+      await pumpUntil(tester, () => fwd('list').evaluate().isNotEmpty,
+          reason: 'daftar');
+      await pumpReal(tester, 20);
+      final sockets = await fillForwards(tester, api, tab);
+      await shoot(tester, 'kube-forward-list$size-$theme');
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      tab.dock.maximized = true;
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-max$size-$theme');
+      tab.dock.maximized = false;
+      await tester.pump();
+      for (final s in sockets) {
+        s.destroy();
+      }
+      await tester.tap(find.byTooltip(RegExp('^Tutup Port-forward')));
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-forward-close$size-$theme');
+      await tester.tap(find.text('Batal'));
+      await pumpReal(tester, 20);
+      for (final f in tab.forwards.forwards) {
+        unawaited(tab.forwards.stop(f));
+      }
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-empty$size-$theme');
+      await tester.runAsync(busy.close);
+      await closeCluster(tester, api);
+    });
+
+    scene('kube port-forward produksi$label', (tester, theme) async {
+      final (api, tab) =
+          await pumpForwards(tester, theme, prod: true, min: min);
+      await forwardDialog(tester);
+      await tester.tap(fwd('submit'));
+      final ok = find.byKey(const Key('kube.access.confirm'));
+      await pumpUntil(tester, () => ok.evaluate().isNotEmpty, reason: 'tanya');
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-forward-confirm$size-$theme');
+      await tester.tap(ok);
+      await pumpUntil(tester, () => fwd('list').evaluate().isNotEmpty,
+          reason: 'daftar');
+      await pumpReal(tester, 20);
+      final sockets = await fillForwards(tester, api, tab);
+      // Server mati: yang masih terbuka menunggu cluster.
+      for (final s in sockets) {
+        s.destroy();
+      }
+      // Ditutup sambil memompa: sisa tulisan watch menunggu zona waktu palsu.
+      var down = false;
+      unawaited(api.close().whenComplete(() => down = true));
+      await pumpUntil(tester, () => down, reason: 'server mati');
+      unawaited(tab.session.reconnect());
+      await pumpUntil(
+          tester,
+          () => tab.forwards.forwards
+              .any((f) => f.state == ForwardState.offline),
+          reason: 'offline');
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-forward-offline$size-$theme');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 70));
+    });
+
+    scene('kube port-forward bilah tab$label', (tester, theme) async {
+      final (api, tab) = await pumpForwards(tester, theme,
+          min: min,
+          before: demoTabs().take(1).toList(),
+          after: demoTabs().skip(1).toList());
+      for (final port in [18080, 18443]) {
+        await addForward(
+            tester, tab, FakeKubeApi.pods, 'toko-7d9f8c6b5-x2k4q', port);
+      }
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-tab$size-$theme');
+      await tester.tap(find.text('web-01').last);
+      await pumpReal(tester, 10);
+      for (var i = 0; i < 10; i++) {
+        await addForward(
+            tester, tab, FakeKubeApi.pods, 'toko-7d9f8c6b5-x2k4q', 18080);
+      }
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-tab-other$size-$theme');
+      await closeCluster(tester, api);
     });
   }
 
