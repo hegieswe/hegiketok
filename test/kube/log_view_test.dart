@@ -1330,6 +1330,213 @@ void main() {
     await finish(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
+  /// Sampai tidak ada frame yang dijadwalkan: `tester.pump()` sesudahnya tidak
+  /// menggambar apa-apa.
+  Future<void> quiet(WidgetTester tester) async {
+    for (var n = 0; n < 50 && tester.binding.hasScheduledFrame; n++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(tester.binding.hasScheduledFrame, isFalse, reason: 'log diam');
+  }
+
+  testWidgets('⌘F saat pencarian sudah terbuka dan log diam: fokus langsung ke '
+      'kolomnya dan teksnya terpilih', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 30, (n) => 'baris $n');
+    await tester.pump();
+    await search(tester, 'baris');
+    await tester.tap(find.byType(LogRow).first);
+    await tester.pump();
+    expect(i.searchFocus.hasFocus, isFalse);
+    await quiet(tester);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    // Sebelum pump apa pun.
+    expect(i.searchFocus.hasFocus, isTrue);
+    expect(i.searchText.selection,
+        const TextSelection(baseOffset: 0, extentOffset: 5));
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('Home saat sudah di baris tertua dan log diam tidak menarik '
+      'guliran berikutnya kembali ke atas', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 300, (n) => 'baris $n');
+    await tester.pump();
+    i.focusNode.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.home);
+    await tester.pump();
+    await quiet(tester);
+    expect(seen(tester).first.$1, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.home);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+    await tester.pump();
+    await tester.pump();
+    expect(seen(tester).first.$1, greaterThan(5));
+    await finish(tester);
+  });
+
+  testWidgets('cari: kecocokan yang disembunyikan saringan tidak dianggap '
+      'terbuang; layar ke baris terbaru, dan kembali saat dikosongkan', (
+    tester,
+  ) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 300, (n) =>
+        '${n >= 80 ? 'baru' : 'lama'} $n${n == 30 || n == 80 ? ' jarum' : ''}');
+    await tester.pump();
+    await search(tester, 'jarum');
+    await enter(tester, back: true);
+    await enter(tester, back: true);
+    expect(i.currentMatch, 30);
+    await tester.enterText(field('kube.log.filter'), 'baru');
+    await tester.pump();
+    await tester.pump();
+    expect(i.following, isTrue);
+    expect(seen(tester).last.$1, 299);
+    expect(i.currentMatch, 30);
+    await tester.enterText(field('kube.log.filter'), '');
+    await tester.pump();
+    await tester.pump();
+    expect(seen(tester).map((e) => e.$1), contains(30));
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari: kecocokan yang terbuang selagi mengikuti tidak diganti '
+      'dengan yang tidak pernah dituju', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    i.log.buffer.maxLines = 300;
+    feed(i, 0, 300, (n) => 'b $n${n % 100 == 30 ? ' jarum' : ''}');
+    await tester.pump();
+    await search(tester, 'jarum');
+    for (var k = 0; k < 3; k++) {
+      await enter(tester, back: true);
+    }
+    expect(i.currentMatch, 30);
+    await tester.enterText(field('kube.log.filter'), 'b 2');
+    await tester.pump();
+    expect(i.following, isTrue);
+    feed(i, 300, 350, (n) => 'b $n');
+    await tester.enterText(field('kube.log.filter'), '');
+    await tester.pump();
+    await tester.pump();
+    expect(i.following, isTrue);
+    expect(seen(tester).last.$1, 349);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  for (final back in [false, true]) {
+    testWidgets('cari belum selesai: ${back ? 'Shift+Enter' : 'Enter'} dari '
+        'dasar menunggu bagian yang terlihat, tidak melompat jauh ke atas; '
+        'tindakan lain membatalkannya', (tester) async {
+      await startApi(tester);
+      final i = await pumpLog(tester);
+      await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+      final needle = 'a${'b' * 300}q';
+      feed(i, 0, 30, (n) =>
+          '${n == 0 || n == 28 ? needle : ''}${noise(8000, n)}');
+      await tester.pump();
+      await cmd(tester, LogicalKeyboardKey.keyF);
+      await tapKey(tester, 'kube.log.search.regex');
+
+      Future<void> start(String text) async {
+        await tester.enterText(field('kube.log.search.field'), text);
+        await tester.pump();
+        await pumpUntil(tester, () => (i.found.value?.count ?? 0) > 0);
+        expect(i.found.value!.scanning, isTrue);
+        await enter(tester, back: back);
+        expect(i.found.value!.scanning, isTrue);
+        expect(i.following, isTrue, reason: 'belum ke mana-mana');
+        expect(i.currentMatch, isNull);
+      }
+
+      await start('a.{300}q');
+      await pumpUntil(tester, () => i.currentMatch != null, reason: 'sampai');
+      await tester.pump();
+      expect(i.currentMatch, 28);
+      expect(seen(tester).map((e) => e.$1), contains(28));
+
+      // Memilih baris atau menggulir sesudahnya: tidak ada lompatan susulan.
+      i.follow();
+      await tester.pump();
+      for (final other in [
+        () => i.select(i.lines[25]),
+        () => tester.state<LogListState>(find.byType(LogList)).scrollRows(-5),
+        () => i.follow(),
+      ]) {
+        i
+          ..follow()
+          ..closeSearch(); // melupakan kecocokan yang dituju
+        await tester.pump();
+        await cmd(tester, LogicalKeyboardKey.keyF);
+        await tester.enterText(field('kube.log.search.field'), '');
+        await tester.pump();
+        await start('a.{300}q');
+        other();
+        await tester.pump();
+        final at = seen(tester);
+        await pumpUntil(tester, () => !i.found.value!.scanning);
+        await tester.pump();
+        expect(i.currentMatch, isNull);
+        expect(seen(tester), at);
+      }
+      await finish(tester);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }
+
+  testWidgets('saringan dikosongkan: tindakan terakhir yang menentukan, '
+      'kecocokan yang dituju atau baris yang dipilih', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 400, (n) => '${n % 10 == 0 ? 'puluh' : 'b'} $n'
+        '${n == 50 ? ' jarum' : ''}');
+    await tester.pump();
+    Future<void> filter(String text) async {
+      await tester.enterText(field('kube.log.filter'), text);
+      await tester.pump();
+      await tester.pump();
+    }
+
+    Iterable<int> rows() => seen(tester).map((e) => e.$1);
+    await search(tester, 'jarum');
+    await filter('puluh');
+    i.select(i.lines.firstWhere((l) => l.seq == 300));
+    i.searchFocus.requestFocus();
+    await tester.pump();
+    await enter(tester, back: true);
+    expect(i.currentMatch, 50);
+    await filter('');
+    expect(rows(), contains(50));
+    expect(rows(), isNot(contains(300)));
+
+    // Memilih sesudahnya: barisnya yang menang.
+    await filter('puluh');
+    i.select(i.lines.firstWhere((l) => l.seq == 200));
+    await filter('');
+    expect(rows(), contains(200));
+
+    // Kembali ke yang terbaru sesudahnya: tetap di sana.
+    i.follow();
+    await tester.pump();
+    await filter('puluh');
+    await filter('');
+    expect(i.following, isTrue);
+    expect(rows().last, 399);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   test('teks yang disorot terbaca di kedua tema', () {
     double contrast(Color a, Color b) {
       final x = a.computeLuminance(), y = b.computeLuminance();

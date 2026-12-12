@@ -367,6 +367,9 @@ class LogListState extends State<LogList> {
 
   void scrollToOldest() {
     if (!_v.hasClients) return;
+    // Sudah di ujung: tidak ada frame baru, jadi callback di bawah baru jalan
+    // di guliran berikutnya dan menariknya kembali ke atas.
+    if (_v.offset == _v.position.maxScrollExtent) return;
     _v.jumpTo(_v.position.maxScrollExtent);
     // Dibungkus, tinggi seluruhnya baru diketahui setelah ditata.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -382,6 +385,7 @@ class LogListState extends State<LogList> {
     final edge = (_metrics?.row ?? 18) / 2;
     if (n is ScrollUpdateNotification) {
       _noteLaid();
+      _item.cancelStep();
       if (_item.following) {
         if (m.pixels > 1) _item.stopFollowing();
         _atEnd = false;
