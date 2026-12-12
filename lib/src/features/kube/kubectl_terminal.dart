@@ -7,6 +7,7 @@
 // dari `ShellLaunch.state`, tidak pernah dari isi terminal. Isi masukan dan
 // keluaran tidak pernah masuk ke log atau teks galat.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_pty/flutter_pty.dart';
@@ -294,15 +295,83 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
       _notify();
       return false;
     }
+    if (_held != null) return false; // pertanyaannya sedang tampil
+    final size = utf8.encode(data).length;
+    final paste = size > _keystroke;
+    if (_mayBlock) {
+      if (paste && !_trusted && _unread + size > pasteRoom) {
+        _held = data;
+        _notify();
+        return false;
+      }
+      if (paste) _unread += size;
+    } else {
+      _unread = 0;
+      _trusted = false;
+    }
+    final atPrompt = _atPrompt;
     _launch!.onInput(data);
+    // Yang di belakang Enter pertama menunggu programnya, bukan prompt-nya.
+    if (atPrompt && !_atPrompt && paste) {
+      _unread = size - data.indexOf(RegExp('[\r\n]')) - 1;
+    }
     return true;
   }
 
   void _onState() {
-    if (state == ShellState.guaranteed || state == ShellState.unconfirmed) {
+    if (_atPrompt) {
       _wasReady = true;
+      _unread = 0;
+      _trusted = false;
     }
     _notify();
+  }
+
+  bool get _atPrompt =>
+      state == ShellState.guaranteed || state == ShellState.unconfirmed;
+
+  // --- Tempelan ke program yang mungkin tidak membaca -------------------------
+  //
+  // Menulis ke PTY memblokir seluruh app begitu antrean masukan terminalnya
+  // penuh (macOS: 1022 byte), sampai programnya membaca. `kubectl logs -f`
+  // dan `sleep` tidak pernah membaca.
+
+  /// Yang boleh menumpuk tanpa bertanya, dalam byte.
+  static const pasteRoom = 900;
+
+  /// Sebesar ini atau kurang: ketikan, tidak dihitung. Di shell bersarang
+  /// yang lama terbuka jumlahnya pasti besar, dan itu pemakaian biasa.
+  static const _keystroke = 32;
+
+  /// Byte tempelan sejak prompt terakhir.
+  int get unread => _unread;
+  int _unread = 0;
+
+  /// Pengguna mengatakan program ini membaca masukannya.
+  bool _trusted = false;
+
+  /// Yang menyalakan bracketed paste sedang menunggu ketikan: prompt shell
+  /// bersarang, vim, tmux. Shell mematikannya sebelum menjalankan perintah.
+  bool get _mayBlock =>
+      !_atPrompt && !(_shell?.terminal.bracketedPasteMode ?? false);
+
+  /// Tempelan yang menunggu jawaban pengguna, belum dikirim sedikit pun.
+  String? get heldPaste => _held;
+  String? _held;
+
+  /// Jawaban untuk [heldPaste]. [trust]: jangan bertanya lagi untuk program
+  /// ini. false bila keadaannya sudah lain dari yang ditanyakan, jadi tidak
+  /// dikirim: baris-barisnya bisa dijalankan prompt yang baru muncul.
+  bool answerPaste({required bool send, bool trust = false}) {
+    final data = _held;
+    _held = null;
+    if (data == null || !send || _closing != null) return true;
+    if (!_mayBlock) return false;
+    _trusted = true;
+    _shell!.writeInput(data);
+    _trusted = trust;
+    _unread = 0;
+    return true;
   }
 
   /// Aturan akses, atau konteks kubectl-nya, berubah.

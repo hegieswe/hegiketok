@@ -1292,6 +1292,12 @@ void main() {
             'NAME    READY   STATUS    RESTARTS   AGE\r\n'
             'api-0   1/1     Running   0          3h\r\n');
         await snap('running');
+        for (var i = 0; i < 2; i++) {
+          item.shell!.terminal.paste('contoh: nilai\n' * 60);
+        }
+        await snap('paste');
+        await tester.tap(find.text('Batal').last);
+        await pumpReal(tester, 20);
         final readOnly = ProviderScope.containerOf(
                 tester.element(find.byType(WorkspaceScreen)))
             .read(globalReadOnlyProvider.notifier);

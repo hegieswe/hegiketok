@@ -1,6 +1,7 @@
 // Tampilan satu terminal kubectl. Judul, keadaan, dan alasannya selalu dari
 // data app sendiri, tidak pernah dari isi terminal.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart';
@@ -16,6 +17,7 @@ import 'exec_view.dart' show DockBand;
 import 'kube_action_button.dart';
 import 'kubectl_terminal.dart';
 import 'log_list.dart' show readableColor;
+import 'resource_summary.dart' show kubeToast;
 
 class KubectlView extends StatefulWidget {
   const KubectlView({super.key, required this.item});
@@ -51,9 +53,43 @@ class _KubectlViewState extends State<KubectlView> {
   /// Terminalnya menggantikan tampilan "menyiapkan", yang memegang fokusnya.
   /// Pengguna yang sudah pindah ke tempat lain dibiarkan di sana.
   void _onItem() {
+    if (_item.heldPaste != null) unawaited(_askPaste());
     if (_hadShell || _item.shell == null) return;
     _hadShell = true;
     if (_item.focusNode.hasFocus) _claimFocus();
+  }
+
+  bool _asking = false;
+
+  Future<void> _askPaste() async {
+    if (_asking) return;
+    _asking = true;
+    final ({bool trust})? answer;
+    try {
+      answer = await showDialog<({bool trust})>(
+        context: context,
+        builder: (_) => _PasteDialog(
+          size: utf8.encode(_item.heldPaste!).length,
+          before: _item.unread,
+        ),
+      );
+    } finally {
+      _asking = false;
+    }
+    final sent = _item.answerPaste(
+      send: answer != null,
+      trust: answer?.trust ?? false,
+    );
+    if (!mounted) return;
+    claimDockFocus(context, _item);
+    if (!sent) {
+      kubeToast(
+        context,
+        'Program tadi sudah selesai, jadi tempelan tidak dikirim. Tempel lagi '
+        'bila memang untuk prompt ini.',
+        duration: const Duration(seconds: 5),
+      );
+    }
   }
 
   @override
@@ -397,5 +433,102 @@ class _KubectlViewState extends State<KubectlView> {
       ),
     );
     if (mounted) claimDockFocus(context, _item);
+  }
+}
+
+/// Tempelan besar ke program yang mungkin tidak membaca masukannya.
+/// null = batal.
+class _PasteDialog extends StatefulWidget {
+  const _PasteDialog({required this.size, required this.before});
+
+  /// Byte tempelan ini, dan yang sudah dikirim sejak prompt terakhir.
+  final int size;
+  final int before;
+
+  @override
+  State<_PasteDialog> createState() => _PasteDialogState();
+}
+
+class _PasteDialogState extends State<_PasteDialog> {
+  bool _trust = false;
+
+  static String _kb(int bytes) => bytes < 1024
+      ? '$bytes byte'
+      : '${(bytes / 1024).toStringAsFixed(1).replaceAll('.', ',')} KB';
+
+  void _answer(bool send) {
+    // Klik kedua selagi dialog memudar tidak boleh menutup layar di bawahnya.
+    if (ModalRoute.of(context)?.isCurrent ?? false) {
+      Navigator.pop(context, send ? (trust: _trust) : null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      color: AppTheme.textPrimary,
+      fontSize: 13,
+      height: 1.35,
+    );
+    return AlertDialog(
+      key: const Key('kube.paste.dialog'),
+      scrollable: true,
+      title: Text(
+        'Kirim tempelan ${_kb(widget.size)} ke program yang sedang berjalan?',
+        style: TextStyle(color: AppTheme.textPrimary, fontSize: 16),
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Bila programnya tidak membaca masukan, seperti kubectl logs -f '
+              'atau sleep, terminal hanya menampung sekitar 1 KB. Sisanya '
+              'membuat seluruh app macet sampai program itu berhenti.'
+              '${widget.before == 0 ? '' : ' ${_kb(widget.before)} dari '
+                        'tempelan sebelumnya mungkin juga belum dibaca.'}',
+              style: style,
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Kirim hanya bila programnya memang menunggu masukan. Bila '
+              'tidak, hentikan dulu dengan Ctrl-C, lalu tempel di prompt.',
+              style: style,
+            ),
+            const SizedBox(height: 6),
+            CheckboxListTile(
+              key: const Key('kube.paste.trust'),
+              value: _trust,
+              onChanged: (v) => setState(() => _trust = v ?? false),
+              controlAffinity: ListTileControlAffinity.leading,
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text('Jangan tanya lagi untuk program ini', style: style),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true, // Enter tak sengaja = tidak dikirim
+          onPressed: () => _answer(false),
+          style: withFocusRing(const ButtonStyle()),
+          child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
+        ),
+        FilledButton(
+          key: const Key('kube.paste.send'),
+          onPressed: () => _answer(true),
+          style: withFocusRing(
+            FilledButton.styleFrom(
+              backgroundColor: AppTheme.accent,
+              foregroundColor: AppTheme.onAccent,
+            ),
+          ),
+          child: const Text('Kirim'),
+        ),
+      ],
+    );
   }
 }
