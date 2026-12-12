@@ -77,7 +77,8 @@ class FakePty implements Pty {
   int get pid => -1;
   @override
   void write(Uint8List data) {
-    expect(dead, isFalse, reason: 'menulis ke shell yang sudah berhenti');
+    // Bukan `expect`: bisa dipanggil di tengah `tap`.
+    if (dead) fail('menulis ke shell yang sudah berhenti');
     onWrite?.call(utf8.decode(data));
     _written.addAll(data);
   }

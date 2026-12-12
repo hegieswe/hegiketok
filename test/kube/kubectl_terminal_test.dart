@@ -258,6 +258,146 @@ void main() {
     await finish(tester);
   });
 
+  // --- Tempelan ke program yang mungkin tidak membaca --------------------------
+
+  final ask = find.byKey(const Key('kube.paste.dialog'));
+  final send = find.byKey(const Key('kube.paste.send'));
+  final trust = find.byKey(const Key('kube.paste.trust'));
+  String lines(int bytes) => 'abcdefg\n' * (bytes ~/ 8);
+
+  testWidgets('tempelan besar ke program yang berjalan: ditanya dulu, dikirim '
+      'utuh atau tidak sama sekali', (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    final t = item().shell!.terminal;
+    // Di prompt: shell membacanya, sebesar apa pun.
+    final long = 'x' * 5000;
+    t.paste(long);
+    expect(p.input, long);
+    t.textInput('\r');
+    await pumpReal(tester, 5);
+    expect(ask, findsNothing);
+    var sent = p.input;
+
+    // Beberapa tempelan kecil dijumlahkan; ketikan tidak.
+    for (var i = 0; i < 200; i++) {
+      t.textInput('tik ');
+    }
+    t.paste(lines(480));
+    t.paste(lines(320));
+    sent += 'tik ' * 200 + lines(800);
+    await pumpReal(tester, 5);
+    expect(ask, findsNothing);
+    expect(p.input, sent);
+
+    t.paste(lines(240));
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget);
+    expect(shows('kubectl logs -f'), isTrue);
+    expect(shows('800 byte dari tempelan sebelumnya'), isTrue);
+    expect(p.input, sent, reason: 'belum ada yang dikirim');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter); // bawaan: batal
+    await pumpReal(tester, 20);
+    expect(ask, findsNothing);
+    expect(p.input, sent);
+    expect(item().focusNode.hasFocus, isTrue);
+
+    final big = lines(3200);
+    t.paste(big);
+    await pumpReal(tester, 20);
+    expect(shows('Kirim tempelan 3,1 KB'), isTrue);
+    await tester.tap(send);
+    await pumpReal(tester, 20);
+    sent += big;
+    expect(p.input, sent);
+    t.paste(big);
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget, reason: 'persetujuannya untuk satu tempelan');
+
+    await tester.tap(trust);
+    await tester.pump();
+    await tester.tap(send);
+    await pumpReal(tester, 20);
+    t.paste(big);
+    await pumpReal(tester, 20);
+    expect(ask, findsNothing);
+    sent += big * 2;
+    expect(p.input, sent);
+
+    // Program berikutnya ditanyakan lagi.
+    p.prompt();
+    await pumpReal(tester, 5);
+    t.textInput('sleep 9\r');
+    t.paste(big);
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget);
+    await tester.tap(find.text('Batal'));
+    await pumpReal(tester, 20);
+    await finish(tester);
+  });
+
+  testWidgets('shell bersarang dan vim yang menunggu ketikan (bracketed '
+      'paste) tidak ditanya, juga sesudah jaminannya hilang', (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    final t = item().shell!.terminal;
+    t.textInput('zsh\r');
+    p.out('\x1b[?2004h% ');
+    await pumpReal(tester, 5);
+    for (var i = 0; i < 3; i++) {
+      t.paste(lines(3200));
+    }
+    p.report('changed');
+    await pumpReal(tester, 5);
+    t.paste(lines(3200));
+    await pumpReal(tester, 5);
+    expect(ask, findsNothing);
+    expect(p.input.length, greaterThan(4 * 3200));
+
+    // Perintah di dalam shell itu: ditanya lagi.
+    p.out('\x1b[?2004l');
+    await pumpReal(tester, 5);
+    t.paste(lines(3200));
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget);
+    await tester.tap(find.text('Batal'));
+    await pumpReal(tester, 20);
+    await finish(tester);
+  });
+
+  testWidgets('selagi shell masih mulai: ditanya juga', (tester) async {
+    await start(tester);
+    final p = await open(tester);
+    item().shell!.terminal.paste(lines(2000));
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget);
+    expect(p.input, isEmpty);
+    await tester.tap(find.text('Batal'));
+    await pumpReal(tester, 20);
+    await finish(tester);
+  });
+
+  testWidgets('programnya selesai selagi ditanya: tidak dijalankan prompt',
+      (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    final t = item().shell!.terminal;
+    t.textInput('sleep 1\r');
+    final sent = p.input;
+    t.paste(lines(2000));
+    await pumpReal(tester, 20);
+    expect(ask, findsOneWidget);
+    p.prompt();
+    await pumpReal(tester, 5);
+    await tester.tap(send);
+    await pumpReal(tester, 20);
+    expect(p.input, sent);
+    expect(shows('tempelan tidak dikirim'), isTrue);
+    t.textInput('ls');
+    expect(p.input, '${sent}ls', reason: 'terminalnya tetap bisa dipakai');
+    await finish(tester);
+  });
+
   testWidgets('namespace yang dipilih di tab', (tester) async {
     await start(tester);
     expect(tab.kubectl.namespace, 'default');

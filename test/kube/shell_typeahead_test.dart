@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_pty/flutter_pty.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/terminal/local_terminal_session.dart';
 import 'package:nexus_term/src/kube/shell_launch.dart';
 
@@ -139,6 +140,23 @@ void main() {
       await until(ShellState.unconfirmed);
       session.writeInput('\r');
       await until(ShellState.guaranteed);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('yang dikirim tanpa bertanya muat di antrean program yang tidak membaca',
+      () async {
+    if (skip != null) return markTestSkipped(skip!);
+    await start();
+    try {
+      await until(ShellState.guaranteed);
+      session.writeInput('sleep 3\r');
+      await wait(300);
+      final w = Stopwatch()..start();
+      session.writeInput('abcdefg\r' * (KubectlTerminalItem.pasteRoom ~/ 8));
+      // Memblokir sampai sleep selesai bila tidak muat.
+      expect(w.elapsedMilliseconds, lessThan(1000));
     } finally {
       await stop();
     }
