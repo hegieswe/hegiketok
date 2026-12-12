@@ -233,7 +233,21 @@ class FakeKubeApi {
 
   final HttpServer _server;
 
-  Uri get url => Uri.parse('http://127.0.0.1:${_server.port}');
+  Uri get url => Uri.parse('http://127.0.0.1:${_server.port}$basePath');
+
+  /// API dilayani di bawah path ini (seperti Rancher: banyak cluster di satu
+  /// host), mis. `/k8s/clusters/c-abc`. Path lain dijawab 404.
+  String basePath = '';
+
+  Uri _uriOf(HttpRequest req) {
+    final u = req.uri;
+    if (basePath.isEmpty) return u;
+    return u.replace(
+      path: u.path.startsWith('$basePath/')
+          ? u.path.substring(basePath.length)
+          : '/di-luar-base-path',
+    );
+  }
 
   /// true: `/api` & `/apis` menjawab APIGroupDiscoveryList bila diminta lewat
   /// `Accept`. false: hanya discovery lama.
@@ -425,8 +439,8 @@ class FakeKubeApi {
   Future<void> _handle(HttpRequest req) async {
     final res = req.response;
     try {
-      _paths.add(req.uri.path);
-      requestUris.add(req.uri);
+      _paths.add(_uriOf(req).path);
+      requestUris.add(_uriOf(req));
       authorizations.add(req.headers.value(HttpHeaders.authorizationHeader));
       if (serverDate?.call() case final d?) res.headers.date = d;
       if (latency > Duration.zero) await Future<void>.delayed(latency);
@@ -437,7 +451,7 @@ class FakeKubeApi {
         await _status(res, 401, 'Unauthorized', 'Unauthorized');
         return;
       }
-      final path = req.uri.path;
+      final path = _uriOf(req).path;
       final o = _overrides[path];
       if (o != null) {
         res.statusCode = o.status;
@@ -539,8 +553,8 @@ class FakeKubeApi {
   );
 
   Future<void> _forbid(HttpRequest req) {
-    final p = _parse(req.uri.path);
-    final watch = _isWatch(req.uri);
+    final p = _parse(_uriOf(req).path);
+    final watch = _isWatch(_uriOf(req));
     final verb = switch (req.method) {
       'GET' when watch => 'watch',
       'GET' => p?.name == null ? 'list' : 'get',
@@ -670,7 +684,7 @@ class FakeKubeApi {
 
   Future<bool> _discovery(HttpRequest req) async {
     if (req.method != 'GET') return false;
-    final path = req.uri.path;
+    final path = _uriOf(req).path;
     final wantsAggregated =
         aggregatedDiscovery &&
         (req.headers.value(HttpHeaders.acceptHeader) ?? '').contains(
@@ -819,7 +833,7 @@ class FakeKubeApi {
   }
 
   Future<void> _get(HttpRequest req) async {
-    final p = _parse(req.uri.path);
+    final p = _parse(_uriOf(req).path);
     if (p == null) return _notFoundResource(req.response);
     if (p.name != null) {
       final o = _objects[p.type]!['${p.namespace ?? ''}/${p.name}'];
@@ -838,7 +852,7 @@ class FakeKubeApi {
       }
       return _json(req.response, _withKind(p.type, o));
     }
-    if (_isWatch(req.uri)) return _watch(req, p.type, p.namespace);
+    if (_isWatch(_uriOf(req))) return _watch(req, p.type, p.namespace);
     return _list(req, p.type, p.namespace);
   }
 
@@ -875,7 +889,7 @@ class FakeKubeApi {
   }
 
   Future<void> _list(HttpRequest req, KubeResourceType type, String? ns) async {
-    final q = req.uri.queryParameters;
+    final q = _uriOf(req).queryParameters;
     final cont = q['continue'];
     if (expireResourceVersion && cont != null && cont.isNotEmpty) {
       return _expired(req.response);
@@ -945,7 +959,7 @@ class FakeKubeApi {
     KubeResourceType type,
     String? ns,
   ) async {
-    final q = req.uri.queryParameters;
+    final q = _uriOf(req).queryParameters;
     final rv = q['resourceVersion'];
     final fromStart = rv == null || rv.isEmpty || rv == '0';
     if ((expireResourceVersion || expireAllWatches) && !fromStart) {

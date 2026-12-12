@@ -23,6 +23,10 @@ SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
 # berkas di dalam lab, bukan ~/.kube. k3d v5.8.3 tidak punya flag untuk melewatinya.
 mkdir -p "$KUBE"
 export KUBECONFIG="$KUBE/.k3d-sink"
+# kubectl juga menyimpan cache dan membaca kuberc di ~/.kube walau diberi
+# --kubeconfig; keduanya dialihkan ke folder lab.
+export KUBECACHEDIR="$KUBE/.cache"
+export KUBERC=off
 
 # Semua panggilan kubectl WAJIB lewat sini (kubeconfig eksplisit).
 kc() { kubectl --kubeconfig "$CFG" "$@"; }
@@ -167,6 +171,7 @@ down() {
   fi
   k3d cluster delete "$CLUSTER" || true
   rm -f "$CFG" "$LIMITED" "$VIA" "$KUBE/.k3d-sink"
+  rm -rf "$KUBE/.cache"
 }
 
 case "${1:-help}" in

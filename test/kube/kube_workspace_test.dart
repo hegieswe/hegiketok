@@ -14,6 +14,7 @@ import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/kube_home.dart';
 import 'package:nexus_term/src/features/kube/protection_banner.dart';
+import 'package:nexus_term/src/features/kube/server_text.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
@@ -364,8 +365,8 @@ void main() {
     }
 
     String headerServer(WidgetTester tester) => tester
-        .widget<Text>(find.byKey(const Key('kube.header.server')))
-        .data!;
+        .widget<ServerText>(find.byKey(const Key('kube.header.server')))
+        .text;
 
     testWidgets('server berubah: baris menandai tab lama, tingkat dari '
         'konfigurasi baru; sambung ulang mengganti sesi di tempat', (

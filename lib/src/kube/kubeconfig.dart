@@ -281,11 +281,16 @@ KubeconfigLoad parseKubeconfig(
     }
     root = doc;
   } catch (e) {
+    // Teks YamlException mengutip baris yang rusak, yang bisa memuat token
+    // atau sertifikat: sebutkan letaknya saja.
+    final at = e is YamlException ? e.span?.start : null;
     return KubeconfigLoad(
       problems: [
         KubeconfigProblem(
           path: sourcePath,
-          message: 'Berkas bukan YAML yang valid, periksa sintaksnya. ($e)',
+          message:
+              'Berkas bukan YAML yang valid, periksa sintaksnya'
+              '${at == null ? '' : ' di sekitar baris ${at.line + 1}'}.',
         ),
       ],
     );

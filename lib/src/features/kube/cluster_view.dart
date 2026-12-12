@@ -22,6 +22,7 @@ import 'namespace_picker.dart';
 import 'protection_banner.dart';
 import 'resource_detail.dart';
 import 'resource_table.dart';
+import 'server_text.dart';
 
 /// Lama tab boleh tersembunyi sebelum watch-nya dijeda (spec §7.2.1).
 const kHiddenPauseAfter = Duration(minutes: 3);
@@ -882,11 +883,9 @@ class _ClusterViewState extends State<ClusterView> {
                       // sudah berubah sejak tab dibuka).
                       Tooltip(
                         message: 'Server: $server',
-                        child: Text(
+                        child: ServerText(
                           server,
                           key: const Key('kube.header.server'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: AppTheme.textMuted,
                             fontSize: 11,

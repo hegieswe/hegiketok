@@ -18,6 +18,7 @@ import '../hosts/host_sidebar.dart' show hostOsColor, hostOsIcon;
 import '../hosts/host_status_badge.dart';
 import '../kube/cluster_settings_dialog.dart';
 import '../kube/kube_home.dart' show KubeBadge;
+import '../kube/server_text.dart';
 
 /// Satu aksi statis di command palette (mis. "Terminal Lokal").
 class PaletteCommand {
@@ -575,7 +576,15 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                               : FontWeight.w500,
                         ),
                       ),
-                      if (subtitle != null)
+                      if (cluster != null)
+                        ServerText(
+                          subtitle!,
+                          style: TextStyle(
+                            color: AppTheme.textMuted,
+                            fontSize: 11.5,
+                          ),
+                        )
+                      else if (subtitle != null)
                         Text(
                           subtitle,
                           overflow: TextOverflow.ellipsis,

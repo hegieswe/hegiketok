@@ -12,6 +12,7 @@ import '../../theme/ui.dart';
 import '../../util/search.dart';
 import 'cluster_settings_dialog.dart';
 import 'resource_summary.dart' show kubeToast;
+import 'server_text.dart';
 
 /// Beranda Kubernetes: kartu tiap konteks kubeconfig (nama, server, berkas
 /// asal, tingkat perlindungan, bastion), baris peringatan untuk berkas yang
@@ -468,9 +469,8 @@ class _KubeCardState extends State<_KubeCard> {
         Icon(icon, size: 11, color: AppTheme.textFaint),
         const SizedBox(width: 5),
         Flexible(
-          child: Text(
+          child: ServerText(
             text,
-            overflow: TextOverflow.ellipsis,
             style: TextStyle(color: color, fontSize: 11.5),
           ),
         ),
