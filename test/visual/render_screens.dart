@@ -13,22 +13,30 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/cluster_session.dart';
+import 'package:nexus_term/src/kube/cluster_settings.dart';
+import 'package:nexus_term/src/kube/kube_client.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
+import 'package:nexus_term/src/ssh/ssh_connector.dart';
 
 import '../support/app_harness.dart';
 import '../support/demo_panels.dart';
 import '../support/demo_sessions.dart';
 import '../support/fake_kube_api.dart';
 import '../support/kube_view_fixtures.dart';
+import '../support/silent_ssh.dart';
 import '../support/visual.dart';
 
 /// Pasang app untuk dipotret: font asli, bayangan asli, kerapatan 2x.
@@ -910,6 +918,149 @@ void main() {
     await pressChord(tester, LogicalKeyboardKey.keyK);
     await settleBriefly(tester);
     await shoot(tester, 'kube-palette-loading-$theme');
+  });
+
+  scene('kube palet pertama kali', (tester, theme) async {
+    await pumpApp(tester,
+        theme: theme,
+        prefs: {'kube.used': false},
+        overrides: _kubeOverrides(_kubeLoad));
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await settleBriefly(tester);
+    await tester.enterText(find.byKey(const Key('palette.search')), 'kube');
+    await settleBriefly(tester);
+    await shoot(tester, 'kube-palette-first-$theme');
+  });
+
+  scene('kube sambung ulang', (tester, theme) async {
+    final api = await labApi(tester);
+    final sockets = <SilentSocket>[];
+    final ctx = fakeContext(api, name: 'acme-onprem', namespace: 'default');
+    final session = ClusterSession(
+      ctx,
+      ClusterSettings(contextKey: ctx.key, sshHostId: 'h1'),
+      refreshContext: (_) async => throw KubeFailure(KubeFailureKind.other,
+          'Konteks "acme-onprem" tidak ada lagi di kubeconfig config.',
+          hint: 'Buka cluster lain dari daftar, atau pulihkan konteks itu.'),
+      openSsh: (_) async {
+        final socket = SilentSocket();
+        sockets.add(socket);
+        final client = SSHClient(socket, username: 'tes');
+        return SshConnection(client, [client]);
+      },
+      hostLabel: (_) => 'bastion-prod',
+      environment: () async => const {},
+      tunnelDialer: (_) async => directDialer(),
+      pingTunnel: (_) async {},
+    );
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        overrides: _kubeOverrides(const KubeconfigLoad()),
+        tabs: [InitialWorkspaceTab(ClusterTab(session))]);
+    await pumpUntil(tester, () => find.text('worker-crash').evaluate().isNotEmpty,
+        reason: 'baris');
+    await tester.tap(find.byKey(const Key('kube.reconnect')));
+    await pumpReal(tester, 10);
+    await shoot(tester, 'kube-reconnect-notice-$theme');
+
+    api.requiredToken = 'lain';
+    await tester.runAsync(api.dropWatches);
+    await tester.tap(find.byKey(const Key('kube.nav.apps/deployments')));
+    await pumpUntil(tester,
+        () => find.byKey(const Key('kube.trouble')).evaluate().isNotEmpty,
+        reason: 'ditolak');
+    await pumpReal(tester, 10);
+    await shoot(tester, 'kube-reconnect-auth-$theme');
+
+    sockets.last.destroy();
+    await pumpUntil(tester, () => session.lost != null, reason: 'putus');
+    await pumpReal(tester, 3);
+    await shoot(tester, 'kube-reconnect-lost-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube cluster tidak lengkap', (tester, theme) async {
+    final api = await labApi(tester);
+    KubeResourceType t(String group, String plural, String kind) =>
+        KubeResourceType(
+            group: group,
+            version: 'v1',
+            kind: kind,
+            plural: plural,
+            namespaced: true,
+            verbs: const ['get', 'list']);
+    final diam = t('laporan.contoh.id', 'ringkasan', 'Ringkasan');
+    api
+      ..addObjects(t('storage.k8s.io', 'csidrivers', 'CSIDriver'), [])
+      ..addObjects(diam, [
+        {
+          'metadata': {'name': 'harian', 'namespace': 'default'},
+        },
+      ])
+      ..addObjects(FakeKubeApi.namespaces,
+          [for (var i = 10; i < 45; i++) namespaceObj('tim-$i')]);
+    for (final g in ['custom.metrics.k8s.io', 'external.metrics.k8s.io']) {
+      api
+        ..addObjects(t(g, 'x', 'X'), [])
+        ..staleVersions.add('$g/v1');
+    }
+    final base = fakeContext(api, name: 'lab-lama', namespace: 'default');
+    final ctx = KubeContext(
+        sourcePath: base.sourcePath,
+        name: base.name,
+        namespace: base.namespace,
+        user: base.user,
+        cluster: KubeCluster(
+            name: 'lab-lama', server: api.url, insecureSkipTlsVerify: true));
+    final session = ClusterSession(
+      ctx,
+      ClusterSettings(contextKey: ctx.key),
+      openSsh: (_) => throw StateError('tanpa SSH'),
+      environment: () async => const {},
+    );
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        overrides: _kubeOverrides(const KubeconfigLoad()),
+        tabs: [InitialWorkspaceTab(ClusterTab(session))]);
+    await pumpUntil(tester, () => find.text('worker-crash').evaluate().isNotEmpty,
+        reason: 'baris');
+    final item = find.byKey(Key('kube.nav.${diam.group}/${diam.plural}'));
+    final nav = find.ancestor(of: find.text('Pods').first,
+        matching: find.byType(Scrollable)).first;
+    await tester.scrollUntilVisible(item, 100, scrollable: nav);
+    await tester.tap(item);
+    await pumpUntil(tester, () => find.text('harian').evaluate().isNotEmpty,
+        reason: 'daftar');
+    await tester.scrollUntilVisible(
+        find.byKey(const Key('kube.unavailable')), 200,
+        scrollable: find
+            .ancestor(of: item, matching: find.byType(Scrollable))
+            .first);
+    await pumpReal(tester, 5);
+    await shoot(tester, 'kube-incomplete-$theme');
+
+    await tester.tap(find.byKey(const Key('kube.ns-picker')));
+    await settleBriefly(tester);
+    final list = find
+        .descendant(
+            of: find.byType(ListView), matching: find.byType(Checkbox))
+        .evaluate()
+        .length;
+    for (var i = 10; i < 32; i++) {
+      final box = find.byKey(Key('kube.ns.check.tim-$i'));
+      await tester.scrollUntilVisible(box, 60,
+          scrollable: find.byType(Scrollable).last);
+      await tester.ensureVisible(box);
+      await tester.pump();
+      await tester.tap(box);
+      await tester.pump();
+    }
+    expect(list, greaterThan(0));
+    await settleBriefly(tester);
+    await shoot(tester, 'kube-ns-many-$theme');
+    await closeCluster(tester, api);
   });
 
   scene('kube hanya-baca global', (tester, theme) async {

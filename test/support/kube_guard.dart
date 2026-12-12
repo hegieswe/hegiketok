@@ -4,6 +4,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/shell_env.dart';
 
 /// Pelanggaran pada tes yang sedang berjalan.
 final kubeViolations = <String>[];
@@ -38,6 +39,9 @@ base class KubeGuard extends IOOverrides {
 
 void installKubeGuard() {
   IOOverrides.global = KubeGuard();
+  onLoginShellStart = () => kubeViolation(
+    'Pengujian mencoba menjalankan shell login sungguhan.',
+  );
   setUp(kubeViolations.clear);
   tearDown(() {
     final found = [...kubeViolations];

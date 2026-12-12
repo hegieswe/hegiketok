@@ -297,8 +297,12 @@ class KubeCredentialProvider {
 
   KubeAuthException _notFound(KubeExecConfig exec) => KubeAuthException(
     'Plugin `${exec.displayCommand}` tidak bisa dijalankan.',
-    hint:
-        'Karena perintah `${exec.displayCommand}` tidak ditemukan di PATH shell '
+    hint: exec.command.contains('/')
+        // Hanya path-nya: sisanya bisa argumen berisi token.
+        ? 'Berkas `${exec.command.split(RegExp(r'\s')).first}` tidak ada '
+              'atau tidak boleh dijalankan. Periksa path di kubeconfig '
+              '(relatif terhadap folder berkasnya) dan izin eksekusinya.'
+        : 'Karena perintah `${exec.displayCommand}` tidak ditemukan di PATH shell '
         'login. Pasang perintahnya atau tambahkan ke PATH di profil shell '
         'Anda.',
   );

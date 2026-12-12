@@ -355,6 +355,143 @@ contexts:
     });
   });
 
+  group('rujukan antar-berkas KUBECONFIG', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('kube_merge_'));
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    String write(String name, String yaml) {
+      final f = File('${dir.path}/$name');
+      f.parent.createSync(recursive: true);
+      f.writeAsStringSync(yaml);
+      return f.path;
+    }
+
+    String cluster(String name, String server, [String more = '']) =>
+        'clusters:\n- name: $name\n  cluster: {server: "$server"$more}\n';
+    String user(String name, String token) =>
+        'users:\n- name: $name\n  user: {token: $token}\n';
+    String ctx(String name, String cluster, String user) =>
+        'contexts:\n- name: $name\n  context: {cluster: $cluster, user: $user}\n';
+
+    Future<KubeconfigLoad> load(List<String> env, [List<String> extra = const []]) =>
+        loadKubeconfigs(
+          home: dir.path,
+          kubeconfigEnv: env.join(':'),
+          extraFiles: extra,
+        );
+
+    test('cluster dan pengguna dicari di berkas lain, urut, yang pertama '
+        'menang', () async {
+      final a = write('a', ctx('c', 'k', 'u'));
+      final b = write('b/config', cluster('k', 'https://b:6443', ', certificate-authority: ca.crt'));
+      final c = write('c', cluster('k', 'https://c:6443') + user('u', 'tok-c'));
+      final r = await load([a, b, c]);
+      expect(r.problems, isEmpty);
+      final x = r.contexts.single;
+      expect(x.sourcePath, a);
+      expect(x.cluster.server.host, 'b');
+      expect(x.user.token, 'tok-c');
+      // Path relatif mengikuti berkas yang mendefinisikannya.
+      expect(x.cluster.caFile, '${dir.path}/b/ca.crt');
+    });
+
+    test('berkas konteks sendiri didahulukan walau bukan yang pertama',
+        () async {
+      final a = write('a', cluster('k', 'https://a:6443') + user('u', 'tok-a'));
+      final b = write(
+        'b',
+        cluster('k', 'https://b:6443') + user('u', 'tok-b') + ctx('c', 'k', 'u'),
+      );
+      final x = (await load([a, b])).contexts.single;
+      expect(x.cluster.server.host, 'b');
+      expect(x.user.token, 'tok-b');
+    });
+
+    test('entri sendiri yang rusak tidak diganti diam-diam dari berkas lain',
+        () async {
+      final a = write(
+        'a',
+        cluster('k', 'bukan alamat') + user('u', 'tok-a') + ctx('c', 'k', 'u'),
+      );
+      final b = write('b', cluster('k', 'https://b:6443'));
+      final r = await load([a, b]);
+      expect(r.contexts, isEmpty);
+      expect(r.problems.map((p) => p.message).join(), contains('"c"'));
+    });
+
+    test('berkas tambahan dari pengaturan tidak ikut, dua arah', () async {
+      final a = write('a', ctx('c', 'k', 'u') + user('u', 'tok-a'));
+      final extra = write('x', cluster('k', 'https://x:6443') + ctx('d', 'k', 'u'));
+      final r = await load([a], [extra]);
+      expect(r.contexts, isEmpty);
+      expect(r.problems, hasLength(2));
+    });
+  });
+
+  test('nama yang tidak lazim tetapi sah diterima apa adanya', () {
+    const names = {
+      '12345': '12345', // angka tanpa kutip di YAML
+      'default/api-lab-example-com:6443/kube:admin':
+          'default/api-lab-example-com:6443/kube:admin',
+      'tim/api-host:6443/user@contoh.id': 'tim/api-host:6443/user@contoh.id',
+      'arn:aws:eks:ap-southeast-3:000000000000:cluster/uji':
+          'arn:aws:eks:ap-southeast-3:000000000000:cluster/uji',
+    };
+    for (final MapEntry(key: raw, value: name) in names.entries) {
+      final r = parseKubeconfig('''
+clusters:
+- name: $raw
+  cluster: {server: "https://10.0.0.1:6443"}
+users:
+- name: $raw
+  user: {token: t}
+contexts:
+- name: $raw
+  context:
+    cluster: $raw
+    user: $raw
+    namespace: $raw
+current-context: $raw
+''', sourcePath: '/cfg/config', home: '/h');
+      expect(r.problems, isEmpty, reason: raw);
+      expect(r.contexts.single.name, name);
+      expect(r.contexts.single.cluster.name, name);
+      expect(r.contexts.single.user.name, name);
+      expect(r.contexts.single.key, '/cfg/config#$name');
+      expect(r.currentContext, name);
+    }
+  });
+
+  group('perintah plugin exec', () {
+    KubeExecConfig exec(String command) => parseKubeconfig('''
+clusters:
+- name: k
+  cluster: {server: "https://10.0.0.1:6443"}
+users:
+- name: u
+  user:
+    exec: {command: "$command"}
+contexts:
+- name: c
+  context: {cluster: k, user: u}
+''', sourcePath: '/cfg/tim/config', home: '/h').contexts.single.user.exec!;
+
+    test('relatif dengan pemisah path → terhadap folder kubeconfig', () {
+      expect(exec('./bin/login').command, '/cfg/tim/bin/login');
+      expect(exec('../login.sh').command, '/cfg/login.sh');
+      expect(exec('bin/login').command, '/cfg/tim/bin/login');
+      expect(exec('/usr/bin/login').command, '/usr/bin/login');
+      // Tanpa pemisah: dicari di PATH.
+      expect(exec('aws').command, 'aws');
+    });
+
+    test('pesan tetap menyebut perintah seperti yang ditulis', () {
+      expect(exec('./bin/login').displayCommand, './bin/login');
+      expect(exec('./bin/login --token rahasia').displayCommand, './bin/login …');
+    });
+  });
+
   group('sameConnection', () {
     KubeContext make({
       String server = 'https://a:6443',

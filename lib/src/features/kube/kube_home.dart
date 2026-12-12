@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -33,6 +35,12 @@ class KubeHome extends ConsumerStatefulWidget {
 class _KubeHomeState extends ConsumerState<KubeHome> {
   final _searchField = TextEditingController();
   String _search = '';
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ref.read(clusterSettingsRepositoryProvider).markKubernetesUsed());
+  }
 
   @override
   void dispose() {
@@ -461,6 +469,9 @@ class _KubeCardState extends State<_KubeCard> {
             color: AppTheme.warning, icon: Icons.warning_amber_rounded),
       if (ctx.cluster.insecureSkipTlsVerify)
         KubeBadge('tidak aman: TLS tidak diverifikasi',
+            color: AppTheme.warning, icon: Icons.warning_amber_rounded),
+      if (isUnencrypted(ctx.cluster))
+        KubeBadge('tidak aman: tanpa enkripsi (http)',
             color: AppTheme.warning, icon: Icons.warning_amber_rounded),
       if (ctx.user.authProviderName != null)
         KubeBadge('auth-provider lama tidak didukung',

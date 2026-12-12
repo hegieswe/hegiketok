@@ -170,9 +170,9 @@ status() {
 # labPending() di test/support/kube_lab.dart; ubah keduanya.
 pending() {
   local metrics
-  metrics=$(kc get --raw /apis/metrics.k8s.io/v1beta1/nodes 2>/dev/null \
+  metrics=$(kc --request-timeout=10s get --raw /apis/metrics.k8s.io/v1beta1/nodes 2>/dev/null \
     | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))' 2>/dev/null) || metrics=0
-  kc get pods,jobs,events -A -o json | python3 -c '
+  kc --request-timeout=20s get pods,jobs,events -A -o json | python3 -c '
 import json, sys
 metrics = int(sys.argv[1])
 items = json.load(sys.stdin)["items"]

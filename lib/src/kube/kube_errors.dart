@@ -161,7 +161,9 @@ KubeFailure describeKubeError(Object error, {KubeContext? context}) {
       hint:
           'Periksa certificate-authority(-data) dan tls-server-name di '
           'kubeconfig — nama itu harus tercantum di sertifikat server. Bila '
-          'memakai sertifikat klien, pastikan masih berlaku.',
+          'memakai sertifikat klien, pastikan masih berlaku. Kemungkinan lain: '
+          'sertifikat server tidak mencantumkan kegunaan "serverAuth", yang '
+          'diwajibkan macOS.',
     );
   }
 

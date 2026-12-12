@@ -7,6 +7,8 @@ import 'package:nexus_term/src/kube/kube_credentials.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/shell_env.dart';
 
+import '../support/kube_guard.dart';
+
 class _Call {
   _Call(this.exe, this.args, this.env);
   final String exe;
@@ -613,5 +615,32 @@ void main() {
       await pumpEventQueue();
       expect(starts, 0);
     });
+  });
+
+  test('plugin berupa path yang tidak ada: pesan menyebut path, bukan PATH',
+      () async {
+    final p = KubeCredentialProvider(
+      const KubeUser(
+        name: 'u',
+        exec: KubeExecConfig(command: '/tidak/ada/login'),
+      ),
+      env: () async => const {'PATH': '/usr/bin'},
+    );
+    await expectLater(
+      p.get(),
+      throwsA(
+        isA<KubeAuthException>()
+            .having((e) => e.hint, 'hint', contains('/tidak/ada/login'))
+            .having((e) => e.hint, 'hint', isNot(contains('PATH'))),
+      ),
+    );
+  });
+
+  test('pengaman: shell login asli tidak pernah dijalankan dari tes', () async {
+    resetLoginShellEnvironmentForTest();
+    addTearDown(resetLoginShellEnvironmentForTest);
+    await loginShellEnvironment();
+    expect(kubeViolations, hasLength(1));
+    kubeViolations.clear(); // disengaja di tes ini
   });
 }

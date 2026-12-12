@@ -106,6 +106,8 @@ See [Kubernetes clusters](#kubernetes-clusters) for access levels and limits.
   from the last hour.
 - **Every resource type** the cluster offers, including custom resources, in
   tables that update live, with a namespace picker and a filter.
+- **Reconnects** when an SSH tunnel drops, for example after sleep, and keeps
+  the resource type, namespaces, and filter you had.
 - **Details** for each object: summary, related objects (for example
   Deployment → ReplicaSet → Pod), events, and YAML.
 - **Secret values stay hidden** until you reveal them one by one, and are
@@ -145,12 +147,47 @@ open.
 
 Switch the home screen to **Kubernetes** to see the clusters in your
 kubeconfig, or find one in the command palette. HegiKetok does not contact a
-cluster until you open it.
+cluster until you open it. Until you have used Kubernetes once, the palette
+does not read your kubeconfig; it only offers *Tampilkan cluster Kubernetes…*
+(show Kubernetes clusters).
 
 **What works today is browsing.** Logs, a shell in a container, port
 forwarding, and any change to the cluster (edit, scale, restart, delete) are
 not available yet. `kubectl` is not required. The old `auth-provider` logins
 are not supported; use an `exec` plugin instead.
+
+### Kubeconfig files
+
+When `$KUBECONFIG` lists several files, a context may use a cluster or user
+defined in another of those files. The context's own file is checked first,
+then the others in order. Files you add in the app stand on their own. A
+relative path, including a relative `exec` command, starts from the folder of
+the file it is written in.
+
+### Connection and login
+
+- **Reconnect** (*Sambungkan ulang*), at the bottom of the cluster tab, reads
+  the kubeconfig again and connects from the start. Use it after you log in
+  again in a terminal. If the kubeconfig now points to a different server,
+  HegiKetok asks before it sends anything there.
+- A dropped SSH tunnel is reopened automatically, up to 8 times with growing
+  pauses. After that the tab waits for you.
+- An `exec` login plugin that fails is not started again until you press
+  *Coba lagi* (try again), *Sambungkan ulang*, or refresh. It cannot ask for
+  input, so log in from a terminal first if it needs a password or a code.
+
+### Known limits
+
+- **Server certificates valid for more than 825 days do not work on macOS.**
+  macOS rejects them, even when the CA is in your kubeconfig, and HegiKetok
+  cannot override that. `kubectl` usually accepts them. Ask the cluster
+  administrator for a certificate with a shorter validity. macOS also rejects
+  server certificates without the `serverAuth` usage.
+- Each selected namespace uses its own connection. If you select many,
+  *Semua namespace* (all namespaces) is lighter, when you are allowed to use it.
+- Types that the cluster cannot watch are reloaded every minute instead of
+  live. APIs that the server lists but cannot serve are shown under *API tidak
+  tersedia* (unavailable APIs).
 
 ### Access levels
 

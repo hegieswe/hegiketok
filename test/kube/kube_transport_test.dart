@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/socket_bridge.dart';
@@ -70,6 +71,25 @@ Future<_Pki> _makePki() async {
     ..clientCertPem = File('$d/client.crt').readAsStringSync()
     ..clientKeyPem = File('$d/client.key').readAsStringSync();
   return pki;
+}
+
+/// Server HTTPS dengan sertifikat `api.lab.test` yang berlaku [days] hari.
+Future<HttpServer> _longServer(_Pki pki, int days) async {
+  final d = pki.dir.path;
+  _openssl(d, [
+    'x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', //
+    '-CAcreateserial', '-days', '$days', '-extfile', 'server.ext',
+    '-out', 'long.crt',
+  ]);
+  final server = await HttpServer.bindSecure(
+    InternetAddress.loopbackIPv4,
+    0,
+    SecurityContext()
+      ..useCertificateChain('$d/long.crt')
+      ..usePrivateKey('$d/server.key'),
+  );
+  server.listen((r) => r.response.close(), onError: (_) {});
+  return server;
 }
 
 /// Server HTTPS lokal (127.0.0.1) bersertifikat `api.lab.test`; membalas JSON
@@ -295,6 +315,20 @@ void main() {
       : 'openssl tidak ditemukan di PATH; tes TLS butuh openssl untuk membuat '
             'sertifikat uji sementara';
 
+  test('certificateProblem: hanya penyebab yang pasti', () {
+    final now = DateTime.utc(2026, 6, 1);
+    String? why(DateTime a, DateTime b, {bool macOS = true}) =>
+        certificateProblem(a, b, macOS: macOS, now: now)?.message;
+    final start = DateTime.utc(2026, 1, 1);
+    DateTime plus(int days) => start.add(Duration(days: days));
+    expect(why(start, plus(825)), isNull);
+    expect(why(start, plus(826)), contains('826 hari'));
+    expect(why(start, plus(3650), macOS: false), isNull);
+    expect(why(DateTime.utc(2019, 6, 30), DateTime.utc(2029)), isNull);
+    expect(why(start, plus(30)), contains('kedaluwarsa'));
+    expect(why(DateTime.utc(2026, 7), DateTime.utc(2027)), contains('mulai'));
+  });
+
   group('KubeTransport', skip: skip, () {
     late _Pki pki;
     late HttpServer server;
@@ -394,6 +428,36 @@ void main() {
         await expectLater(_get(t, '/'), throwsA(isA<HandshakeException>()));
       },
     );
+
+    // Aturan Security.framework di macOS, tidak bisa dimatikan dari app.
+    test('sertifikat server berlaku > 825 hari → pesan menyebut batas itu', () async {
+      final long = await _longServer(pki, 900);
+      addTearDown(() => long.close(force: true));
+      final cluster = KubeCluster(
+        name: 'lab',
+        server: Uri.parse('https://api.lab.test'),
+        caData: pki.caB64,
+      );
+      final t = make(cluster, _redirect(long.port, []));
+      Object? error;
+      try {
+        await _get(t, '/');
+      } catch (e) {
+        error = e;
+      }
+      final ctx = KubeContext(
+        sourcePath: '/c',
+        name: 'lab',
+        cluster: cluster,
+        user: const KubeUser(name: 'u'),
+      );
+      final f = describeKubeError(error!, context: ctx);
+      expect(f.kind, KubeFailureKind.tls);
+      expect(f.message, contains('900 hari'));
+      expect(f.message, contains('825 hari'));
+      expect(f.hint, contains('menerbitkan ulang'));
+      expect(f.full, isNot(contains('insecure')));
+    }, skip: Platform.isMacOS ? false : 'hanya berlaku di macOS');
 
     test('insecureSkipTlsVerify → sukses walau nama & CA tak cocok', () async {
       final cluster = KubeCluster(

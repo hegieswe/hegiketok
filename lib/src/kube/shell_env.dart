@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 /// Menjalankan proses; dapat diganti di tes.
 typedef ProcessRunner =
     Future<ProcessResult> Function(
@@ -108,6 +110,11 @@ Future<ProcessResult> runKilling(
   return ProcessResult(p.pid, code, outBuf.toString(), errBuf.toString());
 }
 
+/// Dipanggil tepat sebelum shell login SUNGGUHAN dijalankan. Tes memasangnya
+/// agar hal itu terlihat sebagai kegagalan.
+@visibleForTesting
+void Function()? onLoginShellStart;
+
 Map<String, String>? _memo;
 Future<Map<String, String>>? _inFlight;
 DateTime? _lastFailure;
@@ -150,6 +157,7 @@ Future<Map<String, String>> _capture(
     const script =
         'printf "%s\\n" $kEnvBegin; env -0; printf "%s\\n" $kEnvEnd';
     final args = ['-l', '-i', '-c', script];
+    if (shell == null && run == null) onLoginShellStart?.call();
     final r = run == null
         ? await runKilling(sh, args, timeout: timeout)
         : await run(sh, args).timeout(timeout);

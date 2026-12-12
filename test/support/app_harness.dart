@@ -168,6 +168,8 @@ Future<void> pumpWorkspace(
   SharedPreferences.setMockInitialValues({
     'themeMode': theme,
     'autoCheckUpdates': false,
+    // Kubernetes sudah pernah dipakai: palet memuat cluster sendiri.
+    'kube.used': true,
     ...initialPrefs,
   });
   late SharedPreferences prefs;

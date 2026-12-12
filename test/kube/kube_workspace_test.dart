@@ -65,7 +65,7 @@ Loader contexts(List<KubeContext> c) =>
 class DeadPrefs extends Fake implements SharedPreferences {
   @override
   Object? get(String key) => _cache[key];
-  final _cache = <String, Object?>{};
+  final _cache = <String, Object?>{'kube.used': true};
   // Seperti aslinya: cache berubah dulu, baru tulisannya gagal.
   Future<bool> _reject(String key, Object value) async {
     _cache[key] = value;
@@ -140,6 +140,88 @@ void main() {
     );
     await tester.runAsync(api.close);
   }
+
+  group('palet sebelum Kubernetes pernah dipakai', () {
+    const unused = {'kube.used': false};
+    final show = find.text('Tampilkan cluster Kubernetes…');
+
+    testWidgets('kubeconfig tidak dibaca; satu perintah memuatnya', (
+      tester,
+    ) async {
+      final l = contexts([kctx('dev')]);
+      await pumpWorkspace(tester, overrides: l.overrides, initialPrefs: unused);
+      await openPalette(tester);
+      await type(tester, 'kube');
+      expect(l.extras, isEmpty);
+      expect(show, findsOneWidget);
+      expect(find.text('Muat ulang daftar cluster'), findsNothing);
+      expect(find.text('Memuat cluster…'), findsNothing);
+
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await settleBriefly(tester);
+      expect(l.extras, hasLength(1));
+      expect(show, findsNothing);
+      expect(find.text('Buka cluster: dev'), findsOneWidget);
+
+      // Melihat daftarnya saja belum dihitung memakai Kubernetes.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleBriefly(tester);
+      await openPalette(tester);
+      await type(tester, 'kube');
+      expect(show, findsOneWidget);
+      await unmountWorkspace(tester);
+    });
+
+    testWidgets('beranda Kubernetes dibuka → diingat', (tester) async {
+      final l = contexts([kctx('dev')]);
+      await pumpWorkspace(tester, overrides: l.overrides, initialPrefs: unused);
+      await tester.tap(find.byKey(const Key('home.view.kube')));
+      await settleBriefly(tester);
+      await openPalette(tester);
+      await type(tester, 'dev');
+      expect(find.text('Buka cluster: dev'), findsOneWidget);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool('kube.used'), isTrue);
+      await unmountWorkspace(tester);
+    });
+
+    testWidgets('cluster dibuka dari palet → diingat', (tester) async {
+      await startApi(tester);
+      final l = contexts([fakeContext(api, namespace: 'default')]);
+      await pumpWorkspace(
+        tester,
+        settle: false,
+        tabs: [localTab()],
+        overrides: l.overrides,
+        initialPrefs: unused,
+      );
+      await openPalette(tester);
+      await type(tester, 'tampilkan cluster');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await settleBriefly(tester);
+      await tester.tap(find.text('Buka cluster: lab'));
+      await pumpUntil(tester, () => api.activeWatches == 1, reason: 'buka');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool('kube.used'), isTrue);
+      await closeAll(tester);
+    });
+
+    testWidgets('berkas kubeconfig tambahan = sudah dipakai', (tester) async {
+      final l = contexts([kctx('dev')]);
+      await pumpWorkspace(
+        tester,
+        overrides: l.overrides,
+        initialPrefs: {
+          ...unused,
+          'kube.extraKubeconfigs': ['/cfg/x'],
+        },
+      );
+      await openPalette(tester);
+      await type(tester, 'dev');
+      expect(find.text('Buka cluster: dev'), findsOneWidget);
+      await unmountWorkspace(tester);
+    });
+  });
 
   group('palet', () {
     testWidgets('menyaring konteks; Enter membuka ClusterTab walau ada tab '
