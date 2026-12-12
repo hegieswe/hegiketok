@@ -26,7 +26,8 @@ class FakeItem extends ChangeNotifier implements DockItem {
   @override
   Listenable get changes => this;
 
-  final focus = FocusNode();
+  @override
+  final focusNode = FocusNode();
   int builds = 0;
   int disposed = 0;
 
@@ -34,7 +35,7 @@ class FakeItem extends ChangeNotifier implements DockItem {
   Widget build(BuildContext context) {
     builds++;
     return Focus(
-      focusNode: focus,
+      focusNode: focusNode,
       autofocus: true,
       child: Center(child: Text('isi $title')),
     );
@@ -44,7 +45,7 @@ class FakeItem extends ChangeNotifier implements DockItem {
   void dispose() {
     disposed++;
     super.dispose();
-    focus.dispose();
+    focusNode.dispose();
   }
 }
 
@@ -68,7 +69,7 @@ void main() {
         home: Scaffold(
           body: ClusterDock(
             controller: dock,
-            onLeave: table.requestFocus,
+            mainFocus: table,
             child: Builder(
               builder: (_) {
                 contentBuilds++;
@@ -235,7 +236,7 @@ void main() {
     expect(dock.hasFocus, isFalse);
     expect(table.hasFocus, isTrue);
 
-    a.focus.requestFocus();
+    a.focusNode.requestFocus();
     await tester.pump();
     dock.close(a);
     await tester.pump();

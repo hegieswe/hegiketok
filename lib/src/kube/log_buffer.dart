@@ -164,6 +164,9 @@ class LogBuffer {
   int _nextSeq = 0;
 
   int get length => _lines.length;
+
+  /// `seq` baris tertua yang masih ada (atau baris berikutnya bila kosong).
+  int get oldestSeq => _lines.length > 0 ? _lines[0].seq : _nextSeq;
   int get bytes => _bytes;
   int _bytes = 0;
 

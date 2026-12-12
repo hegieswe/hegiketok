@@ -6,6 +6,9 @@
 // Baris baru di bawah dan baris lama yang dibuang di ujung atas karena itu
 // tidak mengubah letak apa pun di layar, berapa pun tinggi barisnya. Selama
 // mengikuti, titik nolnya selalu baris terbaru dan gulirannya tetap 0.
+//
+// Titik nol hanya dipindah bila perlu (hampir terbuang, lebar berubah), dari
+// letak baris yang benar-benar tertata di layar, bukan dari perkiraan tinggi.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -28,14 +31,27 @@ final _colors = <(int, bool), Color>{};
 Color _makeColor(int index, Palette p) {
   final hue = (210 + index * 137.508) % 360;
   final sat = const [0.75, 0.55, 0.9][index % 3];
-  var light = p.isDark ? 0.64 + (index % 4) * 0.04 : 0.42 - (index % 4) * 0.04;
-  final grounds = [p.bg, p.surface, p.accentSoft];
+  final light = p.isDark
+      ? 0.64 + (index % 4) * 0.04
+      : 0.42 - (index % 4) * 0.04;
+  return readableColor(
+    HSLColor.fromAHSL(1, hue, sat, light).toColor(),
+    [p.bg, p.surface, p.accentSoft],
+    p,
+  );
+}
+
+/// [color], digelapkan (tema terang) atau diterangkan (gelap) seperlunya
+/// sampai terbaca sebagai teks di atas semua [grounds].
+Color readableColor(Color color, List<Color> grounds, Palette p) {
   bool readable(Color c) => grounds.every((g) {
     final a = c.computeLuminance(), b = g.computeLuminance();
     return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05) >= 4.6;
   });
+  final hsl = HSLColor.fromColor(color);
+  var light = hsl.lightness;
   while (true) {
-    final c = HSLColor.fromAHSL(1, hue, sat, light).toColor();
+    final c = hsl.withLightness(light).toColor();
     if (readable(c) || light <= 0.05 || light >= 0.95) return c;
     light += p.isDark ? 0.02 : -0.02;
   }
@@ -61,6 +77,17 @@ const _fontSize = 11.5;
 
 TextStyle _mono(Color color) =>
     TextStyle(color: color, fontFamily: 'Menlo', fontSize: _fontSize);
+
+const _strut = StrutStyle(
+  fontFamily: 'Menlo',
+  fontSize: _fontSize,
+  height: 1.5,
+  forceStrutHeight: true,
+);
+
+TextStyle _bodyStyle(LogLine l, Palette p) => _mono(
+  l.isMarker ? p.textMuted : p.textPrimary,
+).copyWith(fontStyle: l.isMarker ? FontStyle.italic : null);
 
 /// Ukuran satu huruf dan satu baris.
 class _Metrics {
@@ -123,6 +150,34 @@ class _Layout {
   int get hashCode => Object.hash(label, clock, columns, offset, wrap);
 }
 
+/// Render object sliver yang sedang terpasang.
+class _SliverRef {
+  RenderSliverMultiBoxAdaptor? sliver;
+}
+
+/// Satu baris di [_Laid]; [top] dan [bottom] dari titik nol, ke bawah positif.
+typedef _LaidRow = ({int index, double top, double bottom});
+
+/// Baris yang tertata di frame terakhir. Letaknya dihitung dari titik nol,
+/// jadi tetap benar walau sudah digulir sejak itu.
+class _Laid {
+  _Laid(this.lines, this.split, this.gap, this.height, this.rows);
+  final List<LogLine> lines;
+  final int split;
+  final double gap;
+  final double height;
+  final List<_LaidRow> rows;
+}
+
+class _Controller extends ScrollController {
+  _Controller() : super(keepScrollOffset: false);
+
+  /// Gulir awal, diketahui sesaat sebelum viewport-nya dibuat.
+  double start = 0;
+  @override
+  double get initialScrollOffset => start;
+}
+
 class LogList extends StatefulWidget {
   const LogList({super.key, required this.item});
 
@@ -135,10 +190,7 @@ class LogList extends StatefulWidget {
 class LogListState extends State<LogList> {
   LogDockItem get _item => widget.item;
 
-  late final _v = ScrollController(
-    initialScrollOffset: _item.following ? 0 : _item.scrollOffset,
-    keepScrollOffset: false,
-  );
+  final _v = _Controller();
   final _h = ScrollController(keepScrollOffset: false);
   late final _changes = Listenable.merge([_item, _item.visible]);
   static const _center = ValueKey('kube.log.center');
@@ -146,6 +198,30 @@ class LogListState extends State<LogList> {
   _Metrics? _metrics;
   TextScaler? _scaler;
   late int _moves = _item.moves;
+  TextStyle _inherited = const TextStyle();
+
+  /// [LogDockItem.target] belum ditampilkan.
+  late bool _placing = !_item.following && _item.target != null;
+
+  final _older = _SliverRef(), _newer = _SliverRef();
+
+  /// Susunan yang dibangun terakhir, dan yang tertata di frame terakhir.
+  _Laid? _built;
+  _Laid? _laid;
+
+  /// Naik setiap titik nol dipindah: sliver-nya dibuat baru. SliverList yang
+  /// anaknya berpindah indeks memakai letak lama mereka lalu mengoreksi
+  /// gulirannya sendiri, sehingga yang dibaca bergeser.
+  int _zero = 0;
+  bool _noting = false;
+
+  /// Baris yang seluruhnya di bawah layar.
+  final _below = ValueNotifier(0);
+
+  /// Tinggi baris terbungkus untuk [_rowsFor], menurut seq.
+  final _heights = <int, double>{};
+  double _textWidth = 0;
+  double _height = 0;
 
   /// Baris yang sudah dibangun untuk [_rowsFor]; instans yang sama dipakai
   /// ulang, jadi baris lama tidak dibangun lagi tiap baris baru datang.
@@ -173,15 +249,37 @@ class LogListState extends State<LogList> {
     _changes.removeListener(_onItem);
     _v.dispose();
     _h.dispose();
+    _below.dispose();
     super.dispose();
+  }
+
+  @override
+  void deactivate() {
+    // Tab dock lain ditampilkan: ingat barisnya, bukan gulirannya.
+    if (!_item.following && !_placing) {
+      final rows = _visible();
+      final at = rows.where((r) => r.top >= 0).firstOrNull ?? rows.firstOrNull;
+      if (at != null) {
+        _item.target = (seq: _laid!.lines[at.index].seq, top: at.top);
+      }
+    }
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _placing = !_item.following && _item.target != null;
   }
 
   void _onItem() {
     if (_moves != _item.moves) {
       _moves = _item.moves;
+      _placing = !_item.following && _item.target != null;
       if (_v.hasClients) {
         _jumping = true;
-        _v.jumpTo(0);
+        // Menghentikan guliran yang masih meluncur juga.
+        _v.jumpTo(_placing ? _v.offset : 0);
         _jumping = false;
       }
     }
@@ -226,7 +324,7 @@ class LogListState extends State<LogList> {
     if (m.axis != Axis.vertical || _jumping) return false;
     final edge = (_metrics?.row ?? 18) / 2;
     if (n is ScrollUpdateNotification) {
-      _item.scrollOffset = m.pixels;
+      _noteLaid();
       if (_item.following) {
         if (m.pixels > 1) _item.stopFollowing();
         _atEnd = false;
@@ -245,24 +343,179 @@ class LogListState extends State<LogList> {
     return false;
   }
 
-  /// Banyak baris sampai titik nol. Bila yang lama sudah hampir habis
-  /// terbuang, titik nol dipindah ke baris yang lebih baru supaya daftar
-  /// tetap terisi.
-  int _split(List<LogLine> lines, double rowHeight) {
-    if (_item.following) return lines.length;
-    final at = _item.indexOfSeq(_item.anchor + 1);
-    final split = at < 0 ? lines.length : at;
-    if (split >= lines.length || split > _rowsPerView) return split;
-    final next = math.min(lines.length, split + _rowsPerView * 3);
-    _item.moveAnchor(lines[next - 1].seq);
-    if (_v.hasClients && _v.position.hasPixels) {
+  // --- Posisi baca -----------------------------------------------------------
+
+  /// Catat letak baris setelah frame ini ditata.
+  void _noteLaid() {
+    if (_noting) return;
+    _noting = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _noting = false;
+      final b = _built;
+      if (!mounted || b == null || !_v.hasClients) return;
+      final rows = <_LaidRow>[];
+      void read(_SliverRef ref, _LaidRow Function(int i, double at, double h) of) {
+        final s = ref.sliver;
+        if (s == null || !s.attached) return;
+        for (var c = s.firstChild; c != null; c = s.childAfter(c)) {
+          final d = c.parentData! as SliverMultiBoxAdaptorParentData;
+          if (!d.keptAlive) rows.add(of(d.index!, d.layoutOffset!, c.size.height));
+        }
+      }
+
+      read(_older, (i, at, h) => (
+        index: b.split - 1 - i,
+        top: -b.gap - at - h,
+        bottom: -b.gap - at,
+      ));
+      read(_newer, (i, at, h) => (index: b.split + i, top: at, bottom: at + h));
+      rows.sort((a, b) => a.index.compareTo(b.index));
+      _laid = _Laid(b.lines, b.split, b.gap, b.height, rows);
+      final last = _visible().lastOrNull;
+      _below.value = last == null ? 0 : b.lines.length - 1 - last.index;
+      // Panjang daftar terbungkus hanya perkiraan sampai ujungnya ditata:
+      // jangan biarkan ruang kosong di atas baris tertua.
       final p = _v.position;
-      // Yang dibaca sendiri sudah terbuang: ke baris tertua yang tersisa.
-      final top = math.max(0.0, next * rowHeight - p.viewportDimension);
-      p.correctPixels(math.min(p.pixels + (next - split) * rowHeight, top));
-      _item.scrollOffset = p.pixels;
+      final edge = p.pixels.clamp(p.minScrollExtent, p.maxScrollExtent);
+      if ((p.pixels - edge).abs() > 0.5) {
+        _jumping = true;
+        p.jumpTo(edge);
+        _jumping = false;
+        _noteLaid();
+      }
+    });
+  }
+
+  /// Baris yang terlihat, dengan letak dari atas daftar.
+  List<_LaidRow> _visible() {
+    final l = _laid;
+    if (l == null || !_v.hasClients || !_v.position.hasPixels) return const [];
+    final zero = l.height + _v.position.pixels;
+    return [
+      for (final r in l.rows)
+        if (r.bottom + zero > 0.5 && r.top + zero < l.height - 0.5)
+          (index: r.index, top: r.top + zero, bottom: r.bottom + zero),
+    ];
+  }
+
+  /// Titik nol sekarang di bawah baris [anchor], [v] di bawah dasar layar.
+  void _moveZero(int anchor, double v) {
+    if (anchor != _item.anchor) _zero++;
+    _item.moveAnchor(anchor);
+    _v.hasClients && _v.position.hasPixels
+        ? _v.position.correctPixels(v)
+        : _v.start = v;
+  }
+
+  double _heightOf(LogLine l) {
+    if (!_item.settings.wrap) return _metrics!.row;
+    return _heights[l.seq] ??= () {
+      final p = _painter(l)..layout(maxWidth: _textWidth);
+      final h = math.max(_metrics!.row, p.height);
+      p.dispose();
+      return h;
+    }();
+  }
+
+  /// Sama dengan teks di [LogRow].
+  TextPainter _painter(LogLine l) => TextPainter(
+    text: TextSpan(
+      text: LogDockItem.textOf(l),
+      style: _inherited.merge(_bodyStyle(l, AppTheme.current)),
+    ),
+    textDirection: TextDirection.ltr,
+    textScaler: _scaler!,
+    strutStyle: _strut,
+  );
+
+  /// Tata ulang supaya atas baris ke-[i] berada [top] dari atas daftar, tanpa
+  /// ruang kosong di kedua ujung. Hasilnya banyak baris sampai titik nol.
+  int _place(List<LogLine> lines, int i, double top) {
+    var above = 0.0;
+    for (var k = i - 1; k >= 0 && above < top; k--) {
+      above += _heightOf(lines[k]);
     }
-    return next;
+    final room = _height - math.min(top, above);
+    var sum = 0.0, k = i;
+    do {
+      sum += _heightOf(lines[k++]);
+    } while (k < lines.length && sum < room);
+    _zero++;
+    _moveZero(lines[k - 1].seq, math.max(0, sum - room));
+    return k;
+  }
+
+  /// Banyak baris sampai titik nol. [relaid]: ukuran atau tata letaknya
+  /// berubah sejak frame terakhir.
+  int _split(List<LogLine> lines, {required bool relaid}) {
+    if (_item.following) return lines.length;
+    int find(int seq) {
+      final at = _item.indexOfSeq(seq);
+      return at >= 0 && lines[at].seq == seq ? at : -1;
+    }
+
+    final target = _item.target;
+    if (_placing && target != null) {
+      _placing = false;
+      final at = _item.indexOfSeq(target.seq);
+      return at < 0
+          ? _place(lines, lines.length - 1, 0)
+          : _place(lines, at, target.top ?? _height * 0.3);
+    }
+    final next = _item.indexOfSeq(_item.anchor + 1);
+    final split = next < 0 ? lines.length : next;
+    final old = _laid;
+    if (old == null || (!relaid && identical(old.lines, lines))) return split;
+    final rows = _visible();
+    if (rows.isEmpty) {
+      return split > _rowsPerView || split == lines.length
+          ? split
+          : _place(lines, split, 0);
+    }
+
+    if (relaid) {
+      // Yang dibaca: baris utuh pertama, atau yang memenuhi layar.
+      final alive = rows.where((r) => find(old.lines[r.index].seq) >= 0);
+      final r =
+          alive
+              .where((r) => r.top >= 0 && r.top < old.height / 2)
+              .firstOrNull ??
+          alive.firstOrNull;
+      if (r != null) {
+        final at = find(old.lines[r.index].seq);
+        return _place(
+          lines,
+          at,
+          r.top >= 0
+              ? r.top
+              // Bagian yang sama dari baris itu, walau tingginya berubah.
+              : r.top / (r.bottom - r.top) * _heightOf(lines[at]),
+        );
+      }
+    }
+
+    final first = find(old.lines[rows.first.index].seq);
+    final last = find(old.lines[rows.last.index].seq);
+    final whole =
+        first >= 0 && last - first == rows.last.index - rows.first.index;
+    if (whole && old.gap == 0) {
+      // Titik nol masih di tempatnya, dengan cukup baris di atasnya.
+      if (split > _rowsPerView &&
+          first - split == rows.first.index - old.split) {
+        return split;
+      }
+      if (rows.last.bottom >= _height - 0.5) {
+        _moveZero(lines[last].seq, math.max(0, rows.last.bottom - _height));
+        return last + 1;
+      }
+    }
+    for (final r in rows) {
+      final at = find(old.lines[r.index].seq);
+      if (at >= 0) return _place(lines, at, r.top);
+    }
+    // Semua yang dibaca sudah terbuang: baris tertua sesudahnya.
+    final at = _item.indexOfSeq(old.lines[rows.first.index].seq);
+    return _place(lines, at < 0 ? lines.length - 1 : at, 0);
   }
 
   // --- Tampilan --------------------------------------------------------------
@@ -290,7 +543,7 @@ class LogListState extends State<LogList> {
     final kb = HardwareKeyboard.instance;
     _item.focusNode.requestFocus();
     // Baris yang dipilih tidak boleh lari dari bawah kursor.
-    if (_v.hasClients && _v.position.maxScrollExtent > 0) {
+    if (_v.hasClients && _v.position.maxScrollExtent > 1) {
       _item.stopFollowing();
     }
     _item.select(
@@ -303,6 +556,11 @@ class LogListState extends State<LogList> {
   @override
   Widget build(BuildContext context) {
     Theme.of(context);
+    final inherited = DefaultTextStyle.of(context).style;
+    if (inherited != _inherited) {
+      _inherited = inherited;
+      _rowsFor = null;
+    }
     final scaler = MediaQuery.textScalerOf(context);
     if (_metrics == null || scaler != _scaler) {
       _scaler = scaler;
@@ -343,16 +601,29 @@ class LogListState extends State<LogList> {
       char: m.char,
       row: m.row,
     );
-    if (layout != _rowsFor || _rows.length > 1000) {
-      _rowsFor = layout;
-      _rows.clear();
-    }
-
     final bar = hidden > 0 ? 10.0 : 0.0;
     final height = math.max(0.0, c.maxHeight - bar);
+    final textWidth = math.max(0.0, c.maxWidth - fixed);
+    final relaid =
+        height != _height || textWidth != _textWidth || layout != _rowsFor;
+    if (layout != _rowsFor || textWidth != _textWidth || _rows.length > 1000) {
+      _rowsFor = layout;
+      _rows.clear();
+      _heights.clear();
+    }
+    _height = height;
+    _textWidth = textWidth;
     _rowsPerView = math.max(1, (height / m.row).ceil());
-    final split = _split(lines, m.row);
+    final split = _split(lines, relaid: relaid);
     final newer = lines.length - split;
+    // Sedikit baris: mulai dari atas, bukan menempel di bawah.
+    var gap = 0.0;
+    if (newer == 0 && lines.length < _rowsPerView) {
+      gap = lines.fold(height, (rest, l) => rest - _heightOf(l));
+      gap = math.max(0, gap);
+    }
+    _built = _Laid(lines, split, gap, height, const []);
+    _noteLaid();
 
     final list = CustomScrollView(
       controller: _v,
@@ -360,25 +631,23 @@ class LogListState extends State<LogList> {
       center: _center,
       physics: const ClampingScrollPhysics(),
       slivers: [
-        _sliver(newer, wrap, m.row, (i) => _row(lines[split + i], layout),
-            (at) => at - split),
-        if (newer == 0 && split < _rowsPerView)
-          // Sedikit baris: mulai dari atas, bukan menempel di bawah.
-          SliverToBoxAdapter(
-            key: _center,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(minHeight: height),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [for (final l in lines) _row(l, layout)],
-              ),
-            ),
-          )
-        else
-          _sliver(split, wrap, m.row,
-              (i) => _row(lines[split - 1 - i], layout),
-              (at) => split - 1 - at,
-              key: _center),
+        _sliver(
+          _newer,
+          newer,
+          wrap,
+          m.row,
+          (i) => _row(lines[split + i], layout),
+          (at) => at - split,
+        ),
+        SliverToBoxAdapter(key: _center, child: SizedBox(height: gap)),
+        _sliver(
+          _older,
+          split,
+          wrap,
+          m.row,
+          (i) => _row(lines[split - 1 - i], layout),
+          (at) => split - 1 - at,
+        ),
       ],
     );
 
@@ -402,7 +671,7 @@ class LogListState extends State<LogList> {
                   child: _bar(
                     controller: _v,
                     axis: Axis.vertical,
-                    visible: lines.length >= _rowsPerView,
+                    visible: gap == 0,
                     child: ScrollConfiguration(
                       behavior: ScrollConfiguration.of(
                         context,
@@ -422,20 +691,25 @@ class LogListState extends State<LogList> {
           Positioned(
             right: 18,
             bottom: 10 + bar,
-            child: _Latest(count: newer, onTap: _item.follow),
+            child: ValueListenableBuilder(
+              valueListenable: _below,
+              builder: (_, below, _) =>
+                  _Latest(count: below, onTap: _item.follow),
+            ),
           ),
       ],
     );
   }
 
   Widget _sliver(
+    _SliverRef ref,
     int count,
     bool wrap,
     double rowHeight,
     Widget Function(int) row,
-    int Function(int at) indexOf, {
-    Key? key,
-  }) {
+    int Function(int at) indexOf,
+  ) {
+    final key = ValueKey((identical(ref, _older), _zero));
     final delegate = SliverChildBuilderDelegate(
       (_, i) => row(i),
       childCount: count,
@@ -451,8 +725,8 @@ class LogListState extends State<LogList> {
       },
     );
     return wrap
-        ? _WrappedRows(key: key, delegate: delegate)
-        : _FixedRows(key: key, delegate: delegate, itemExtent: rowHeight);
+        ? _WrappedRows(ref, key: key, delegate: delegate)
+        : _FixedRows(ref, key: key, delegate: delegate, itemExtent: rowHeight);
   }
 
   Widget _bar({
@@ -478,11 +752,18 @@ class LogListState extends State<LogList> {
 // layar yang berubah, sehingga panjang gulirnya tertinggal. Keduanya di sini
 // selalu ditata ulang saat daftarnya berganti.
 class _FixedRows extends SliverFixedExtentList {
-  const _FixedRows({
+  const _FixedRows(
+    this.ref, {
     super.key,
     required super.delegate,
     required super.itemExtent,
   });
+
+  final _SliverRef ref;
+
+  @override
+  RenderSliverFixedExtentList createRenderObject(BuildContext context) =>
+      ref.sliver = super.createRenderObject(context);
 
   @override
   void updateRenderObject(
@@ -490,16 +771,24 @@ class _FixedRows extends SliverFixedExtentList {
     RenderSliverFixedExtentList renderObject,
   ) {
     super.updateRenderObject(context, renderObject);
+    ref.sliver = renderObject;
     renderObject.markNeedsLayout();
   }
 }
 
 class _WrappedRows extends SliverList {
-  const _WrappedRows({super.key, required super.delegate});
+  const _WrappedRows(this.ref, {super.key, required super.delegate});
+
+  final _SliverRef ref;
+
+  @override
+  RenderSliverList createRenderObject(BuildContext context) =>
+      ref.sliver = super.createRenderObject(context);
 
   @override
   void updateRenderObject(BuildContext context, RenderSliverList renderObject) {
     super.updateRenderObject(context, renderObject);
+    ref.sliver = renderObject;
     renderObject.markNeedsLayout();
   }
 }
@@ -603,24 +892,16 @@ class LogRow extends StatelessWidget {
     final l = _layout;
     final p = l.palette;
     final color = logSourceColor(line.source.colorIndex, p);
-    final strut = StrutStyle(
-      fontFamily: 'Menlo',
-      fontSize: _fontSize,
-      height: 1.5,
-      forceStrutHeight: true,
-    );
     Text one(String s, TextStyle style) => Text(
       s,
       maxLines: 1,
       softWrap: false,
       overflow: TextOverflow.clip,
-      strutStyle: strut,
+      strutStyle: _strut,
       style: style,
     );
     final text = LogDockItem.textOf(line);
-    final body = _mono(
-      line.isMarker ? p.textMuted : p.textPrimary,
-    ).copyWith(fontStyle: line.isMarker ? FontStyle.italic : null);
+    final body = _bodyStyle(line, p);
     final row = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -639,7 +920,7 @@ class LogRow extends StatelessWidget {
         const SizedBox(width: _gap),
         Expanded(
           child: l.wrap
-              ? Text(text, strutStyle: strut, style: body)
+              ? Text(text, strutStyle: _strut, style: body)
               : one(_slice(text), body),
         ),
         const SizedBox(width: _right),
@@ -690,7 +971,7 @@ class _Latest extends StatelessWidget {
             Icon(Icons.arrow_downward_rounded, size: 13, color: AppTheme.accent),
             const SizedBox(width: 5),
             Text(
-              count == 0 ? 'Ke terbaru' : 'Ke terbaru · ${logCount(count)} baris di bawah',
+              count == 0 ? 'Ke terbaru' : 'Ke terbaru · ${logCount(count)} baris di bawah layar',
               style: TextStyle(
                 color: AppTheme.textPrimary,
                 fontSize: 12,

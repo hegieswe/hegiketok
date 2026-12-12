@@ -11,6 +11,7 @@ import 'package:nexus_term/src/features/kube/cluster_dock.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/log_dock_item.dart';
 import 'package:nexus_term/src/features/kube/log_list.dart';
+import 'package:nexus_term/src/features/kube/log_sources_panel.dart';
 import 'package:nexus_term/src/features/kube/log_view.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
@@ -447,7 +448,7 @@ void main() {
     await pumpUntil(tester, () => i.lines.length == 260, reason: 'baris baru');
     expect(tester.getTopLeft(find.text('baris $row')).dy, y);
     expect(find.text('baris 259'), findsNothing);
-    expect(find.textContaining('60 baris di bawah'), findsOneWidget);
+    expect(find.textContaining('baris di bawah layar'), findsOneWidget);
 
     // Batas penyangga membuang yang tertua, di luar layar.
     i.log.buffer.maxLines = 130;
@@ -501,6 +502,309 @@ void main() {
     write(150, 180, tail: ' ${'kata ' * 60}');
     await pumpUntil(tester, () => i.lines.length == 180);
     expect(tester.getTopLeft(find.byKey(key)).dy, y);
+    await finish(tester);
+  });
+
+  // --- Posisi baca, tinggi baris berbeda-beda ---------------------------------
+
+  /// Baris yang terlihat: (seq, letak atasnya di dalam daftar).
+  List<(int, double)> seen(WidgetTester tester) {
+    final box = tester.getRect(find.byType(LogList));
+    return [
+      for (final e in find.byType(LogRow).evaluate())
+        if (tester.getRect(find.byWidget(e.widget)) case final r
+            when r.bottom > box.top + 0.5 && r.top < box.bottom - 0.5)
+          ((e.widget as LogRow).line.seq, r.top - box.top),
+    ]..sort((a, b) => a.$2.compareTo(b.$2));
+  }
+
+  /// Langsung ke penyangga: yang dibuang dan kapan sepenuhnya di tangan tes.
+  void feed(LogDockItem i, int from, int to, String Function(int) text) {
+    for (var n = from; n < to; n++) {
+      i.log.buffer.add(
+        LogLine(source: i.log.sources.first, text: text(n), wide: false),
+      );
+    }
+    i.refresh();
+  }
+
+  /// 1 sampai 8 baris layar per baris log.
+  String mixed(int n) => '$n ${'kata ' * ((n * 37) % 97 * 3 + 1)}';
+
+  Future<LogDockItem> pumpMixed(WidgetTester tester, {bool wrap = true}) async {
+    await startApi(tester);
+    final i = await pumpLog(tester, settings: LogSettings(wrap: wrap));
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    await pumpReal(tester, 5);
+    i.log.buffer.maxLines = 200;
+    feed(i, 0, 200, mixed);
+    await tester.pump();
+    return i;
+  }
+
+  Future<void> wheelBy(WidgetTester tester, double dy) async {
+    final p = TestPointer(1, PointerDeviceKind.mouse)
+      ..hover(tester.getCenter(find.byType(LogList)));
+    await tester.sendEventToBinding(p.scroll(Offset(0, dy)));
+    await tester.pump();
+    await tester.pump();
+  }
+
+  for (final wrap in [true, false]) {
+    testWidgets('tinggi campuran (${wrap ? 'dibungkus' : 'tidak'}): baris lama '
+        'dibuang berkali-kali, yang dibaca tetap di tempat', (tester) async {
+      final i = await pumpMixed(tester, wrap: wrap);
+      i.stopFollowing();
+      await wheelBy(tester, -9000);
+      feed(i, 200, 330, mixed);
+      await tester.pump();
+      // Ke bawah melewati titik berhentinya, tanpa sampai ujung.
+      await wheelBy(tester, wrap ? 12000 : 2000);
+      var n = 330, rounds = 0;
+      while (seen(tester).first.$1 - i.lines.first.seq > 3) {
+        final before = seen(tester);
+        final drop = math.min(
+          [1, 17, 40][rounds % 3],
+          before.first.$1 - i.lines.first.seq,
+        );
+        feed(i, n, n += drop, mixed);
+        await tester.pump();
+        await tester.pump();
+        expect(seen(tester), before, reason: 'putaran $rounds, buang $drop');
+        rounds++;
+        if (rounds % 2 == 0) await wheelBy(tester, 90);
+      }
+      expect(rounds, greaterThan(3));
+      expect(i.following, isFalse);
+
+      // Yang dibaca ikut terbuang: mulai dari baris tertua yang tersisa.
+      feed(i, n, n + 60, mixed);
+      await tester.pump();
+      await tester.pump();
+      expect(seen(tester).first, (i.lines.first.seq, 0.0));
+      await wheelBy(tester, -500); // sudah di ujung atas
+      expect(seen(tester).first, (i.lines.first.seq, 0.0));
+      expect(tester.takeException(), isNull);
+      await finish(tester);
+    });
+  }
+
+  testWidgets('dibungkus: lebar berubah (jendela, panel sumber), baris yang '
+      'dibaca tetap terlihat', (tester) async {
+    final i = await pumpMixed(tester);
+    i.stopFollowing();
+    await wheelBy(tester, -6000);
+    for (final change in <Future<void> Function()>[
+      () => tapKey(tester, 'kube.log.sources'),
+      () async => tester.view.physicalSize = const Size(700, 400),
+      () => tapKey(tester, 'kube.log.sources'),
+      () async => tester.view.physicalSize = const Size(1200, 520),
+    ]) {
+      final read = seen(tester)
+          .firstWhere((e) => e.$2 >= 0, orElse: () => seen(tester).first);
+      await change();
+      await tester.pump();
+      await tester.pump();
+      expect(seen(tester).map((e) => e.$1), contains(read.$1));
+      expect(i.following, isFalse);
+    }
+    // Satu baris lebih tinggi dari layar: tetap baris itu.
+    i.filter.text = 'tidak ada';
+    i.filter.text = '';
+    feed(i, 200, 210, (n) => '$n ${'kata ' * 2500}');
+    await tester.pump();
+    await wheelBy(tester, -900);
+    final tall = seen(tester).first.$1;
+    tester.view.physicalSize = const Size(760, 520);
+    await tester.pump();
+    await tester.pump();
+    expect(seen(tester).map((e) => e.$1), contains(tall));
+    await finish(tester);
+  });
+
+  testWidgets('dibungkus, mengikuti: baris terbaru selalu utuh di dasar', (
+    tester,
+  ) async {
+    final i = await pumpMixed(tester);
+    for (var n = 200, k = 0; k < 40; n += 1 + k % 9, k++) {
+      feed(i, n, n + 1 + k % 9, mixed);
+      await tester.pump();
+      final last = find.byKey(ValueKey(i.lines.last.seq));
+      expect(tester.getRect(last).bottom,
+          moreOrLessEquals(tester.getRect(find.byType(LogList)).bottom));
+      expect(i.following, isTrue);
+    }
+    await finish(tester);
+  });
+
+  testWidgets('urutan acak: yang dibaca tidak bergeser selama masih ada, dan '
+      'tidak pernah ada ruang kosong', (tester) async {
+    final i = await pumpMixed(tester);
+    i.stopFollowing();
+    final r = math.Random(17);
+    var n = 200, kept = 0, lost = 0;
+    await wheelBy(tester, -3000);
+    for (var step = 0; step < 250; step++) {
+      final why = 'langkah $step';
+      switch (r.nextInt(6)) {
+        case 0 || 1:
+          await wheelBy(tester, (r.nextDouble() - 0.5) * 2500);
+        case 2:
+          tester.view.physicalSize = Size(
+            620 + r.nextInt(500).toDouble(),
+            300 + r.nextInt(250).toDouble(),
+          );
+          await tester.pump();
+        case 3:
+          // Masih meluncur saat baris baru datang.
+          await tester.fling(
+            find.byType(LogList),
+            Offset(0, r.nextBool() ? 60 : -60),
+            900,
+          );
+          await tester.pump(const Duration(milliseconds: 30));
+          feed(i, n, n += 3, mixed);
+          await tester.pump(const Duration(milliseconds: 30));
+          await tester.pumpAndSettle();
+        default:
+          if (i.following) break;
+          final before = seen(tester);
+          final oldest = i.lines.first.seq;
+          feed(i, n, n += r.nextInt(r.nextInt(8) == 0 ? 150 : 12), mixed);
+          await tester.pump();
+          final alive = before.first.$1 >= i.lines.first.seq;
+          if (alive) {
+            final now = seen(tester);
+            expect(now.map((e) => e.$1), before.map((e) => e.$1), reason: why);
+            for (final (k, e) in now.indexed) {
+              expect(e.$2, moreOrLessEquals(before[k].$2, epsilon: 0.01),
+                  reason: why);
+            }
+            if (i.lines.first.seq > oldest) kept++;
+          } else {
+            lost++;
+          }
+      }
+      await tester.pump();
+      final rows = seen(tester);
+      final box = tester.getRect(find.byType(LogList));
+      final last = find.byKey(ValueKey(rows.last.$1));
+      expect(rows.first.$2, lessThan(0.6), reason: '$why: kosong di atas');
+      expect(tester.getRect(last).bottom, greaterThan(box.bottom - 12),
+          reason: '$why: kosong di bawah');
+      expect(tester.takeException(), isNull, reason: why);
+      if (i.following && r.nextInt(3) == 0) {
+        await wheelBy(tester, -1500 - r.nextDouble() * 6000);
+      }
+    }
+    expect(kept, greaterThan(5));
+    expect(lost, greaterThan(3));
+    await finish(tester);
+  });
+
+  testWidgets('tab dock lain lalu kembali: tetap di baris yang dibaca', (
+    tester,
+  ) async {
+    final i = await pumpMixed(tester);
+    i.stopFollowing();
+    await wheelBy(tester, -5000);
+    final before = seen(tester).firstWhere((e) => e.$2 >= 0);
+    final other = LogDockItem(
+      lone!,
+      type: FakeKubeApi.pods,
+      object: fakePod(logs, 'web-1-b', uid: 'pod-b', ns: 'default'),
+    );
+    loneDock!.open(other);
+    await pumpReal(tester, 3);
+    for (var n = 200; n < 230; n++) {
+      i.log.buffer.add(
+        LogLine(source: i.log.sources.first, text: mixed(n), wide: false),
+      );
+    }
+    loneDock!.active = i;
+    await tester.pump();
+    await tester.pump();
+    final after = seen(tester).firstWhere((e) => e.$1 == before.$1);
+    expect(after.$2, moreOrLessEquals(before.$2, epsilon: 0.5));
+    await finish(tester);
+  });
+
+  testWidgets('"Ke terbaru" menyebut baris yang benar-benar di bawah layar', (
+    tester,
+  ) async {
+    final i = await pumpMixed(tester);
+    i.stopFollowing();
+    for (final dy in [-3000.0, -900.0, 700.0]) {
+      await wheelBy(tester, dy);
+      final below = i.lines.last.seq - seen(tester).last.$1;
+      expect(below, greaterThan(0));
+      expect(find.text('Ke terbaru · $below baris di bawah layar'),
+          findsOneWidget);
+    }
+    await finish(tester);
+  });
+
+  // --- Fokus -----------------------------------------------------------------
+
+  testWidgets('Esc keluar dari dock walau tabelnya tidak ada (Ringkasan)', (
+    tester,
+  ) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi');
+    await pumpTab(tester);
+    await openDetailLog(tester, 'web-1-a');
+    await tester.tap(find.byKey(const Key('kube.detail.close')));
+    await pumpReal(tester, 2);
+    await tester.tap(find.byKey(const Key('kube.nav.overview')));
+    await pumpReal(tester, 5);
+    item().focusNode.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(tab!.dock.hasFocus, isFalse);
+    // Permintaan fokus yang tertunda tidak boleh merebut fokus nanti.
+    item().focusNode.requestFocus();
+    await nav(tester, '/pods', 'web-1-a');
+    expect(tab!.dock.hasFocus, isTrue);
+    await finish(tester);
+  });
+
+  testWidgets('Esc keluar dari dock walau tabelnya tertutup detail: Esc '
+      'berikutnya menutup detail', (tester) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi');
+    await pumpTab(tester, width: 800, height: 520);
+    await openDetailLog(tester, 'web-1-a');
+    await tester.pump();
+    expect(tab!.dock.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(tab!.dock.hasFocus, isFalse);
+    expect(find.byKey(const Key('kube.detail')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpReal(tester, 2);
+    expect(find.byKey(const Key('kube.detail')), findsNothing);
+    await finish(tester);
+  });
+
+  testWidgets('klik di bilah alat memindahkan fokus ke dock: Esc berikutnya '
+      'tidak menutup detail', (tester) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi');
+    await pumpTab(tester);
+    await openDetailLog(tester, 'web-1-a');
+    await tester.pump();
+    for (final key in ['kube.log.wrap', 'kube.dock.maximize']) {
+      await tester.tap(cell('web-1-a'));
+      await pumpReal(tester, 2);
+      expect(tab!.dock.hasFocus, isFalse);
+      await tester.tap(find.byKey(Key(key)), kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(tab!.dock.hasFocus, isTrue, reason: key);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(find.byKey(const Key('kube.detail')), findsOneWidget);
+    }
     await finish(tester);
   });
 
@@ -609,8 +913,14 @@ void main() {
     expect(texts(), hasLength(2));
     await tapKey(tester, 'kube.log.only.web-1-b/app');
     expect(texts(), ['dari b']);
+    // Pod yang dibuat sesudahnya bukan "ini".
+    logs.write('web-1-d', 'dari d');
+    put('web-1-d', uid: 'pod-d');
+    await pumpUntil(tester, () => i.counts.value.total == 3, reason: 'pod baru');
+    await tester.pump();
+    expect(texts(), ['dari b']);
     await tapKey(tester, 'kube.log.showAll');
-    expect(texts(), hasLength(2));
+    expect(texts(), hasLength(3));
     await finish(tester);
   });
 
@@ -786,6 +1096,66 @@ void main() {
     expect(copied.last.split('\n').last, 'web-1-b  lain');
     await tester.pump(const Duration(seconds: 3));
     await finish(tester);
+  });
+
+  testWidgets('salin: baris terpilih yang sudah dibuang disebut jumlahnya', (
+    tester,
+  ) async {
+    await startApi(tester);
+    write(0, 6);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.lines.length == 6);
+    await tester.tap(find.text('baris 0'));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.tap(find.text('baris 3'));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    Future<void> copy() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await pumpReal(tester, 5);
+    }
+
+    i.log.buffer.maxLines = 3;
+    i.refresh();
+    await tester.pump();
+    expect(find.textContaining('3 terpilih sudah dibuang'), findsOneWidget);
+    await copy();
+    expect(copied, ['baris 3']);
+    expect(
+      find.text('1 baris disalin. 3 baris terpilih lain sudah dibuang dari '
+          'penyangga.'),
+      findsOneWidget,
+    );
+    i.log.buffer.maxLines = 1;
+    i.refresh();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 1));
+    await copy();
+    await pumpUntil(
+      tester,
+      () => find.textContaining('Tidak ada yang disalin').evaluate().isNotEmpty,
+      reason: 'pesan',
+    );
+    expect(copied, hasLength(1));
+    expect(find.textContaining('Tidak ada yang disalin'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await finish(tester);
+  });
+
+  test('teks keadaan sumber terbaca di kedua tema', () {
+    double contrast(Color a, Color b) {
+      final x = a.computeLuminance(), y = b.computeLuminance();
+      return (math.max(x, y) + 0.05) / (math.min(x, y) + 0.05);
+    }
+
+    for (final p in [Palette.dark, Palette.light]) {
+      for (final s in LogSourceState.values) {
+        expect(contrast(logStateColor(s, p), p.surface),
+            greaterThanOrEqualTo(4.5), reason: '$s gelap=${p.isDark}');
+      }
+    }
   });
 
   // --- Diingat ---------------------------------------------------------------
