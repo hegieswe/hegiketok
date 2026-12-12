@@ -181,7 +181,8 @@ Future<void> confirmCloseDockItem(
 /// lanjutkan; tanpa bertanya bila tidak ada yang perlu ditanyakan.
 ///
 /// [where]: yang benar-benar diakhiri tindakan itu. [note]: keterangan
-/// tambahan, bila pertanyaannya jadi tampil.
+/// tambahan, bila pertanyaannya jadi tampil. [warning] menggantikan
+/// [DockItem.closeWarning] bila tindakannya bukan menutup item itu.
 Future<bool> confirmEndDockItems(
   BuildContext context,
   DockController dock, {
@@ -190,6 +191,7 @@ Future<bool> confirmEndDockItems(
   List<DockItem>? items,
   bool Function(DockItem item)? where,
   String? note,
+  String Function(DockItem item)? warning,
 }) async {
   final live = [
     for (final i in items ?? dock.items)
@@ -235,7 +237,7 @@ Future<bool> confirmEndDockItems(
               ],
               // Beberapa shell cukup satu penjelasan.
               for (final (n, w) in {
-                for (final i in live) i.closeWarning,
+                for (final i in live) warning?.call(i) ?? i.closeWarning,
               }.indexed) ...[
                 if (n > 0) const SizedBox(height: 8),
                 Text(w, style: muted()),

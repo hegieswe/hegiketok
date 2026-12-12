@@ -28,6 +28,8 @@ class PaletteCommand {
     required this.run,
     this.shortcut,
     this.keywords = '',
+    this.disabledReason,
+    this.forCluster = false,
   });
 
   final IconData icon;
@@ -39,6 +41,14 @@ class PaletteCommand {
 
   /// Kata tambahan yang ikut dicocokkan saat mencari (sinonim).
   final String keywords;
+
+  /// Alasan perintah ini tidak bisa dijalankan sekarang; tetap tampil,
+  /// nonaktif, supaya alasannya terbaca. null = bisa.
+  final String? disabledReason;
+
+  /// Menyebut nama cluster: ditaruh di bawah baris cluster, supaya mengetik
+  /// nama cluster lalu Enter tetap membuka cluster-nya.
+  final bool forCluster;
 }
 
 /// Aturan pencocokan palet (lihat [matchesAllTokens]).
@@ -130,7 +140,7 @@ class _Entry {
   String get section => host != null
       ? 'HOST'
       : command != null
-      ? 'AKSI'
+      ? (command!.forCluster ? 'TERMINAL KUBECTL' : 'AKSI')
       : 'CLUSTER KUBERNETES';
 }
 
@@ -238,6 +248,12 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   /// kursor atau tombol Enter.
   List<_Entry> _entries(List<SshHost> hosts, List<_Cluster> clusters) {
     final q = _q.trim();
+    Iterable<_Entry> commands({required bool forCluster}) => [
+      for (final c in widget.commands)
+        if (c.forCluster == forCluster &&
+            paletteMatches('${c.label} ${c.keywords}', q))
+          _Entry.command(c),
+    ];
     return [
       for (final h in hosts)
         if (paletteMatches(
@@ -245,8 +261,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
           q,
         ))
           _Entry.host(h),
-      for (final c in widget.commands)
-        if (paletteMatches('${c.label} ${c.keywords}', q)) _Entry.command(c),
+      ...commands(forCluster: false),
       if (widget.onOpenCluster != null &&
           !_loadClusters &&
           paletteMatches(
@@ -257,11 +272,13 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
         _Entry.showClusters,
       for (final c in clusters)
         if (paletteMatches(c.haystack, q)) _Entry.cluster(c),
+      ...commands(forCluster: true),
     ];
   }
 
   void _run(_Entry entry) {
     if (identical(entry, _Entry.showClusters)) return _showClusters();
+    if (entry.command?.disabledReason != null) return;
     Navigator.of(context).pop();
     final host = entry.host;
     if (host != null) {
@@ -310,7 +327,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     final e = entries[i];
     final row = e.cluster?.stale ?? false
         ? 68.0
-        : e.command == null
+        : e.command == null || e.command!.disabledReason != null
         ? 51.0
         : 44.0;
     return (row + (_startsSection(entries, i) ? 26.0 : 0.0)) * scale;
@@ -566,8 +583,10 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     final host = entry.host;
     final command = entry.command;
     final cluster = entry.cluster;
+    final disabled = command?.disabledReason != null;
     final subtitle =
         host?.subtitle ??
+        command?.disabledReason ??
         (cluster == null ? null : '${cluster.file}  ·  ${cluster.server}');
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
@@ -577,7 +596,9 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
         onHover: (_) {
           if (_selected != index) setState(() => _selected = index);
         },
-        cursor: SystemMouseCursors.click,
+        cursor: disabled
+            ? SystemMouseCursors.forbidden
+            : SystemMouseCursors.click,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () => _run(entry),
@@ -598,9 +619,11 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                     width: 28,
                     height: 28,
                     child: Icon(
-                      command!.icon,
+                      disabled ? Icons.lock_outline_rounded : command!.icon,
                       size: 17,
-                      color: selected ? AppTheme.accent : AppTheme.textMuted,
+                      color: disabled
+                          ? AppTheme.textFaint
+                          : selected ? AppTheme.accent : AppTheme.textMuted,
                     ),
                   ),
                 const SizedBox(width: 11),
@@ -613,7 +636,9 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                         host?.label ?? cluster?.label ?? command!.label,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: AppTheme.textPrimary,
+                          color: disabled
+                              ? AppTheme.textFaint
+                              : AppTheme.textPrimary,
                           fontSize: 13.5,
                           fontWeight: selected
                               ? FontWeight.w600

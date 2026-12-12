@@ -19,6 +19,7 @@ import 'dart:io' show ServerSocket, Socket;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart' show ShellView;
+import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
@@ -41,6 +42,7 @@ import '../support/app_harness.dart';
 import '../support/demo_panels.dart';
 import '../support/demo_sessions.dart';
 import '../support/fake_kube_api.dart';
+import '../support/fake_kubectl_terminal.dart';
 import '../support/fake_pod_logs.dart';
 import '../support/kube_view_fixtures.dart';
 import '../support/silent_ssh.dart';
@@ -1197,6 +1199,127 @@ void main() {
   }
 
   Finder fwd(String key) => find.byKey(Key('kube.forward.$key'));
+
+  // ── Terminal kubectl ───────────────────────────────────────────────────
+  for (final (size, width, height) in [
+    ('', 1280.0, 800.0),
+    ('-min', 800.0, 520.0),
+  ]) {
+    for (final prod in [false, true]) {
+      scene('kube terminal kubectl${prod ? ' produksi' : ''}$size',
+          (tester, theme) async {
+        final lab = KubectlLab();
+        final name = prod ? 'acme-prod' : 'dev-cluster';
+        final base = 'kube-kubectl${prod ? '-prod' : ''}$size';
+        final api = await labApi(tester);
+        late ClusterTab tab;
+        await tester.runAsync(() async => tab = ClusterTab(
+            await lab.sessionFor(api, name: name, namespace: 'team-a')));
+        Future<void> snap(String what) async {
+          await pumpReal(tester, 25);
+          await shoot(tester, '$base-$what-$theme');
+        }
+
+        await pumpApp(tester,
+            theme: theme,
+            settle: false,
+            width: width,
+            height: height,
+            prefs: {
+              _kubeKey('${lab.root.path}/config', name):
+                  '{"protection":"${prod ? 'production' : 'careful'}"}',
+            },
+            overrides: [
+              ..._kubeOverrides(const KubeconfigLoad()),
+              kubectlHostProvider.overrideWithValue(lab.host),
+            ],
+            tabs: [InitialWorkspaceTab(tab)]);
+        final button = find.byKey(const Key('kube.kubectl'));
+        await pumpUntil(tester, () => button.evaluate().isNotEmpty);
+        await snap('button');
+        if (!prod) {
+          await tester.tap(find.text('Ringkasan'));
+          await snap('overview');
+        }
+        await tester.tap(button);
+        if (prod) {
+          await snap('confirm');
+          await tester.tap(find.byKey(const Key('kube.access.confirm')));
+        }
+        await pumpUntil(tester, () => lab.ptys.isNotEmpty, reason: 'shell');
+        await snap('starting');
+        final item = tab.dock.active! as KubectlTerminalItem;
+        lab.ptys.first.prompt('~ % ');
+        await snap('guaranteed');
+        await tester.tap(find.byKey(const Key('kube.kubectl.info')));
+        await snap('info');
+        await tester.tap(find.text('Tutup').last);
+        await pumpReal(tester, 20);
+        item.shell!.terminal.textInput('kubectl get pods --watch\r');
+        lab.ptys.first.out('kubectl get pods --watch\r\n'
+            'NAME    READY   STATUS    RESTARTS   AGE\r\n'
+            'api-0   1/1     Running   0          3h\r\n');
+        await snap('running');
+        final readOnly = ProviderScope.containerOf(
+                tester.element(find.byType(WorkspaceScreen)))
+            .read(globalReadOnlyProvider.notifier);
+        await tester.runAsync(() => readOnly.set(true));
+        await snap('locked');
+        if (!prod) {
+          await pressChord(tester, LogicalKeyboardKey.keyK);
+          await pumpReal(tester, 20);
+          await tester.enterText(
+              find.byKey(const Key('palette.search')), 'terminal');
+          await snap('palette');
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await pumpReal(tester, 20);
+        }
+        await tester.runAsync(() => readOnly.set(false));
+        lab.ptys.first
+          ..out('\r\n')
+          ..report('changed')
+          ..out('~ % ');
+        await snap('changed');
+        lab.kubectl.deleteSync();
+        lab.beforePty = () => throw StateError('contoh');
+        await tester.tap(find.byKey(const Key('kube.kubectl.new')));
+        if (prod) {
+          await pumpReal(tester, 25);
+          await tester.tap(find.byKey(const Key('kube.access.confirm')));
+        }
+        await pumpUntil(
+            tester, () => find.text('Buka lagi').evaluate().isNotEmpty,
+            reason: 'gagal');
+        await snap('failed');
+        lab.beforePty = null;
+        await tester.tap(find.byKey(const Key('kube.kubectl.new')));
+        if (prod) {
+          await pumpReal(tester, 25);
+          await tester.tap(find.byKey(const Key('kube.access.confirm')));
+        }
+        await pumpUntil(tester, () => lab.ptys.length == 2, reason: 'shell 2');
+        lab.ptys.last.prompt('~ % ');
+        await snap('missing');
+        // Server lain di kubeconfig: terminal lama tidak berlaku lagi.
+        await tester.runAsync(() async {
+          lab.writeConfig({
+            name: api.url.replace(host: 'localhost'),
+          }, namespace: 'team-a');
+          unawaited(tab.session.connectTo(await lab.context(name)));
+        });
+        await snap('stale');
+        await tester.pumpWidget(const SizedBox());
+        await pumpUntil(
+            tester,
+            () =>
+                !KubectlTerminalItem.anyLive(tab.session) &&
+                api.openConnections == 0,
+            reason: 'tertutup');
+        await tester.runAsync(api.close);
+        lab.dispose();
+      });
+    }
+  }
 
   Future<void> forwardDialog(WidgetTester tester) async {
     await tester.tap(find.byKey(const Key('kube.detail.forward')));

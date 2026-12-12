@@ -29,6 +29,7 @@ class ClusterOverview extends StatefulWidget {
     this.namespaces = const {},
     this.controller,
     this.scope,
+    this.action,
     this.onOpen,
   });
 
@@ -44,6 +45,9 @@ class ClusterOverview extends StatefulWidget {
 
   /// Pemilih namespace di bilah atas.
   final Widget? scope;
+
+  /// Tombol di samping [scope].
+  final Widget? action;
 
   /// Buka objek (pod, node, atau objek sebuah event).
   final ValueChanged<RelatedRef>? onOpen;
@@ -221,10 +225,20 @@ class _ClusterOverviewState extends State<ClusterOverview>
                 const SizedBox(width: 10),
                 ConstrainedBox(
                   constraints: BoxConstraints(
-                    maxWidth: math.max(80, math.min(220, c.maxWidth - 150)),
+                    maxWidth: math.max(
+                      80,
+                      math.min(
+                        220,
+                        c.maxWidth - (widget.action == null ? 150 : 250),
+                      ),
+                    ),
                   ),
                   child: widget.scope,
                 ),
+              ],
+              if (widget.action case final action?) ...[
+                const SizedBox(width: 10),
+                action,
               ],
               const SizedBox(width: 6),
               refresh,

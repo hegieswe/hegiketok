@@ -17,6 +17,7 @@ import 'cluster_view.dart';
 import 'exec_launcher.dart';
 import 'forward_launcher.dart';
 import 'forward_view.dart' show ActiveForwards;
+import 'kubectl_terminal.dart';
 import 'log_launcher.dart';
 
 /// Tab workspace untuk satu konteks Kubernetes. Menyambung saat dibuat (yaitu
@@ -67,6 +68,13 @@ class ClusterTab implements WorkspaceTab {
     dock: dock,
     manager: forwards,
     openUrl: (url) async => _container?.read(externalOpenerProvider)(url),
+  );
+
+  late final kubectl = KubectlLauncher(
+    session: session,
+    access: access,
+    dock: dock,
+    host: () => _container!.read(kubectlHostProvider),
   );
 
   /// Port-forward yang belum berhenti, untuk bilah tab.
@@ -133,6 +141,7 @@ class ClusterTab implements WorkspaceTab {
           logs: logs,
           shells: shells,
           forwards: forwarding,
+          kubectl: kubectl,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
         ),
@@ -148,11 +157,22 @@ class ClusterTab implements WorkspaceTab {
     forwarding.dispose();
     logs.dispose();
     shells.dispose();
+    kubectl.dispose();
     dock.dispose(); // isinya memakai sesi
     _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
     session.removeListener(access.refresh);
     access.dispose();
     _unbind();
-    session.dispose();
+    // Shell, berkas konteks, dan terowongan kubectl berhenti lebih dulu; yang
+    // macet tidak menahan sesi selamanya.
+    if (KubectlTerminalItem.anyLive(session)) {
+      unawaited(
+        KubectlTerminalItem.closeAll(
+          session: session,
+        ).whenComplete(session.dispose),
+      );
+    } else {
+      session.dispose();
+    }
   }
 }

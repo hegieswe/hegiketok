@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -32,6 +33,7 @@ import '../kube/forward_view.dart' show ForwardDockItem;
 import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
 import '../kube/global_read_only.dart';
+import '../kube/kubectl_terminal.dart';
 import '../kube/resource_summary.dart' show kubeToast;
 import '../kube/stale_cluster_dialog.dart';
 import '../server_info/server_info_tab.dart';
@@ -85,6 +87,7 @@ class WorkspaceScreen extends ConsumerStatefulWidget {
 
 class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
+  late final AppLifecycleListener _lifecycle;
   final List<WorkspaceTab> _tabs = [];
   int _active = 0;
   bool _showSidebar = true;
@@ -189,6 +192,15 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // tertelan terminal.
     FocusManager.instance.addEarlyKeyEventHandler(_onEarlyKey);
 
+    // App ditutup: tab tidak di-dispose, padahal shell terminal kubectl dan
+    // berkas sementaranya harus ikut hilang.
+    _lifecycle = AppLifecycleListener(
+      onExitRequested: () async {
+        await KubectlTerminalItem.closeAll();
+        return AppExitResponse.exit;
+      },
+    );
+
     // Cek pembaruan senyap (maks. sekali sehari; bisa dimatikan di Settings).
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) maybeAutoCheckForUpdate(context, ref);
@@ -204,6 +216,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   @override
   void dispose() {
     FocusManager.instance.removeEarlyKeyEventHandler(_onEarlyKey);
+    _lifecycle.dispose();
     for (final t in _tabs) {
       t.dispose();
     }
@@ -408,7 +421,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       tab.dock,
       title: 'Sambungkan ulang "${tab.title}"?',
       action: 'Sambungkan ulang',
-      where: (i) => !(kept && i is ForwardDockItem),
+      where: (i) =>
+          !(kept && (i is ForwardDockItem || i is KubectlTerminalItem)),
+      // Terminal kubectl tidak ditutup, hanya tidak bisa dipakai lagi.
+      warning: (i) => i is KubectlTerminalItem ? i.leaveWarning : i.closeWarning,
       note: kept && tab.activeForwards.value > 0
           ? 'Port-forward tetap terbuka; hanya koneksi yang sedang berjalan di '
                 'dalamnya yang terputus.'
@@ -463,6 +479,14 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
         return connectSsh(await _credentialsFor(host), attempt: attempt);
       },
     );
+  }
+
+  /// Tampilkan [tab], lalu buka terminal kubectl di sana.
+  void _openKubectl(ClusterTab tab) {
+    final index = _tabs.indexOf(tab);
+    if (index < 0) return;
+    _select(index);
+    unawaited(tab.kubectl.open(context));
   }
 
   /// Ubah mode hanya-baca global; lihat [changeGlobalReadOnly].
@@ -685,6 +709,15 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
             run: _toggleSidebar,
           ),
         ],
+        for (final t in _tabs.whereType<ClusterTab>())
+          PaletteCommand(
+            icon: Icons.laptop_mac_rounded,
+            label: 'Terminal kubectl: ${t.title}',
+            keywords: 'kubernetes k8s helm shell ${t.kubectl.namespace}',
+            disabledReason: t.kubectl.denied,
+            forCluster: true,
+            run: () => _openKubectl(t),
+          ),
         PaletteCommand(
           icon: Icons.code_rounded,
           label: 'Snippets',
