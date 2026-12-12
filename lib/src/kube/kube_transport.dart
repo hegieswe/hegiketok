@@ -4,9 +4,9 @@
 //
 // Semua jalur berakhir di `HttpClient.connectionFactory`: dialer membuka
 // socket TCP mentah (langsung, lewat proxy, atau lewat kanal SSH), lalu TLS
-// dipasang di atasnya dengan `SecureSocket.secure(host: verifyHost)`. Karena
-// itu sertifikat selalu diverifikasi terhadap nama API server yang asli —
-// bukan 127.0.0.1 milik jembatan loopback.
+// dipasang di atasnya lewat `secureBridged(host: verifyHost)`. Karena itu
+// sertifikat selalu diverifikasi terhadap nama API server yang asli — bukan
+// 127.0.0.1 milik jembatan loopback.
 //
 // Tidak ada sertifikat, kunci, token, atau sandi proxy yang ditulis ke log
 // maupun ke pesan galat.
@@ -123,20 +123,21 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
   return (host, port) async {
     Socket s;
     try {
-      s = proxy.scheme == 'https'
-          // `timeout` SecureSocket.connect hanya membatasi TCP; jabat tangan
-          // TLS yang macet dibatasi oleh _deadline.
-          ? await _deadline<Socket>(
-              SecureSocket.connect(proxy.host, proxy.port, timeout: timeout),
-              timeout,
-              (stale) => stale.destroy(),
-              () => KubeTransportException(
-                'Proxy $where tidak menyelesaikan jabat tangan TLS dalam '
-                '${timeout.inSeconds} detik.',
-                kind: KubeTransportErrorKind.unreachable,
-              ),
-            )
-          : await Socket.connect(proxy.host, proxy.port, timeout: timeout);
+      s = enableKeepAlive(
+        await Socket.connect(proxy.host, proxy.port, timeout: timeout),
+      );
+      if (proxy.scheme == 'https') {
+        s = await secureBridged(
+          s,
+          host: proxy.host,
+          timeout: timeout,
+          onTimeout: () => KubeTransportException(
+            'Proxy $where tidak menyelesaikan jabat tangan TLS dalam '
+            '${timeout.inSeconds} detik.',
+            kind: KubeTransportErrorKind.unreachable,
+          ),
+        );
+      }
     } on HandshakeException {
       throw KubeTransportException(
         'Sertifikat TLS proxy $where tidak bisa diverifikasi.',
@@ -149,7 +150,7 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
         kind: KubeTransportErrorKind.unreachable,
       );
     }
-    enableKeepAlive(s);
+    ConnectScope.current?.own(s.destroy);
     try {
       return await _deadline(
         _connectHandshake(s, creds, host, port, where),
@@ -245,7 +246,15 @@ RawDialer forwardDialer(
     return loopbackBridge(
       input: ch.stream,
       output: ch.sink,
-      closeRemote: () => ch.close().then((_) {}, onError: (_) {}),
+      // Bukan `close()`: itu hanya menutup arah kirim, jadi server yang diam
+      // tetap memegang kanal dan soketnya di bastion.
+      closeRemote: () {
+        try {
+          ch.destroy();
+        } catch (_) {
+          // Sambungan SSH-nya sendiri sudah putus.
+        }
+      },
     );
   };
 }
@@ -427,6 +436,7 @@ class KubeTransport {
     required this.cluster,
     required this.dial,
     KubeCredential? credential,
+    this.handshakeTimeout = kDialTimeout,
   }) : _credential = credential {
     _httpClient = _newClient(_buildContext(credential));
   }
@@ -439,6 +449,9 @@ class KubeTransport {
 
   /// Pembuka koneksi TCP mentah (langsung, proxy, atau terowongan SSH).
   final RawDialer dial;
+
+  /// Batas waktu tegas jabat tangan TLS dengan API server.
+  final Duration handshakeTimeout;
   late HttpClient _httpClient;
 
   /// HttpClient yang berlaku. Bisa berganti lewat [useCredential] (sertifikat
@@ -573,22 +586,34 @@ class KubeTransport {
   ) async {
     final secure = uri.scheme == 'https';
     final name = uri.host == cluster.server.host ? verifyHost : uri.host;
-    Socket? raw;
-    var cancelled = false;
+    final scope = ConnectScope();
+    // Permintaan yang meminta koneksi ini ikut membatalkannya bila waktunya
+    // habis sebelum tersambung.
+    ConnectScope.current?.own(scope.cancel);
 
     Future<Socket> open() async {
-      final s = raw = await dial(uri.host, uri.port);
-      if (cancelled) {
-        s.destroy();
-        throw const SocketException('Koneksi dibatalkan.');
-      }
-      if (!secure) return s;
+      final raw = await dial(uri.host, uri.port);
+      scope.own(() {
+        raw.destroy();
+        BridgeLink.of(raw)?.cut();
+      });
+      if (scope.cancelled) throw const SocketException('Koneksi dibatalkan.');
+      if (!secure) return raw;
       X509Certificate? rejected;
       try {
-        return await SecureSocket.secure(
-          s,
+        return await secureBridged(
+          raw,
           host: name,
           context: context,
+          timeout: handshakeTimeout,
+          onTimeout: () => KubeTransportException(
+            'API server $name menerima koneksi, tetapi tidak menyelesaikan '
+            'jabat tangan TLS dalam ${handshakeTimeout.inSeconds} detik.',
+            hint:
+                'Servernya mungkin kelebihan beban, atau ada firewall atau '
+                'load balancer yang menahan koneksinya.',
+            kind: KubeTransportErrorKind.unreachable,
+          ),
           onBadCertificate: (cert) {
             if (cluster.insecureSkipTlsVerify) return true;
             rejected = cert; // hanya untuk menjelaskan penolakannya
@@ -596,7 +621,6 @@ class KubeTransport {
           },
         );
       } on HandshakeException {
-        s.destroy();
         final cert = rejected;
         final reason = cert == null
             ? null
@@ -607,21 +631,28 @@ class KubeTransport {
               );
         if (reason != null) throw reason;
         rethrow;
-      } catch (_) {
-        s.destroy();
-        rethrow;
       }
     }
 
+    final opened = scope.run(open).then((s) {
+      if (scope.cancelled) {
+        s.destroy();
+        throw const SocketException('Koneksi dibatalkan.');
+      }
+      scope.finish();
+      return s;
+    });
     // HttpClient baru memasang pendengar pada future ini setelah beberapa
     // langkah async; dialer yang gagal sangat cepat (mis. kanal SSH ditolak
     // seketika) akan tercatat sebagai galat tak tertangani. `ignore()` hanya
     // menandainya tertangani — HttpClient tetap menerima galatnya.
-    final socket = open()..ignore();
-    return ConnectionTask.fromSocket(socket, () {
-      cancelled = true;
-      raw?.destroy();
-    });
+    final socket = Future.any([
+      opened,
+      scope.whenCancelled.then<Socket>(
+        (_) => throw const SocketException('Koneksi dibatalkan.'),
+      ),
+    ])..ignore();
+    return ConnectionTask.fromSocket(socket, scope.cancel);
   }
 
   void close() {

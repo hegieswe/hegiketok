@@ -50,6 +50,7 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
       );
     }
     enableKeepAlive(s);
+    ConnectScope.current?.own(s.destroy);
     try {
       final f = _handshake(s, creds, host, port, where);
       return await f.timeout(

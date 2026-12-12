@@ -814,6 +814,45 @@ void main() {
   });
 
   group('loopbackBridge', () {
+    test('klien dibuang: sisa datanya diteruskan, seberang yang macet '
+        'diputus', () async {
+      final input = StreamController<List<int>>();
+      // Seberang yang masih membaca: semuanya sampai.
+      final got = <int>[];
+      final reading = StreamController<List<int>>()
+        ..stream.listen(got.addAll);
+      var closed = false;
+      var client = await loopbackBridge(
+        input: input.stream,
+        output: reading.sink,
+        closeRemote: () => closed = true,
+      );
+      client.add(List.filled(100000, 7));
+      await client.flush();
+      client.destroy();
+      BridgeLink.of(client)!.clientGone();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(closed, isTrue);
+      expect(got, hasLength(100000));
+
+      // Seberang yang berhenti membaca.
+      final stuckInput = StreamController<List<int>>();
+      final stuck = StreamController<List<int>>();
+      stuck.stream.listen((_) {}).pause();
+      closed = false;
+      client = await loopbackBridge(
+        input: stuckInput.stream,
+        output: stuck.sink,
+        closeRemote: () => closed = true,
+      );
+      client.add(Uint8List(8 << 20));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      client.destroy();
+      BridgeLink.of(client)!.clientGone();
+      await Future<void>.delayed(const Duration(seconds: 3));
+      expect(closed, isTrue);
+    });
+
     test('peer harus cocok alamat + port sumber (4-tuple penuh)', () {
       final lo = InternetAddress.loopbackIPv4;
       final other = InternetAddress('127.0.0.2');
