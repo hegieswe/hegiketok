@@ -348,9 +348,13 @@ _hegiketok_home() {
     fi
   done
 }
+# Hanya jenis yang kita pasang: teks biasa yang diekspor, boleh dikunci atau
+# terikat ke daftar (typeset -T). Daftar terbaca sama di sini, tetapi tidak
+# sampai ke kubectl; pemformat (typeset -L) menyembunyikan sisa nilainya.
 _hegiketok_ours() {
   [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ && "${KUBERC-}" == off && -z @@REDIRECTED@@ \
-    && "${(t)KUBECONFIG}" == *export* && "${(t)KUBERC}" == *export* ]]
+    && "${(t)KUBECONFIG}" == scalar(|-readonly)(|-tied)-export \
+    && "${(t)KUBERC}" == scalar(|-readonly)(|-tied)-export ]]
 }
 _hegiketok_set() {
   local n
@@ -616,19 +620,31 @@ _hegiketok_ps0='\e]@@OSC@@;hegiketok;@@NONCE@@;run;$(( _hegiketok_seq += 1 ))\a'
 _hegiketok_head='_hegiketok_s=$? _hegiketok_a=$_; _hegiketok_mute; if _hegiketok_first "$(\builtin trap -p DEBUG)"; then \builtin trap -- "$_hegiketok_trap" DEBUG; fi; _hegiketok_unmute; _hegiketok_status "$_hegiketok_a" && : "$_hegiketok_a"'
 _hegiketok_tail='if _hegiketok_last; then \builtin trap -- "$_hegiketok_trap" DEBUG; fi; _hegiketok_at=1'
 
-# Diekspor? compgen menjawab lewat statusnya, tanpa proses baru.
+# $1 teks biasa yang diekspor? Daftar terbaca sama di sini (unsur pertamanya),
+# tetapi bash tidak mengekspornya; nameref (-n) menunjukkan sifat tujuannya.
+# Sifat lain yang boleh (r, t, i, l, u, c) tidak mengubah yang diterima
+# program: nilainya dibandingkan tersendiri, setiap kali. Tanpa proses baru:
+# sebelum 4.4, compgen menjawab lewat statusnya, dan hanya daftar asosiatif
+# yang tidak punya unsur "0+0" (selain itu indeksnya dihitung: 0).
 _hegiketok_exported() {
   if (( _hegiketok_version >= 404 )); then
-    [[ "${KUBECONFIG@a}" == *x* && "${KUBERC@a}" == *x* ]]
+    local _hk_a
+    if [[ $1 == KUBERC ]]; then _hk_a="${KUBERC@a}"; else _hk_a="${KUBECONFIG@a}"; fi
+    [[ "$_hk_a" == *x* && "$_hk_a" != *[!xrtiluc]* ]] && ! builtin test -R "$1"
   else
-    builtin compgen -e -X '!KUBECONFIG' >/dev/null && builtin compgen -e -X '!KUBERC' >/dev/null
+    builtin compgen -e -X "!$1" >/dev/null && ! builtin compgen -A arrayvar -X "!$1" >/dev/null \
+      && [[ "${KUBECONFIG[0+0]-}" == "${KUBECONFIG-}" && "${KUBERC[0+0]-}" == "${KUBERC-}" ]]
   fi
 }
 _hegiketok_ours() {
   [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ && "${KUBERC-}" == off && -z @@REDIRECTED@@ ]] \
-    && _hegiketok_exported
+    && _hegiketok_exported KUBECONFIG && _hegiketok_exported KUBERC
 }
 _hegiketok_set() {
+  # Tanpa -n, unset menghapus tujuan sebuah nameref, bukan nameref-nya.
+  if (( _hegiketok_version >= 403 )); then
+    builtin unset -n KUBECONFIG KUBERC @@REDIRECTS@@ || return 1
+  fi
   builtin unset -v KUBECONFIG KUBERC @@REDIRECTS@@ || return 1
   builtin export KUBECONFIG=@@KUBECONFIG@@ KUBERC=off || return 1
   _hegiketok_ours
@@ -674,22 +690,22 @@ _hegiketok_restore() {
 # Kata pertama dari perintah polos $1 ke _hegiketok_word; gagal bila memuat
 # pilihan cluster atau apa pun selain kata dan opsi polos.
 _hegiketok_plain() {
-  local IFS=$' \t\n' a first=1 re='[^[:alnum:][:space:]./:=_,@%+\-]'
-  local deny='^--(context|kubeconfig|cluster|server|user|username|password|token|as|as-.*|namespace|all-namespaces|kube-.*|certificate-authority|client-.*|insecure-.*|tls-.*)(=.*)?$'
-  a="${1//\\/}"
-  [[ "$a" =~ $re ]] && return 1
+  local IFS=$' \t\n' _hk_a _hk_first=1 _hk_re='[^[:alnum:][:space:]./:=_,@%+\-]'
+  local _hk_deny='^--(context|kubeconfig|cluster|server|user|username|password|token|as|as-.*|namespace|all-namespaces|kube-.*|certificate-authority|client-.*|insecure-.*|tls-.*)(=.*)?$'
+  _hk_a="${1//\\/}"
+  [[ "$_hk_a" =~ $_hk_re ]] && return 1
   _hegiketok_word=
   # Tanpa karakter glob, jadi pemecahan kata ini aman.
-  for a in $1; do
-    if [[ $first == 1 ]]; then
-      [[ "$a" == command ]] && continue
-      first=0
-      _hegiketok_word="${a#\\}"
+  for _hk_a in $1; do
+    if [[ $_hk_first == 1 ]]; then
+      [[ "$_hk_a" == command ]] && continue
+      _hk_first=0
+      _hegiketok_word="${_hk_a#\\}"
       [[ "$_hegiketok_word" == *[=/\\]* ]] && return 1
       continue
     fi
-    [[ "$a" == *\\* || "$a" =~ $deny ]] && return 1
-    case "$a" in --*|-o*|-v*) ;; -*) return 1 ;; esac
+    [[ "$_hk_a" == *\\* || "$_hk_a" =~ $_hk_deny ]] && return 1
+    case "$_hk_a" in --*|-o*|-v*) ;; -*) return 1 ;; esac
   done
   [[ -n "$_hegiketok_word" ]]
 }
@@ -697,63 +713,63 @@ _hegiketok_alias() {
   if (( _hegiketok_version >= 400 )); then
     _hegiketok_text="${BASH_ALIASES[$1]-}"
   else
-    local d
-    d="$(\builtin alias "$1" 2>/dev/null)"
-    builtin eval "_hegiketok_text=${d#*=}" # dikutip oleh bash sendiri
+    local _hk_d
+    _hk_d="$(\builtin alias "$1" 2>/dev/null)"
+    builtin eval "_hegiketok_text=${_hk_d#*=}" # dikutip oleh bash sendiri
   fi
 }
 _hegiketok_bad() {
-  local n="$1" v seen=' ' lead='^[[:space:]]*command[[:space:]]' nl=$'\n'
-  local open="{ $nl" close="$nl}"
+  local _hk_n="$1" _hk_v _hk_seen=' ' _hk_lead='^[[:space:]]*command[[:space:]]' _hk_nl=$'\n'
+  local _hk_open="{ $_hk_nl" _hk_close="$_hk_nl}"
   while :; do
-    if [[ "$seen" != *" $n "* ]] && builtin alias "$n" >/dev/null 2>&1; then
-      seen="$seen$n "
-      _hegiketok_alias "$n"
-      v="$_hegiketok_text"
-    elif builtin declare -F "$n" >/dev/null 2>&1; then
-      [[ "$seen" == *" $n() "* ]] && return 0
-      seen="$seen$n() "
+    if [[ "$_hk_seen" != *" $_hk_n "* ]] && builtin alias "$_hk_n" >/dev/null 2>&1; then
+      _hk_seen="$_hk_seen$_hk_n "
+      _hegiketok_alias "$_hk_n"
+      _hk_v="$_hegiketok_text"
+    elif builtin declare -F "$_hk_n" >/dev/null 2>&1; then
+      [[ "$_hk_seen" == *" $_hk_n() "* ]] && return 0
+      _hk_seen="$_hk_seen$_hk_n() "
       _hegiketok_func=1
-      v="$(\builtin declare -f "$n")"
-      v="${v#*"$open"}"; v="${v%"$close"}"
-      [[ "$v" == *'"$@"' && "$v" != *$'\n'* ]] || return 0
-      v="${v%\"\$@\"}"
-      if [[ "$v" =~ $lead ]]; then
-        _hegiketok_plain "$v" || return 0
+      _hk_v="$(\builtin declare -f "$_hk_n")"
+      _hk_v="${_hk_v#*"$_hk_open"}"; _hk_v="${_hk_v%"$_hk_close"}"
+      [[ "$_hk_v" == *'"$@"' && "$_hk_v" != *$'\n'* ]] || return 0
+      _hk_v="${_hk_v%\"\$@\"}"
+      if [[ "$_hk_v" =~ $_hk_lead ]]; then
+        _hegiketok_plain "$_hk_v" || return 0
         case "$_hegiketok_word" in kubectl|oc|helm|kubecolor) return 1 ;; esac
         return 0
       fi
     else
-      _hegiketok_nofunc="$_hegiketok_nofunc $n"
-      [[ "$seen" == *" $n "* ]] || _hegiketok_noalias="$_hegiketok_noalias $n"
-      case "$n" in kubectl|oc|helm|kubecolor) return 1 ;; esac
-      [[ "$n" == k && "$1" == k && "$seen" == ' ' ]] && return 1
+      _hegiketok_nofunc="$_hegiketok_nofunc $_hk_n"
+      [[ "$_hk_seen" == *" $_hk_n "* ]] || _hegiketok_noalias="$_hegiketok_noalias $_hk_n"
+      case "$_hk_n" in kubectl|oc|helm|kubecolor) return 1 ;; esac
+      [[ "$_hk_n" == k && "$1" == k && "$_hk_seen" == ' ' ]] && return 1
       return 0
     fi
-    _hegiketok_plain "$v" || return 0
-    n="$_hegiketok_word"
+    _hegiketok_plain "$_hk_v" || return 0
+    _hk_n="$_hegiketok_word"
   done
 }
 _hegiketok_check_path() {
   [[ "$PATH" == "$_hegiketok_path" ]] && return 0
   _hegiketok_path="$PATH"
-  local f b=
-  f="$(\builtin type -P kubectl)"
-  [[ -n "$f" && "$f" != "$_hegiketok_script" ]] || return 0
-  { IFS= LC_ALL=C builtin read -r -n 2 b < "$f"; } 2>/dev/null
-  if [[ "$b" == '#!' ]]; then
-    _hegiketok_script="$f"
-    _hegiketok_note @@NSCRIPT@@" $f"
+  local _hk_f _hk_b=
+  _hk_f="$(\builtin type -P kubectl)"
+  [[ -n "$_hk_f" && "$_hk_f" != "$_hegiketok_script" ]] || return 0
+  { IFS= LC_ALL=C builtin read -r -n 2 _hk_b < "$_hk_f"; } 2>/dev/null
+  if [[ "$_hk_b" == '#!' ]]; then
+    _hegiketok_script="$_hk_f"
+    _hegiketok_note @@NSCRIPT@@" $_hk_f"
   fi
 }
 # Nama alat yang tidak aman, ke _hegiketok_text.
 _hegiketok_tools() {
-  local n bad=
+  local _hk_n _hk_bad=
   _hegiketok_nofunc= _hegiketok_noalias= _hegiketok_func=0
-  for n in kubectl k oc helm; do
-    if _hegiketok_bad "$n"; then bad="$bad $n"; fi
+  for _hk_n in kubectl k oc helm; do
+    if _hegiketok_bad "$_hk_n"; then _hk_bad="$_hk_bad $_hk_n"; fi
   done
-  _hegiketok_text="$bad"
+  _hegiketok_text="$_hk_bad"
 }
 # Di prompt. Fungsi pengguna tidak bisa diperiksa lagi sebelum perintah
 # (lihat _hegiketok_verify), padahal trap DEBUG-nya bisa mengubahnya.
@@ -780,20 +796,20 @@ _hegiketok_enforce() {
   fi
 }
 _hegiketok_arrange() {
-  local nl=$'\n' p
+  local _hk_nl=$'\n' _hk_p
   if (( _hegiketok_version >= 501 )) && [[ -n "${PROMPT_COMMAND+x}" ]] && [[ "${PROMPT_COMMAND@a}" == *a* ]]; then
-    local -a keep
-    keep=()
-    for p in "${PROMPT_COMMAND[@]}"; do
-      [[ -z "$p" || "$p" == "$_hegiketok_head" || "$p" == "$_hegiketok_tail" ]] || keep+=("$p")
+    local -a _hk_keep
+    _hk_keep=()
+    for _hk_p in "${PROMPT_COMMAND[@]}"; do
+      [[ -z "$_hk_p" || "$_hk_p" == "$_hegiketok_head" || "$_hk_p" == "$_hegiketok_tail" ]] || _hk_keep+=("$_hk_p")
     done
-    PROMPT_COMMAND=("$_hegiketok_head" "${keep[@]}" "$_hegiketok_tail")
+    PROMPT_COMMAND=("$_hegiketok_head" "${_hk_keep[@]}" "$_hegiketok_tail")
   else
-    p="${PROMPT_COMMAND-}"
-    if [[ "$p" != "$_hegiketok_head$nl"*"$nl$_hegiketok_tail" ]]; then
-      p="${p//"$_hegiketok_tail"/:}"
-      p="${p//"$_hegiketok_head"/:}"
-      PROMPT_COMMAND="$_hegiketok_head$nl$p$nl$_hegiketok_tail"
+    _hk_p="${PROMPT_COMMAND-}"
+    if [[ "$_hk_p" != "$_hegiketok_head$_hk_nl"*"$_hk_nl$_hegiketok_tail" ]]; then
+      _hk_p="${_hk_p//"$_hegiketok_tail"/:}"
+      _hk_p="${_hk_p//"$_hegiketok_head"/:}"
+      PROMPT_COMMAND="$_hegiketok_head$_hk_nl$_hk_p$_hk_nl$_hegiketok_tail"
     fi
   fi
   # Shell bersarang tidak punya fungsi-fungsi ini.
@@ -810,15 +826,15 @@ _hegiketok_verify() {
   [[ $_hegiketok_state == ok ]] || return 0
   if ! _hegiketok_ours; then _hegiketok_changed @@NCHANGED@@; return 0; fi
   if ! _hegiketok_intact; then _hegiketok_changed @@NCONTEXT@@; return 0; fi
-  local n
-  for n in $_hegiketok_nofunc; do
-    if builtin declare -F "$n" >/dev/null; then _hegiketok_changed @@NLATE@@" $n"; return 0; fi
+  local _hk_n
+  for _hk_n in $_hegiketok_nofunc; do
+    if builtin declare -F "$_hk_n" >/dev/null; then _hegiketok_changed @@NLATE@@" $_hk_n"; return 0; fi
   done
   # Hanya sebelum perintah pertama: sesudahnya bisa alias yang diketik, dan
   # itu diperiksa di prompt berikutnya, sebelum bisa dipakai.
   [[ $1 == first ]] || return 0
-  for n in $_hegiketok_noalias; do
-    if builtin alias "$n" >/dev/null 2>&1; then _hegiketok_changed @@NLATE@@" $n"; return 0; fi
+  for _hk_n in $_hegiketok_noalias; do
+    if builtin alias "$_hk_n" >/dev/null 2>&1; then _hegiketok_changed @@NLATE@@" $_hk_n"; return 0; fi
   done
 }
 # Sesudah trap pengguna, sebelum perintahnya. Tanpa trap pengguna cukup
@@ -826,11 +842,11 @@ _hegiketok_verify() {
 # Argumen: isi PIPESTATUS, lalu $_. bash 3.2 tidak mengembalikan PIPESTATUS
 # sesudah trap; _hegiketok_pipe mengembalikannya (lihat _hegiketok_build).
 _hegiketok_debug() {
-  local s=$? i=0 IFS=$' \t\n'
+  local _hk_s=$? _hk_i=0 IFS=$' \t\n'
   _hegiketok_pipe=0
   while [[ $# -gt 1 ]]; do
-    _hegiketok_pipe="$_hegiketok_pipe,PIPESTATUS[$i]=${1:-0}"
-    i=$(( i + 1 ))
+    _hegiketok_pipe="$_hegiketok_pipe,PIPESTATUS[$_hk_i]=${1:-0}"
+    _hk_i=$(( _hk_i + 1 ))
     shift
   done
   if [[ -z "${COMP_LINE+x}${READLINE_LINE+x}" ]]; then
@@ -845,7 +861,7 @@ _hegiketok_debug() {
     _hegiketok_tty=
   fi
   if [[ -z "$_hegiketok_user" ]]; then return 0; fi
-  return $s
+  return $_hk_s
 }
 _hegiketok_status() { return $_hegiketok_s; }
 # Dengan functrace atau extdebug, trap DEBUG juga berjalan di dalam $( ):
@@ -866,32 +882,32 @@ _hegiketok_unmute() {
 # dan seterusnya di satu baris hanya melewati `case` ini. PIPESTATUS diisi di
 # dalam `case`, karena setiap perintah biasa menimpanya lagi.
 _hegiketok_build() {
-  local nl=$'\n'
-  _hegiketok_trap='case "${_hegiketok_user:+1}$_hegiketok_at ${FUNCNAME-} $BASH_COMMAND" in 0*|*_hegiketok_*) ;; *) '"$_hegiketok_user$nl"'_hegiketok_debug "${PIPESTATUS[@]-}" "$_" && : "$_" && case $(( $_hegiketok_pipe )) in *) ;; esac ;; esac'
+  local _hk_nl=$'\n'
+  _hegiketok_trap='case "${_hegiketok_user:+1}$_hegiketok_at ${FUNCNAME-} $BASH_COMMAND" in 0*|*_hegiketok_*) ;; *) '"$_hegiketok_user$_hk_nl"'_hegiketok_debug "${PIPESTATUS[@]-}" "$_" && : "$_" && case $(( $_hegiketok_pipe )) in *) ;; esac ;; esac'
   _hegiketok_dirty=1
 }
 # $1: keluaran `trap -p DEBUG` di tingkat teratas. Berhasil bila
 # _hegiketok_trap harus dipasang. Isinya tidak pernah dijalankan: hanya tepat
 # satu `trap -- '…' DEBUG` yang diterima, dan kutipnya dibuka di sini.
 _hegiketok_adopt() {
-  local IFS=$' \t\n' q="'" r="'\\''" v="$1" rest
+  local IFS=$' \t\n' _hk_q="'" _hk_r="'\\''" _hk_v="$1" _hk_rest
   _hegiketok_odd=0
-  if [[ -z "$v" ]]; then
+  if [[ -z "$_hk_v" ]]; then
     _hegiketok_user=
     _hegiketok_build
   else
-    rest="${v#trap -- ?}"
-    rest="${rest%??DEBUG}"
-    if [[ "$v" == "trap -- $q$rest$q DEBUG" ]]; then
-      v="$rest"
-      rest=${v//"$r"/}
-      if [[ "$rest" == *"$q"* ]]; then
+    _hk_rest="${_hk_v#trap -- ?}"
+    _hk_rest="${_hk_rest%??DEBUG}"
+    if [[ "$_hk_v" == "trap -- $_hk_q$_hk_rest$_hk_q DEBUG" ]]; then
+      _hk_v="$_hk_rest"
+      _hk_rest=${_hk_v//"$_hk_r"/}
+      if [[ "$_hk_rest" == *"$_hk_q"* ]]; then
         _hegiketok_odd=1
       else
-        v=${v//"$r"/"$q"}
+        _hk_v=${_hk_v//"$_hk_r"/"$_hk_q"}
         # Kosong (trap '' DEBUG) sama dengan _hegiketok_trap yang belum ada.
-        if [[ -z "$v" || "$v" != "$_hegiketok_trap" ]]; then
-          _hegiketok_user="$v"
+        if [[ -z "$_hk_v" || "$_hk_v" != "$_hegiketok_trap" ]]; then
+          _hegiketok_user="$_hk_v"
           _hegiketok_build
         fi
       fi
@@ -906,14 +922,14 @@ _hegiketok_stale() {
   _hegiketok_dirty=0
 }
 _hegiketok_show() {
-  local q="'" r="'\\''"
+  local _hk_q="'" _hk_r="'\\''"
   if [[ -n "$_hegiketok_user" ]]; then
-    builtin printf '%s\n' "trap -- '${_hegiketok_user//$q/$r}' DEBUG"
+    builtin printf '%s\n' "trap -- '${_hegiketok_user//$_hk_q/$_hk_r}' DEBUG"
   fi
 }
 # Pengganti `trap` selama PROMPT_COMMAND; selain DEBUG diteruskan.
 _hegiketok_trapped() {
-  local a cmd=-
+  local _hk_a _hk_cmd=-
   case "${1-}" in
     ''|-p)
       if [[ $# -le 1 && -z "${1+x}" || $# == 1 && "${1-}" == -p ]]; then
@@ -923,54 +939,54 @@ _hegiketok_trapped() {
       fi
       if [[ "$1" == -p ]]; then
         shift
-        for a in "$@"; do
-          case "$a" in [Dd][Ee][Bb][Uu][Gg]) _hegiketok_show ;; *) builtin trap -p "$a" ;; esac
+        for _hk_a in "$@"; do
+          case "$_hk_a" in [Dd][Ee][Bb][Uu][Gg]) _hegiketok_show ;; *) builtin trap -p "$_hk_a" ;; esac
         done
         return
       fi ;;
     -l) builtin trap -l; return ;;
     --) shift ;;
   esac
-  if [[ $# -gt 1 ]]; then cmd="$1"; shift; fi
-  for a in "$@"; do
-    case "$a" in
+  if [[ $# -gt 1 ]]; then _hk_cmd="$1"; shift; fi
+  for _hk_a in "$@"; do
+    case "$_hk_a" in
       [Dd][Ee][Bb][Uu][Gg])
-        _hegiketok_user="$cmd"
-        if [[ "$cmd" == - ]]; then _hegiketok_user=; fi
+        _hegiketok_user="$_hk_cmd"
+        if [[ "$_hk_cmd" == - ]]; then _hegiketok_user=; fi
         _hegiketok_build
         builtin trap -- "$_hegiketok_trap" DEBUG ;;
-      *) builtin trap -- "$cmd" "$a" ;;
+      *) builtin trap -- "$_hk_cmd" "$_hk_a" ;;
     esac
   done
 }
 _hegiketok_begin() {
-  local n all bad= list= glob=0 nl=$'\n' re='(^|[^[:alnum:]])(kubectl|helm|oc)([^[:alnum:]]|$)'
-  local pick='--(context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|[[:space:]]-[ns]'
+  local _hk_n _hk_all _hk_bad= _hk_list= _hk_glob=0 _hk_nl=$'\n' _hk_re='(^|[^[:alnum:]])(kubectl|helm|oc)([^[:alnum:]]|$)'
+  local _hk_pick='--(context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|[[:space:]]-[ns]'
   if ! _hegiketok_intact; then
     if ! _hegiketok_restore; then _hegiketok_changed @@NCONTEXT@@; return 0; fi
     _hegiketok_note @@NRESTORED@@
   fi
   _hegiketok_tools
-  bad="$_hegiketok_text"
-  for n in $bad; do
-    builtin unalias "$n"
-    builtin unset -f "$n"
+  _hk_bad="$_hegiketok_text"
+  for _hk_n in $_hk_bad; do
+    builtin unalias "$_hk_n"
+    builtin unset -f "$_hk_n"
   done 2>/dev/null
   _hegiketok_tools
   if [[ -n "$_hegiketok_text" ]]; then _hegiketok_refuse; fi
-  if [[ -n "$bad" ]]; then bad="${bad# }"; _hegiketok_note @@NREMOVED@@" ${bad// /, }"; fi
+  if [[ -n "$_hk_bad" ]]; then _hk_bad="${_hk_bad# }"; _hegiketok_note @@NREMOVED@@" ${_hk_bad// /, }"; fi
   # Bukan here-string: bash menulisnya ke berkas sementara.
-  all="$(\builtin alias)"
-  if [[ $- != *f* ]]; then glob=1; builtin set -f; fi
-  local IFS="$nl"
-  for n in $all; do
-    [[ "$n" =~ $re && "$n" =~ $pick ]] || continue
-    n="${n#alias }"
-    list="$list ${n%%=*}"
+  _hk_all="$(\builtin alias)"
+  if [[ $- != *f* ]]; then _hk_glob=1; builtin set -f; fi
+  local IFS="$_hk_nl"
+  for _hk_n in $_hk_all; do
+    [[ "$_hk_n" =~ $_hk_re && "$_hk_n" =~ $_hk_pick ]] || continue
+    _hk_n="${_hk_n#alias }"
+    _hk_list="$_hk_list ${_hk_n%%=*}"
   done
   IFS=$' \t\n'
-  if [[ $glob == 1 ]]; then builtin set +f; fi
-  if [[ -n "$list" ]]; then list="${list# }"; _hegiketok_note @@NOTHERS@@" ${list// /, }"; fi
+  if [[ $_hk_glob == 1 ]]; then builtin set +f; fi
+  if [[ -n "$_hk_list" ]]; then _hk_list="${_hk_list# }"; _hegiketok_note @@NOTHERS@@" ${_hk_list// /, }"; fi
   if [[ $_hegiketok_rc == 1 ]]; then _hegiketok_note @@NRC@@; fi
   _hegiketok_state=ok
 }
@@ -1043,14 +1059,21 @@ set -g _hegiketok_path
 set -g _hegiketok_script
 set -g _hegiketok_word
 
-function _hegiketok_ours
+# Dengan -S, di sini dan di semua pemanggilnya, fungsi ini melihat variabel
+# lokal yang dibuat `set -l` di prompt: menutupi yang global, dan tetap ada
+# untuk perintah berikutnya.
+function _hegiketok_ours -S
+    for _hegiketok_n in KUBECONFIG KUBERC @@REDIRECTS@@
+        set -ql $_hegiketok_n; and return 1
+        set -qf $_hegiketok_n; and return 1
+    end
     test "$KUBECONFIG" = @@KUBECONFIG@@ -a "$KUBERC" = off; or return 1
     set -qgx KUBECONFIG; and set -qgx KUBERC; or return 1
-    for n in @@REDIRECTS@@
-        if set -qgx $n
-            test -z "$$n"; or return 1
+    for _hegiketok_n in @@REDIRECTS@@
+        if set -qgx $_hegiketok_n
+            test -z "$$_hegiketok_n"; or return 1
         else
-            set -qUx $n; and return 1
+            set -qUx $_hegiketok_n; and return 1
         end
     end
     return 0
@@ -1064,13 +1087,13 @@ function _hegiketok_mask
         set -qgx $n; or set -gx $n ''
     end
 end
-function _hegiketok_set
+function _hegiketok_set -S
     set -e -g KUBECONFIG
     set -e -g KUBERC
     set -gx --unpath KUBECONFIG @@KUBECONFIG@@
     set -gx KUBERC off
-    for n in @@REDIRECTS@@
-        set -e -g $n
+    for _hegiketok_n in @@REDIRECTS@@
+        set -e -g $_hegiketok_n
     end
     _hegiketok_mask
     _hegiketok_ours
@@ -1162,7 +1185,7 @@ function _hegiketok_check_path
         _hegiketok_note @@NSCRIPT@@ $f
     end
 end
-function _hegiketok_enforce
+function _hegiketok_enforce -S
     test $_hegiketok_state = changed; and return 0
     if _hegiketok_ours
         _hegiketok_mask
@@ -1216,20 +1239,20 @@ function _hegiketok_begin
     set -g _hegiketok_state ok
 end
 # Tepat sesudah perintah pengguna, sebelum hook prompt.
-function _hegiketok_post --on-event fish_postexec
+function _hegiketok_post -S --on-event fish_postexec
     test $_hegiketok_state = ok; or return
     _hegiketok_ours; or _hegiketok_changed @@NCHANGED@@
 end
 # Penangan berjalan menurut urutan didefinisikan. Didefinisikan lagi di
 # setiap prompt, supaya yang ini sesudah semua milik pengguna.
 function _hegiketok_arrange
-    function _hegiketok_pre --on-event fish_preexec
+    function _hegiketok_pre -S --on-event fish_preexec
         _hegiketok_enforce
         _hegiketok_check
         _hegiketok_signal run
     end
 end
-function _hegiketok_prompt --on-event fish_prompt
+function _hegiketok_prompt -S --on-event fish_prompt
     _hegiketok_enforce; or return
     if test $_hegiketok_state = start
         _hegiketok_begin

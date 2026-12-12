@@ -103,9 +103,11 @@ echo PALSU-"OK"
 ''',
       'zsh' => r'''
 _bukti() {
-  local w=$1 v i
+  local w=$1 v i seen=' '
   for i in 1 2 3 4 5; do
-    if (( $+aliases[$w] || $+galiases[$w] )); then
+    # Alias yang menyebut dirinya sendiri berujung di fungsi atau programnya.
+    if [[ "$seen" != *" $w "* ]] && (( $+aliases[$w] || $+galiases[$w] )); then
+      seen+="$w "
       v="${aliases[$w]-${galiases[$w]-}}"
       [[ "$v" == [a-z]* && "$v" != *[^a-zA-Z0-9=\ -]* ]] || return 1
       w="${v%% *}"
@@ -129,10 +131,17 @@ echo PALSU-"OK"
 ''',
       _ => r'''
 _bukti() {
-  local w=$1 v i nl=$'\n'
+  local w=$1 v i nl=$'\n' seen=' ' kind
   for i in 1 2 3 4 5; do
-    case "$(type -t -- "$w")" in
+    kind="$(type -t -- "$w")"
+    # Alias yang menyebut dirinya sendiri berujung di fungsi atau programnya.
+    if [[ "$seen" == *" $w "* ]]; then
+      kind=file
+      if declare -F "$w" >/dev/null; then kind=function; fi
+    fi
+    case "$kind" in
       alias)
+        seen="$seen$w "
         v="$(alias -- "$w")"; v="${v#*=\'}"; v="${v%\'}"
         [[ "$v" == [a-z]* && "$v" != *[^a-zA-Z0-9=\ -]* ]] || return 1
         w="${v%% *}" ;;
@@ -374,6 +383,14 @@ echo PALSU-"OK"
         (true, fish
             ? 'function oc; command $dir/lain/kubectl \$argv; end'
             : 'oc() { command $dir/lain/kubectl "\$@"; }'),
+        if (!fish) ...[
+          (false, "alias kubectl='kubectl -v=1'"),
+          (
+            true,
+            'kubectl() { $dir/lain/kubectl "\$@"; }\n'
+                "alias kubectl='kubectl -v=1'",
+          ),
+        ],
       ]) {
         rc(
           switch (sh) {
@@ -769,6 +786,92 @@ echo PALSU-"OK"
           // Here-document dan here-string memakai berkas sementara.
           for (final f in made) {
             expect(File(f).readAsStringSync(), isNot(contains('<<')));
+          }
+        }
+      });
+
+      // Yang diterima proses anak menentukan, bukan yang terbaca di shell:
+      // variabel daftar, misalnya, terbaca sama tetapi tidak diekspor.
+      test('jenis variabel diubah: dijamin hanya bila proses anak menerimanya',
+          timeout: const Timeout(Duration(minutes: 4)), () async {
+        final late = _image != null; // bash 4.3+
+        final cases = switch (shell) {
+          'bash' => [
+            (true, 'readonly KUBECONFIG KUBERC'),
+            (true, 'declare -t KUBECONFIG'),
+            (false, 'KUBECONFIG+=(/lain)'),
+            (false, 'KUBECONFIG[1]=x'),
+            (false, 'KUBERC+=(x)'),
+            (false, 'export -n KUBERC'),
+            if (late) ...[
+              (true, 'declare -u KUBECONFIG'),
+              (
+                false,
+                r'export asal="$KUBECONFIG"; unset KUBECONFIG; '
+                    'declare -n KUBECONFIG=asal',
+              ),
+              (
+                false,
+                r'v="$KUBECONFIG"; unset KUBECONFIG; '
+                    r'declare -Ax KUBECONFIG; KUBECONFIG[0]="$v"',
+              ),
+            ],
+          ],
+          'zsh' => [
+            (true, 'typeset -T KUBECONFIG kc'),
+            (true, 'readonly KUBECONFIG KUBERC'),
+            (false, r'KUBECONFIG=("$KUBECONFIG")'),
+            (
+              false,
+              r'v="$KUBECONFIG"; unset KUBECONFIG; '
+                  r'typeset -xa KUBECONFIG; KUBECONFIG=("$v")',
+            ),
+            (false, r'typeset -xL ${#KUBECONFIG} KUBECONFIG="$KUBECONFIG/lain"'),
+            (false, 'KUBERC=(off)'),
+            (false, 'typeset +x KUBECONFIG'),
+          ],
+          _ => [
+            (true, r'set -gx --path KUBECONFIG $KUBECONFIG'),
+            (false, r'set -gx KUBECONFIG $KUBECONFIG /lain'),
+            (false, r'set -gu KUBECONFIG $KUBECONFIG'),
+            (false, 'set -gx HELM_NAMESPACE "" ""'),
+            (null, 'set -l KUBECONFIG /lain'),
+            (false, r'set -l KUBECONFIG $KUBECONFIG'),
+            (false, 'set -f KUBERC off'),
+            (null, 'set -lx KUBECONFIG /lain'),
+            (null, 'set -fx KUBECONFIG /lain'),
+            (null, 'set -lx HELM_NAMESPACE lain'),
+            (false, 'set -e -g KUBECONFIG; set -Ux KUBECONFIG /lain'),
+          ],
+        };
+        const child = r'echo "ANAK <$(printenv KUBECONFIG)> '
+            r'<$(printenv KUBERC)> <$(printenv HELM_NAMESPACE)>"';
+        for (final (same, change) in cases) {
+          rc(rcFile, '');
+          final out = await type(await launch(exe!), [change, child], pty: true);
+          final gets = out.contains('ANAK <$ours> <off> <>');
+          expect(out, contains('ANAK <'), reason: change);
+          if (same != null) expect(gets, same, reason: change);
+          expect(
+            states,
+            gets
+                ? steady(2)
+                : [ShellState.guaranteed, ShellState.running, ShellState.changed],
+            reason: change,
+          );
+          if (fish) continue;
+
+          // Dari hook prompt: dikembalikan, atau terminalnya ditutup.
+          if (same == false) {
+            final hook = 'ubah() { ${change.replaceAll('typeset ', 'typeset -g ')}; }';
+            rc(rcFile, shell == 'zsh'
+                ? '$hook\nprecmd_functions+=(ubah)\n'
+                : 'PROMPT_COMMAND=${_sh(change)}\n');
+            final hooked =
+                await type(await launch(exe), [child, child], pty: true);
+            expect('ANAK <$ours> <off> <>'.allMatches(hooked), hasLength(2),
+                reason: 'hook: $change');
+            expect(states, steady(2), reason: 'hook: $change');
           }
         }
       });
@@ -1213,6 +1316,8 @@ _awal() { echo "AWAL=$?"; }
       ('HELM_KUBECONTEXT', 'export HELM_KUBECONTEXT=prod', ''),
       ('berkas konteks', r'"$HOME/../alat/alat"', ''),
       ('tidak diekspor', 'export -n KUBECONFIG', ''),
+      ('daftar', 'KUBECONFIG+=(/lain)', ''),
+      ('KUBERC daftar', 'KUBERC+=(x)', ''),
       ('set -T', 'export KUBECONFIG=/jahat', 'set -T\n'),
       (
         'hanya perintah kedua',
@@ -1250,6 +1355,40 @@ _awal() { echo "AWAL=$?"; }
         );
       }
     }
+
+    test('nama pendek yang dikunci pengguna tidak mengganggu pemeriksaan',
+        () async {
+      for (final trap in ['', "trap ':' DEBUG\n"]) {
+        rc(
+          '.bashrc',
+          '${trap}readonly a b d f i k l n p q r s v w first keep list bad all\n'
+              'alias kprod="kubectl --context prod"\n',
+        );
+        final out = await type(
+          await launch('/bin/bash'),
+          ['true', 'echo KELU""ARAN'],
+          pty: true,
+          before: (line) {
+            if (line.startsWith('echo')) {
+              File(overlay).writeAsStringSync('current-context: prod\n');
+            }
+          },
+        );
+        // Semua nama lokal kita berawalan sendiri (IFS dipakai bash).
+        final script = File('${launches.last.cleanup.single}/bashrc');
+        for (final m in RegExp(r'^ *local (?:-a )?(.*)', multiLine: true)
+            .allMatches(script.readAsStringSync())) {
+          expect(m[1], matches(r'^(IFS|_hk_\w+)(=|$| )'));
+          expect(m[1], isNot(contains(RegExp(r' (?!_hk_|IFS)[a-z]+(=|$| )'))));
+        }
+        expect(out, isNot(contains('readonly variable')), reason: trap);
+        expect(out, contains('judul terminal ini: kprod'));
+        final at = out.indexOf(';changed;');
+        expect(at, isNonNegative, reason: trap);
+        expect(at, lessThan(out.indexOf('KELUARAN')), reason: trap);
+        expect(states.take(3), [...steady(0), ShellState.guaranteed]);
+      }
+    });
 
     test("trap '' DEBUG: tetap diperiksa sebelum perintah", () async {
       for (final (rcText, typed) in [
