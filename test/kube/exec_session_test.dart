@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/exec_session.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
@@ -398,6 +399,44 @@ void main() {
       await _until(() => screen(s).contains('\$'), 'prompt sh');
     });
 
+    test('OSC yang tidak ditutup tidak menyembunyikan keluaran yang terus '
+        'menetes', () async {
+      final (s, ch) = await open();
+      ch.out('\x1b]mulai');
+      final drip = Timer.periodic(
+        const Duration(milliseconds: 400),
+        (_) => ch.out('.'),
+      );
+      addTearDown(drip.cancel);
+      await _until(() => screen(s).contains('mulai..'), 'titik');
+      // Sesudah itu langsung tampil, tidak tertahan lagi.
+      final before = '.'.allMatches(screen(s)).length;
+      await _settle(1000);
+      expect('.'.allMatches(screen(s)).length, greaterThan(before));
+    });
+
+    test('OSC yang datang pelan-pelan tetap utuh; tiap OSC punya batas '
+        'sendiri', () async {
+      final (s, ch) = await open();
+      final got = <String>[];
+      s.terminal.onPrivateOSC = (code, args) => got.add('$code ${args.last}');
+      const part = 'QUJD';
+      ch.out('\x1b]52;c;');
+      // Tiap pesan menutup OSC sebelumnya dan langsung membuka yang baru, jadi
+      // selalu ada yang tertahan, lebih lama dari batas satu OSC.
+      for (var i = 0; i < 3; i++) {
+        for (var n = 0; n < 5; n++) {
+          await _settle(500);
+          ch.out(part);
+        }
+        ch.out('\x07\x1b]52;c;');
+      }
+      ch.out('\x07AKHIR');
+      await _until(() => screen(s).contains('AKHIR'), 'keluaran');
+      expect(got.take(3), List.filled(3, '52 ${part * 5}'));
+      expect(screen(s), isNot(contains(part)));
+    });
+
     test('teks yang tertahan tampil saat shell berakhir', () async {
       final (s, ch) = await open();
       ch
@@ -657,6 +696,24 @@ void main() {
       access.refresh();
       expect(s.inputLocked.value, isTrue);
       expect(reasons, [contains('hanya-baca'), contains('jalur lain')]);
+    });
+
+    test('pendengar alasan yang langsung menutup sesi tidak memakai '
+        'pemberitahu yang sudah dibuang', () async {
+      final (s, ch) = await open();
+      sessions.remove(s);
+      final errors = <String>[];
+      final old = FlutterError.onError;
+      FlutterError.onError = (d) => errors.add('${d.exception}');
+      addTearDown(() => FlutterError.onError = old);
+      var told = 0;
+      s.inputLocked.addListener(() => told++);
+      s.lockReason.addListener(s.dispose);
+      readOnly = true;
+      s.writeInput('rm');
+      await _until(() => ch.closed, 'soket tertutup');
+      expect(errors.where((e) => e.contains('after being disposed')), isEmpty);
+      expect((told, ch.inputs.length), (0, 0));
     });
 
     test(

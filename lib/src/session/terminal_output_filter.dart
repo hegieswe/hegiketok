@@ -45,6 +45,11 @@ class TerminalOutputFilter {
   /// Panjang urutan ini, termasuk yang tidak lagi disimpan di [_held].
   int _length = 0;
 
+  /// Bertambah tiap urutan escape baru: membedakan satu OSC yang lama tidak
+  /// ditutup dari beberapa OSC yang datang berturut-turut.
+  int get sequence => _sequence;
+  int _sequence = 0;
+
   /// Ada OSC yang belum ditutup. Bila keluaran berhenti dalam keadaan ini,
   /// yang tertahan mungkin teks biasa (mis. prompt): panggil [release].
   bool get holdsText =>
@@ -97,6 +102,7 @@ class TerminalOutputFilter {
       ..clear()
       ..writeCharCode(0x1b);
     _length = 1;
+    _sequence++;
     _state = _State.escape;
   }
 
