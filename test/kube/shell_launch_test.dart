@@ -862,8 +862,10 @@ END { print "CEK hidup=" n+0 " berhenti=" t+0 " grup=" k+0 }'
             r'echo "R3 $?"',
             r'sleep 0.1 | false; echo "R4 $? ' '$pipe"',
             r'false; true & wait; echo "R5 $?"',
-            'sleep 5 &',
-            r'kill %1; wait %1 2>/dev/null; x=$?; echo; echo "R6 $x"',
+            // Lewat nomor proses: `wait %1` di bash 5 gagal (127) bila job-nya
+            // sudah mati sebelum `wait`, juga di bash biasa.
+            r'sleep 5 & p=$!',
+            r'kill $p; wait $p 2>/dev/null; x=$?; echo; echo "R6 $x"',
             r'for i in 1 2; do echo "R7 $i"; done | cat',
             'echo a b c >/dev/null',
             r'echo "R8 $_"',
