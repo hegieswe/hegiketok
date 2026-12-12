@@ -34,7 +34,7 @@ final class AccessGrant {
   final Duration _issuedAt;
   bool _used = false;
 
-  /// Pakai izin ini, tepat sebelum membuka akses. Melempar [AccessDenied]
+  /// Pakai izin ini, saat mulai membuka akses. Melempar [AccessDenied]
   /// bila [expected] bukan [action], sudah dipakai, berumur lebih dari 30
   /// detik, sesi sudah pindah server atau jalur, atau aksinya kini ditolak
   /// atau butuh ketik nama.
@@ -51,8 +51,10 @@ final class AccessGrant {
     _used = true;
   }
 
-  /// Setelah [consume]: aksinya masih boleh, untuk mengulang permintaan yang
-  /// sama (mis. sesudah login ulang). Umur izin tidak diperiksa lagi.
+  /// Setelah [consume]: aksinya masih boleh, di server dan jalur yang sama.
+  /// Dipanggil tepat sebelum tiap permintaan dikirim, karena login di
+  /// antaranya bisa lama; umur izin karena itu tidak diperiksa lagi. Ini
+  /// hanya pemeriksaan: izinnya tetap sudah habis terpakai.
   void recheck() {
     if (!_used || (_lease?._revoked ?? false)) {
       throw const AccessDenied(_expired);
