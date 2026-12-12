@@ -592,6 +592,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
         _truncated(
           'Hanya pemakaian ${_count(h.scanned)} node pertama yang dibaca.',
         ),
+      if (h.truncated) const SizedBox(height: 8),
       Row(
         children: [
           Expanded(
@@ -836,7 +837,8 @@ String _count(int n) => n.toString().replaceAllMapped(
 double? _ratio(double used, double max) => max <= 0 ? null : used / max;
 
 String _number(double v) {
-  final s = v.toStringAsFixed(v < 10 ? 1 : 0);
+  if (v >= 10) return _count(v.round());
+  final s = v.toStringAsFixed(1);
   return (s.endsWith('.0') ? s.substring(0, s.length - 2) : s).replaceAll(
     '.',
     ',',

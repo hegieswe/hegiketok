@@ -252,7 +252,12 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
       req?.verb ??
       (serverMsg == null ? null : _cannotVerb.firstMatch(serverMsg)?[1]);
 
-  final what = [?resource, if (name != null) '"$name"'].join(' ');
+  // `nodes`/`pods` milik metrics-server adalah izin yang berbeda dari milik
+  // grup inti; sebutkan grupnya agar admin menambahkan izin yang benar.
+  final shown = resource != null && group == 'metrics.k8s.io'
+      ? '$resource.$group'
+      : resource;
+  final what = [?shown, if (name != null) '"$name"'].join(' ');
   final scope = namespace == null || namespace.isEmpty
       ? 'di tingkat cluster'
       : 'di namespace "$namespace"';

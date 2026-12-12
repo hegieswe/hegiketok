@@ -1,8 +1,8 @@
 # Lab uji HegiKetok
 
 Sepuluh server Linux sebagai container Docker untuk menguji HegiKetok secara
-manual: SSH, SFTP, bastion, tmux, cron, systemd, dan Docker. Semua port hanya
-terbuka di `127.0.0.1`.
+manual: SSH, SFTP, bastion, tmux, cron, systemd, dan Docker. Ada juga cluster
+[Kubernetes](#kubernetes) kecil. Semua port hanya terbuka di `127.0.0.1`.
 
 ```bash
 ./testlab/lab.sh up          # bangun & nyalakan (pertama kali beberapa menit)
@@ -41,3 +41,62 @@ berubah, yang juga berguna untuk diuji).
 
 `lab-systemd-01` dan `lab-docker-01` berjalan dengan `privileged` karena
 systemd dan Docker di dalam container membutuhkannya.
+
+## Kubernetes
+
+Cluster k3d `hegilab` (1 server, 2 agent) untuk menguji dashboard Kubernetes.
+Butuh Docker, [k3d](https://k3d.io), dan `kubectl`.
+
+```bash
+./testlab/lab.sh up          # dulu, supaya lab-bastion ada
+./testlab/lab.sh k8s-up      # buat cluster + isi contoh (aman diulang)
+./testlab/lab.sh k8s-status  # cek node, pod, akun terbatas, dan jalur bastion
+./testlab/lab.sh k8s-down    # hapus cluster & kubeconfig-nya
+```
+
+`down` dan `reset` hanya mengurus server SSH; hapus cluster dengan `k8s-down`.
+500 pod di namespace `load` butuh beberapa menit sampai semuanya Running.
+
+### Kubeconfig
+
+`k8s-up` menulis tiga berkas di `testlab/kube/`. Isinya token dan sertifikat,
+jadi tidak di-commit. Skrip ini tidak menyentuh `~/.kube`.
+
+| Berkas | Akses | Untuk menguji |
+| --- | --- | --- |
+| `config` | Admin, `https://127.0.0.1:6550` | Semua fitur |
+| `limited.config` | Hanya melihat namespace `team-a` | Izin ditolak dan alasannya |
+| `via-bastion.config` | Admin, `https://k3d-hegilab-server-0:6443` | Server yang hanya terjangkau lewat bastion |
+
+Di HegiKetok: beranda → **Kubernetes** → **Berkas kubeconfig…** → **Tambah
+berkas…**, lalu pilih berkas itu. Untuk `via-bastion.config`, simpan dulu
+`lab-bastion` sebagai host SSH, lalu pilih host itu sebagai bastion di
+pengaturan cluster.
+
+Dengan kubectl, selalu sebut berkasnya:
+
+```bash
+kubectl --kubeconfig testlab/kube/config get pods -A
+```
+
+### Isi contoh
+
+| Namespace | Isi |
+| --- | --- |
+| `shop` | `api` dan `web` sehat; empat masalah yang disengaja: `crasher` (CrashLoopBackOff), `hungry` (OOMKilled), `worker` (ImagePullBackOff), `pending` (Pending). Juga Service, Ingress, ConfigMap, dan Secret |
+| `batch` | Job sukses dan gagal, CronJob tiap menit, StatefulSet, DaemonSet |
+| `load` | 500 pod untuk menguji daftar besar |
+| `team-a` | Satu pod; satu-satunya namespace untuk akun terbatas |
+| `team-b` | Kosong |
+
+Ada juga custom resource `Backup` (`lab.hegiketok.dev`).
+
+### Tes otomatis
+
+```bash
+flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
+```
+
+Tes dilewati (skipped) bila cluster mati, dan menolak server selain lab ini
+sebelum membuka koneksi. Satu-satunya yang dibuat tes adalah satu pod
+`hegi-probe-…` di `team-a`, yang dihapus lagi setelah tes.

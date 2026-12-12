@@ -1,6 +1,6 @@
 # Dashboard Kubernetes di HegiKetok — Rancangan
 
-Tanggal: 12 Desember 2026 · Status: menunggu persetujuan (versi 2, setelah tinjauan builder)
+Tanggal: 12 Desember 2026 · Status: tahap 1 selesai (fondasi & jelajah, hanya-baca); tahap 2–4 belum dikerjakan
 
 ## 1. Maksud dan alasan
 

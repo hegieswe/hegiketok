@@ -20,6 +20,7 @@ import 'package:nexus_term/src/features/workspace/split_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
+import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 
@@ -650,6 +651,45 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  // Pemilik yang tidak bisa dibuka / sudah diganti objek lain bernama sama.
+  scene('kube detail pemilik hilang', (tester, theme) async {
+    final api = await labApi(tester);
+    seedDetail(api);
+    final base = pod('worker-yatim');
+    Map<String, String> owner(String api, String kind, String name) => {
+          'apiVersion': api,
+          'kind': kind,
+          'name': name,
+          'uid': 'uid-lama',
+        };
+    api.addObjects(FakeKubeApi.pods, [
+      {
+        ...base,
+        'metadata': {
+          ...base['metadata'] as Map<String, dynamic>,
+          'ownerReferences': [
+            owner('apps/v1', 'ReplicaSet', 'web-1'),
+            owner('workflows.example.com/v1alpha1', 'WorkflowRun',
+                'laporan-bulanan'),
+          ],
+        },
+      },
+    ]);
+    await pumpCluster(tester, theme, api, width: 1440, height: 900);
+    await tester.tap(find.text('worker-yatim'));
+    await pumpReal(tester, 12);
+    await tester.tap(find.byKey(const Key('kube.detail.tab.relasi')));
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-detail-owner-unknown-$theme');
+    await tester.tap(find.byKey(const Key('kube.rel.apps/replicasets/web-1')));
+    await pumpUntil(tester,
+        () => find.textContaining('sudah diganti').evaluate().isNotEmpty,
+        reason: 'pita diganti');
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-detail-replaced-$theme');
+    await closeCluster(tester, api);
+  });
+
   scene('kube detail jendela terkecil', (tester, theme) async {
     final api = await labApi(tester);
     seedDetail(api);
@@ -717,6 +757,21 @@ void main() {
     await pumpCluster(tester, theme, api, namespace: 'default');
     await openOverview(tester);
     await shoot(tester, 'kube-overview-limited-$theme');
+    await closeCluster(tester, api);
+  });
+
+  // Lebih banyak node daripada batas baca: tidak ada klaim "semua siap".
+  scene('kube ringkasan sebagian', (tester, theme) async {
+    final api = await labApi(tester);
+    const n = kOverviewNodeScan + 100;
+    api.addObjects(
+        FakeKubeApi.nodes, [for (var i = 0; i < n; i++) node('node-$i')]);
+    api.addObjects(nodeMetricsType, [
+      for (var i = 0; i < n; i++) nodeMetrics('node-$i', '900m', '3Gi'),
+    ]);
+    await pumpCluster(tester, theme, api, height: 900);
+    await openOverview(tester);
+    await shoot(tester, 'kube-overview-partial-$theme');
     await closeCluster(tester, api);
   });
 
@@ -802,6 +857,48 @@ void main() {
           '{"protection":"careful","server":"https://lama.example.com:6443"}',
     });
     await shoot(tester, 'kube-server-changed-tab-$theme');
+    await closeCluster(tester, api);
+  });
+
+  // Banyak cluster di satu host (Rancher): path server membedakannya.
+  scene('kube server dengan path', (tester, theme) async {
+    late FakeKubeApi api;
+    await tester.runAsync(() async => api = await FakeKubeApi.start());
+    api.basePath = '/k8s/clusters/c-m-7xk2q9vd';
+    seedLab(api);
+    final session = fakeSession(api, name: 'rancher-dev');
+    final load = KubeconfigLoad(contexts: [
+      session.context,
+      for (final (name, id) in [
+        ('rancher-staging', 'c-m-4bq8zt5n'),
+        ('rancher-prod', 'c-m-9wl6hr2p'),
+      ])
+        _kctx(name, '/Users/demo/.kube/config',
+            'https://rancher.example.com/k8s/clusters/$id'),
+      _kctx('rancher-panjang', '/Users/demo/.kube/config',
+          'https://rancher-ha.infra.ap-southeast-3.example.com:8443'
+              '/k8s/clusters/c-m-2jf7sd8g'),
+    ]);
+    await pumpApp(tester, theme: theme, overrides: _kubeOverrides(load));
+    await openKube(tester);
+    await shoot(tester, 'kube-path-home-$theme');
+    await tester.pumpWidget(const SizedBox());
+
+    await pumpApp(tester,
+        theme: theme,
+        settle: false,
+        overrides: _kubeOverrides(load),
+        tabs: [InitialWorkspaceTab(ClusterTab(session))]);
+    await pumpUntil(tester, () => find.text('worker-crash').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await pumpReal(tester, 10);
+    await shoot(tester, 'kube-path-tab-$theme');
+    await pressChord(tester, LogicalKeyboardKey.keyK);
+    await settleBriefly(tester);
+    await tester.enterText(
+        find.byKey(const Key('palette.search')), 'rancher');
+    await settleBriefly(tester);
+    await shoot(tester, 'kube-path-palette-$theme');
     await closeCluster(tester, api);
   });
 

@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/data/host_providers.dart';
 import 'package:nexus_term/src/features/kube/cluster_settings_dialog.dart';
 import 'package:nexus_term/src/features/kube/kube_home.dart';
+import 'package:nexus_term/src/features/kube/server_text.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
@@ -426,7 +427,14 @@ void main() {
                 '"server":"https://rancher.example/k8s/clusters/c-abc"}',
       });
       expect(
-          inCard(ctx, find.text('rancher.example/k8s/clusters/c-xyz')),
+          inCard(
+              ctx,
+              find.byWidgetPredicate((w) =>
+                  w is ServerText &&
+                  w.text == 'rancher.example/k8s/clusters/c-xyz')),
+          findsOneWidget);
+      // Yang tergambar boleh dipendekkan, tapi id cluster-nya tetap terbaca.
+      expect(inCard(ctx, find.textContaining(RegExp(r'/c-xyz$'))),
           findsOneWidget);
       await openSettings(tester, ctx);
       expect(

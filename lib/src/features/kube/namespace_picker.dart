@@ -178,15 +178,18 @@ class _NamespacePopoverState extends State<_NamespacePopover> {
         typed.isNotEmpty && !_all.contains(typed) && _dnsLabel.hasMatch(typed)
         ? typed
         : null;
-    return Material(
-      color: AppTheme.surfaceHigh,
-      elevation: 0,
-      borderRadius: BorderRadius.circular(AppTheme.rMd),
-      child: Container(
-        decoration: BoxDecoration(
+    // Bayangan di LUAR Material: di dalamnya ia tergambar di atas warna latar
+    // dan mengotori isi popover.
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(AppTheme.rMd),
+        boxShadow: AppTheme.softShadow(AppTheme.current),
+      ),
+      child: Material(
+        color: AppTheme.surfaceHigh,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppTheme.rMd),
-          border: Border.all(color: AppTheme.borderStrong),
-          boxShadow: AppTheme.softShadow(AppTheme.current),
+          side: BorderSide(color: AppTheme.borderStrong),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,

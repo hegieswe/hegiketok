@@ -92,6 +92,25 @@ Opened per host over the same SSH connection:
 - **Server info** dashboard with CPU, memory, and disk alerts.
 - **Docker** containers, **systemd services**, **cron** jobs, and **users**.
 
+### Kubernetes (browsing, read-only for now)
+
+Open a cluster from your kubeconfig in its own tab, next to your SSH sessions.
+See [Kubernetes clusters](#kubernetes-clusters) for access levels and limits.
+
+- **Uses your existing kubeconfig**: `~/.kube/config` or `$KUBECONFIG`, plus
+  any files you add. These files are only read, never changed.
+- **Login** with a token, a client certificate, or an `exec` plugin, directly,
+  through a proxy (HTTP, HTTPS, or SOCKS5), or through one of your saved SSH
+  hosts as a bastion.
+- **Overview**: node health and usage, pods with problems, and warning events
+  from the last hour.
+- **Every resource type** the cluster offers, including custom resources, in
+  tables that update live, with a namespace picker and a filter.
+- **Details** for each object: summary, related objects (for example
+  Deployment → ReplicaSet → Pod), events, and YAML.
+- **Secret values stay hidden** until you reveal them one by one, and are
+  always masked in the YAML view.
+
 ### Data and updates
 
 - **Encrypted backup and restore** of hosts, snippets, and known hosts
@@ -121,6 +140,39 @@ In the command palette, `↑` and `↓` move the selection, `Enter` runs it, and
 `Esc` closes it. Shortcuts use `⌘`, which shells do not use, so they never
 take keystrokes away from the terminal. They are inactive while a dialog is
 open.
+
+## Kubernetes clusters
+
+Switch the home screen to **Kubernetes** to see the clusters in your
+kubeconfig, or find one in the command palette. HegiKetok does not contact a
+cluster until you open it.
+
+**What works today is browsing.** Logs, a shell in a container, port
+forwarding, and any change to the cluster (edit, scale, restart, delete) are
+not available yet. `kubectl` is not required. The old `auth-provider` logins
+are not supported; use an `exec` plugin instead.
+
+### Access levels
+
+Each cluster has an access level, set in its settings. The interface shows
+these names in Indonesian:
+
+| Level | Meaning |
+| --- | --- |
+| Read-only (*Hanya-baca*) | Nothing that changes the cluster is allowed, and no shell |
+| Careful (*Hati-hati*), the default | Changes will ask for confirmation |
+| Production (*Produksi*) | The tab is marked in red, and changes will require typing the name of the object |
+
+A cluster whose name or server contains `prod`, `prd`, `production`, or `live`
+as a separate word is suggested as Production until you decide. If a context
+later points to a different server, HegiKetok asks you to review its level
+again. A **global read-only** switch in the title bar applies Read-only to all
+clusters at once.
+
+Because there are no changing actions yet, the levels currently affect what is
+shown, not what you can do. They are in place so that later actions follow the
+level you have already chosen. They are a guard against mistakes, not a
+replacement for Kubernetes permissions (RBAC).
 
 ## Platform support
 
@@ -178,6 +230,24 @@ agent forwarding, tmux) expect an OpenSSH server on `127.0.0.1:2222` with user
 that server is not running they are reported as skipped. These are throwaway
 credentials for a local test container only.
 
+### Kubernetes lab
+
+The Kubernetes integration tests run against a small local cluster. It needs
+Docker, [k3d](https://k3d.io), and `kubectl`:
+
+```bash
+./testlab/lab.sh up          # SSH lab; provides the bastion
+./testlab/lab.sh k8s-up      # create the cluster and its sample data
+flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
+./testlab/lab.sh k8s-down    # remove the cluster
+```
+
+When the lab is not running, these tests are reported as skipped. They only
+accept the lab's own kubeconfig in `testlab/kube/` and refuse any server that
+is not the local lab, so they never touch your other clusters. To try the lab
+in the app, add `testlab/kube/config` as an extra kubeconfig file. See
+[testlab/README.md](testlab/README.md) (in Indonesian) for details.
+
 ### Visual review
 
 To check a UI change without launching the app, render the main screens to
@@ -198,8 +268,10 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
   is what protects them.
 - The app runs without the macOS App Sandbox, because a terminal must spawn
   shells. This also means it cannot be distributed through the Mac App Store.
-- Network traffic is limited to the servers you connect to and the update
-  check. The automatic check sends one public request to `api.github.com` at
+- Kubeconfig files are only read. Tokens and certificates from them, and
+  Secret values from a cluster, are kept in memory and never saved by the app.
+- Network traffic is limited to the servers and clusters you connect to and
+  the update check. The automatic check sends one public request to `api.github.com` at
   most once a day, carries no user data, and can be turned off in Settings.
 - There is no telemetry and no account.
 
@@ -218,12 +290,14 @@ lib/
     ├── session/            # terminal session and workspace tab interfaces
     ├── data/               # host/snippet repositories, credentials, encrypted vault
     ├── ssh/                # connector, known hosts, key tools, tmux protocol
+    ├── kube/               # kubeconfig, Kubernetes API client, live resource lists
     └── features/
         ├── workspace/      # tabs, splits, title bar, keyboard shortcuts
         ├── hosts/          # host list, editor, key tools, ssh config import
         ├── terminal/       # local shell and terminal view
         ├── ssh/            # SSH sessions, port forwarding, tmux control mode
         ├── sftp/           # dual-pane file manager
+        ├── kube/           # cluster list, overview, tables, object details
         ├── server_info/ docker/ services/ cron/ users/
         ├── snippets/ command_palette/
         ├── settings/       # themes, backup, known hosts
@@ -246,6 +320,7 @@ The interface is currently in Indonesian.
 
 ## Roadmap
 
+- Kubernetes: logs, container shell, and port forwarding, then guarded changes
 - Run one command across a group of hosts
 - Session recording to a file
 - Dynamic (SOCKS) and remote port forwarding

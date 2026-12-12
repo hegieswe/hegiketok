@@ -254,6 +254,31 @@ void main() {
       expect(f.hint, contains('deployments.apps'));
     });
 
+    test('403 metrik menyebut grupnya: "nodes" saja berarti izin lain', () {
+      KubeFailure deny(String group) => describeKubeError(
+        KubeApiException(
+          403,
+          status: {
+            'kind': 'Status',
+            'reason': 'Forbidden',
+            'message': 'nodes is forbidden',
+            'details': {'group': group, 'kind': 'nodes'},
+            'code': 403,
+          },
+          request: KubeRequestInfo(
+            verb: 'list',
+            group: group,
+            resource: 'nodes',
+          ),
+        ),
+      );
+      expect(
+        deny('metrics.k8s.io').message,
+        'Tidak ada izin list nodes.metrics.k8s.io di tingkat cluster.',
+      );
+      expect(deny('').message, 'Tidak ada izin list nodes di tingkat cluster.');
+    });
+
     test('403 cluster-scoped', () {
       final f = describeKubeError(
         KubeApiException(

@@ -131,6 +131,18 @@ void main() {
       expect(c.cluster.tlsServerName, 'api.internal');
     });
 
+    test('YAML rusak -> pesan menyebut baris, tidak mengutip isi berkas', () {
+      // Baris yang rusak bisa memuat token; pesan ini tampil di beranda.
+      for (final text in [
+        'users:\n- name: a\n  user:\n    token: RAHASIA-PALSU: x\n',
+        'users: [a\ntoken: RAHASIA-PALSU',
+      ]) {
+        final p = parseKubeconfig(text, sourcePath: '/k/config').problems.single;
+        expect(p.message, isNot(contains('RAHASIA')));
+        expect(p.message, contains(RegExp(r'baris \d+')));
+      }
+    });
+
     test('YAML rusak -> kosong + satu problem, tanpa exception', () {
       final l = parseKubeconfig('a: [unclosed\n  - : x', sourcePath: '/bad');
       expect(l.contexts, isEmpty);
