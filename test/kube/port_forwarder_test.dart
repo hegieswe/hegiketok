@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show FlutterError;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
@@ -1257,6 +1258,58 @@ void main() {
       await refusedNow(f);
       await _until(() => f.state == ForwardState.stopped, 'berhenti');
       expect(f.stopReason, contains('diganti'));
+    });
+
+    test('izin LIST dicabut selagi terbuka, GET masih boleh: tetap dilayani, '
+        'dengan isi terbaru', () async {
+      api.emit(_pods, _pod('hijau-0', labels: {'app': 'hijau'}));
+      final f = await openService();
+      await flowing(f);
+      expect(api.channels.last.pod, 'api-0');
+      const listPath = '/api/v1/namespaces/shop/services';
+      final lists = api.requestCount(listPath);
+      api.forbiddenLists.add('services');
+      await api.sendWatchError(410);
+      await _until(() => api.requestCount(listPath) > lists, 'LIST ulang');
+      await flowing(f);
+      expect(api.channels.last.pod, 'api-0');
+      // Versi dari LIST terakhir tidak menimpa yang baru dibaca.
+      api.emit(_services, _service(selector: {'app': 'hijau'}));
+      await flowing(f);
+      expect(api.channels.last.pod, 'hijau-0');
+      api.emit(_pods, _pod('hijau-1', labels: {'app': 'hijau'}));
+      await ready(f, ['hijau-0', 'hijau-1']);
+      await flowing(f);
+      expect(api.channels.last.pod, 'hijau-0');
+      api.emit(_services, _service(), event: 'DELETED');
+      await refusedNow(f);
+      await _until(() => f.state == ForwardState.stopped, 'berhenti');
+      expect(f.stopReason, contains('dihapus'));
+    });
+
+    test('selector berubah tepat saat daftar pod memberi tahu: daftar lama '
+        'tidak dibuang di tengah pemberitahuannya', () async {
+      final errors = <Object>[];
+      final before = FlutterError.onError;
+      FlutterError.onError = (d) => errors.add(d.exception);
+      addTearDown(() => FlutterError.onError = before);
+      api.emit(_pods, _pod('hijau-0', labels: {'app': 'hijau'}));
+      final f = await openService();
+      await ready(f, ['api-0']);
+      for (var i = 0; i < 6; i++) {
+        final app = i.isEven ? 'hijau' : 'api';
+        await _settle(80);
+        // Pemberitahuan Service ditahan 50 ms oleh yang pertama, jadi pod
+        // yang memberi tahu lebih dulu.
+        api.emit(_services, _service(selector: {'app': i.isEven ? 'api' : 'hijau'}));
+        await _settle(15);
+        api.emit(_services, _service(selector: {'app': app}));
+        for (final n in ['api', 'hijau']) {
+          api.emit(_pods, _pod('$n-0', labels: {'app': n}));
+        }
+        await ready(f, ['$app-0']);
+      }
+      expect(errors, isEmpty);
     });
 
     test('workload dihapus atau dibuat ulang: berhenti dengan alasan', () async {

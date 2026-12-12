@@ -337,7 +337,11 @@ class _Backends {
   void _syncPods() {
     final wanted = _wanted;
     if (_pods != null && wanted == _selector) return;
-    _close(_pods);
+    final old = _pods;
+    old?.removeListener(_onStore);
+    // Bisa dipanggil dari pemberitahuan [old] sendiri, dan di tengah itu ia
+    // tidak boleh dibuang.
+    if (old != null) scheduleMicrotask(old.dispose);
     _selector = wanted;
     // Tanpa selector, LIST akan memuat semua pod di namespace.
     _pods = wanted == null ? null : _open('', 'pods', labelSelector: wanted);
@@ -352,7 +356,10 @@ class _Backends {
   void _onStore() {
     if (_disposed) return;
     _needed.forEach(_listAge);
-    if (_source.listedAt != null) _adopt(_source.find(namespace, name));
+    // Selama [_getOnly], isi daftarnya lebih lama dari yang dibaca GET.
+    if (_source.listedAt != null && !_getOnly) {
+      _adopt(_source.find(namespace, name));
+    }
     final c = _changed;
     _changed = Completer();
     c.complete();
@@ -383,11 +390,12 @@ class _Backends {
     ?_pods,
   ];
 
-  /// Akunnya tidak boleh mendaftar jenis objek ini; GET pasti boleh, karena
-  /// sudah dipakai saat targetnya diperiksa ([_readSource]).
+  /// Akunnya tidak boleh mendaftar jenis objek ini, sejak awal atau sejak
+  /// LIST terakhir. GET sudah dipakai saat targetnya diperiksa, jadi objeknya
+  /// dibaca dengan itu tiap koneksi ([_readSource]).
   bool get _getOnly =>
-      _source.listedAt == null &&
-      _source.failure?.kind == KubeFailureKind.forbidden;
+      _listFailed(_source) &&
+      _source.failure!.kind == KubeFailureKind.forbidden;
 
   /// Sejak LIST terakhir [s] selesai, dengan jam yang tidak bisa mundur.
   Duration? _listAge(ResourceStore s) {
