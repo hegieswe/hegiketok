@@ -765,7 +765,7 @@ _awal() { echo "AWAL=$?"; }
     }
 
     test('hook ditambahkan belakangan, dan trap yang diketik', () async {
-      rc('.bashrc', '$hooks${arm}\n');
+      rc('.bashrc', '$hooks$arm\n');
       final l = await launch('/bin/bash');
       final out = await type(l, [
         r'PROMPT_COMMAND="${PROMPT_COMMAND-}; _pasang"',
