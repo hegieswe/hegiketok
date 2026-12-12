@@ -33,6 +33,10 @@ abstract class DockItem {
   /// Menutupnya menghentikan sesuatu yang masih berjalan: tanya dulu.
   bool get needsCloseConfirm;
 
+  /// Simpul fokus isinya (terminal, daftar log, ...). Dock memberinya fokus
+  /// saat bagian mana pun dari dock diklik. Dibuang oleh item.
+  FocusNode get focusNode;
+
   /// Isi tab. Dipanggil saat item ditampilkan, bukan tiap dock digambar;
   /// pembaruan isi diurus widget-nya sendiri. Ambil fokus saat dipasang.
   Widget build(BuildContext context);
@@ -188,14 +192,16 @@ class ClusterDock extends StatefulWidget {
     super.key,
     required this.controller,
     required this.child,
-    this.onLeave,
+    this.mainFocus,
   });
 
   final DockController controller;
   final Widget child;
 
-  /// Kembalikan fokus ke isi utama (Esc di dock, atau item terakhir ditutup).
-  final VoidCallback? onLeave;
+  /// Penerima fokus di [child] (tabel) saat meninggalkan dock: Esc, atau item
+  /// terakhir ditutup. Bila sedang tidak terpasang atau tertutup, fokus ke
+  /// [child] sendiri, jadi dock selalu bisa ditinggalkan.
+  final FocusNode? mainFocus;
 
   @override
   State<ClusterDock> createState() => _ClusterDockState();
@@ -225,6 +231,17 @@ class _ClusterDockState extends State<ClusterDock> {
     return _body!;
   }
 
+  final _content = FocusNode(debugLabel: 'kube-content', skipTraversal: true);
+
+  void _leave() {
+    final main = widget.mainFocus;
+    // Meminta fokus untuk simpul yang tidak terpasang hanya menundanya, lalu
+    // merebut fokus entah kapan.
+    final ready =
+        main != null && main.enclosingScope != null && main.canRequestFocus;
+    (ready ? main : _content).requestFocus();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -242,6 +259,7 @@ class _ClusterDockState extends State<ClusterDock> {
   @override
   void dispose() {
     _dock.removeListener(_onDock);
+    _content.dispose();
     super.dispose();
   }
 
@@ -252,7 +270,7 @@ class _ClusterDockState extends State<ClusterDock> {
     });
     if (!leaving) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.onLeave?.call();
+      if (mounted) _leave();
     });
   }
 
@@ -264,7 +282,7 @@ class _ClusterDockState extends State<ClusterDock> {
     if (_dock.maximized) {
       _dock.maximized = false;
     } else {
-      widget.onLeave?.call();
+      _leave();
     }
     return KeyEventResult.handled;
   }
@@ -290,7 +308,10 @@ class _ClusterDockState extends State<ClusterDock> {
             bottom: max ? 0 : height,
             child: Offstage(
               offstage: max,
-              child: ExcludeFocus(excluding: max, child: widget.child),
+              child: ExcludeFocus(
+                excluding: max,
+                child: Focus(focusNode: _content, child: widget.child),
+              ),
             ),
           ),
           if (item != null)
@@ -309,40 +330,47 @@ class _ClusterDockState extends State<ClusterDock> {
   Widget _panel(DockItem item, double height, bool max) => Focus(
     focusNode: _dock.focusNode,
     onKeyEvent: _onKey,
-    child: Container(
-      key: const Key('kube.dock'),
-      decoration: BoxDecoration(
-        color: AppTheme.bg,
-        border: Border(
-          top: max ? BorderSide.none : BorderSide(color: AppTheme.borderStrong),
-        ),
-      ),
-      child: Stack(
-        children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _header(max),
-              Expanded(child: _bodyFor(item)),
-            ],
+    // Tombol tidak mengambil fokus saat diklik; tanpa ini Esc sesudahnya
+    // masih milik tabel. Kolom teks yang diklik mengambilnya sendiri.
+    child: Listener(
+      onPointerDown: (_) {
+        if (!_dock.hasFocus) item.focusNode.requestFocus();
+      },
+      child: Container(
+        key: const Key('kube.dock'),
+        decoration: BoxDecoration(
+          color: AppTheme.bg,
+          border: Border(
+            top: max ? BorderSide.none : BorderSide(color: AppTheme.borderStrong),
           ),
-          if (!max)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: 6,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.resizeUpDown,
-                child: GestureDetector(
-                  key: const Key('kube.dock.resize'),
-                  behavior: HitTestBehavior.opaque,
-                  onVerticalDragStart: (_) => _dock.height = height,
-                  onVerticalDragUpdate: (d) => _drag(d.delta.dy),
+        ),
+        child: Stack(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _header(max),
+                Expanded(child: _bodyFor(item)),
+              ],
+            ),
+            if (!max)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 6,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.resizeUpDown,
+                  child: GestureDetector(
+                    key: const Key('kube.dock.resize'),
+                    behavior: HitTestBehavior.opaque,
+                    onVerticalDragStart: (_) => _dock.height = height,
+                    onVerticalDragUpdate: (d) => _drag(d.delta.dy),
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     ),
   );

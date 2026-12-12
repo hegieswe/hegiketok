@@ -762,7 +762,7 @@ class _ClusterViewState extends State<ClusterView> {
               null => _content(),
               final dock => ClusterDock(
                 controller: dock,
-                onLeave: _tableFocus.requestFocus,
+                mainFocus: _tableFocus,
                 child: _content(),
               ),
             },

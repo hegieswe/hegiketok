@@ -18,13 +18,14 @@ String _stateLabel(LogSourceState s) => switch (s) {
   LogSourceState.failed => 'gagal',
 };
 
-Color _stateColor(LogSourceState s) => switch (s) {
-  LogSourceState.streaming => AppTheme.success,
-  LogSourceState.waiting ||
-  LogSourceState.reconnecting => AppTheme.warning,
-  LogSourceState.failed => AppTheme.danger,
-  _ => AppTheme.textMuted,
-};
+/// Warna teks keadaan [s], terbaca (>= 4,5) di atas panel.
+Color logStateColor(LogSourceState s, Palette p) =>
+    readableColor(switch (s) {
+      LogSourceState.streaming => p.success,
+      LogSourceState.waiting || LogSourceState.reconnecting => p.warning,
+      LogSourceState.failed => p.danger,
+      _ => p.textMuted,
+    }, [p.surface], p);
 
 class LogSourcesPanel extends StatelessWidget {
   const LogSourcesPanel({super.key, required this.item});
@@ -179,7 +180,7 @@ class _SourceTile extends StatelessWidget {
                         if (kindShown) TextSpan(text: '${s.container}$kind · '),
                         TextSpan(
                           text: _stateLabel(info.state),
-                          style: TextStyle(color: _stateColor(info.state)),
+                          style: TextStyle(color: logStateColor(info.state, AppTheme.current)),
                         ),
                       ],
                     ),

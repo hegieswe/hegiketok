@@ -54,6 +54,25 @@ class _LogViewState extends State<LogView> {
     if (mounted) kubeToast(context, '${logCount(lines.length)} baris disalin.');
   }
 
+  /// Salin pilihan; yang sudah dibuang dari penyangga disebut.
+  Future<void> _copySelection() async {
+    final lost = _item.lostSelection;
+    final lines = _item.selection;
+    if (lost == 0) return _copy(lines);
+    if (lines.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: _item.copyText(lines)));
+    }
+    if (!mounted) return;
+    kubeToast(
+      context,
+      lines.isEmpty
+          ? 'Tidak ada yang disalin: ${logCount(lost)} baris terpilih sudah '
+                'dibuang dari penyangga.'
+          : '${logCount(lines.length)} baris disalin. ${logCount(lost)} baris '
+                'terpilih lain sudah dibuang dari penyangga.',
+    );
+  }
+
   KeyEventResult _onKey(FocusNode _, KeyEvent e) {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
@@ -63,7 +82,7 @@ class _LogViewState extends State<LogView> {
       // Kolom yang berisi teks sudah mengosongkan dirinya lebih dulu.
       if (typing) {
         _item.focusNode.requestFocus();
-      } else if (_item.selection.isNotEmpty) {
+      } else if (_item.selection.isNotEmpty || _item.lostSelection > 0) {
         _item.clearSelection();
       } else {
         return KeyEventResult.ignored; // milik dock
@@ -72,10 +91,11 @@ class _LogViewState extends State<LogView> {
     }
     if (typing) return KeyEventResult.ignored;
     if (kb.isMetaPressed || kb.isControlPressed) {
-      if (key != LogicalKeyboardKey.keyC || _item.selection.isEmpty) {
+      if (key != LogicalKeyboardKey.keyC ||
+          (_item.selection.isEmpty && _item.lostSelection == 0)) {
         return KeyEventResult.ignored;
       }
-      if (e is KeyDownEvent) unawaited(_copy(_item.selection));
+      if (e is KeyDownEvent) unawaited(_copySelection());
       return KeyEventResult.handled;
     }
     if (kb.isAltPressed) return KeyEventResult.ignored;
@@ -296,9 +316,10 @@ class _LogViewState extends State<LogView> {
     tooltip: 'Salin',
     position: PopupMenuPosition.under,
     onSelected: (picked) =>
-        unawaited(_copy(picked ? _item.selection : _item.lines)),
+        unawaited(picked ? _copySelection() : _copy(_item.lines)),
     itemBuilder: (_) {
       final picked = _item.selection.length;
+      final lost = _item.lostSelection;
       PopupMenuItem<bool> entry(bool value, String label, bool enabled) =>
           PopupMenuItem(
             value: value,
@@ -315,7 +336,9 @@ class _LogViewState extends State<LogView> {
       return [
         entry(
           true,
-          picked == 0
+          picked == 0 && lost > 0
+              ? 'Baris terpilih sudah dibuang (${logCount(lost)})'
+              : picked == 0
               ? 'Belum ada baris terpilih (klik barisnya)'
               : 'Salin ${logCount(picked)} baris terpilih   ⌘C',
           picked > 0,
@@ -498,6 +521,7 @@ class _LogViewState extends State<LogView> {
     final c = _item.counts.value;
     final meta = _item.meta.value;
     final picked = _item.selection;
+    final lost = _item.lostSelection;
     final filtered = c.shown != c.total;
     final parts = [
       filtered
@@ -511,6 +535,7 @@ class _LogViewState extends State<LogView> {
         'Terpilih: ${LogDockItem.nameOf(picked.first.source)}'
       else if (picked.isNotEmpty)
         '${logCount(picked.length)} baris terpilih',
+      if (lost > 0) '${logCount(lost)} terpilih sudah dibuang',
     ];
     final text = parts.join('   ·   ');
     return Container(
@@ -537,7 +562,11 @@ class _LogViewState extends State<LogView> {
               'Masih menyaring, hasil belum lengkap',
               maxLines: 1,
               style: TextStyle(
-                color: AppTheme.warning,
+                color: readableColor(
+                  AppTheme.warning,
+                  [AppTheme.surface],
+                  AppTheme.current,
+                ),
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
               ),

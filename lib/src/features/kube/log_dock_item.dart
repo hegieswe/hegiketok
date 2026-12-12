@@ -148,6 +148,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
 
   // --- Untuk tampilan --------------------------------------------------------
 
+  @override
   final focusNode = FocusNode(debugLabel: 'kube-log');
   final filterFocus = FocusNode(debugLabel: 'kube-log-filter');
   final filter = TextEditingController();
@@ -195,12 +196,10 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     final list = b.view(
       filter: filter.text,
       regex: _settings.regex,
-      hidden: _hidden.isEmpty
-          ? null
-          : {
-              for (final s in log.sources)
-                if (_hidden.contains(nameOf(s))) s,
-            },
+      hidden: {
+        for (final s in log.sources)
+          if (isHidden(s)) s,
+      },
     );
     _showContainer = log.containerNames.length > 1;
     if (!identical(list, visible.value)) {
@@ -322,26 +321,32 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   /// `pod/container` yang disembunyikan; menurut nama, jadi tetap berlaku
   /// setelah log dimulai dari awal.
   final _hidden = <String>{};
+
+  /// Hanya ini yang tampil ("Hanya ini"), jadi pod yang dibuat sesudahnya
+  /// juga tersembunyi; null = semua selain [_hidden].
+  Set<String>? _only;
+
   static String nameOf(LogSource s) => '${s.pod}/${s.container}';
 
-  bool isHidden(LogSource s) => _hidden.contains(nameOf(s));
-  bool get anyHidden => log.sources.any(isHidden);
+  bool isHidden(LogSource s) =>
+      !(_only?.contains(nameOf(s)) ?? !_hidden.contains(nameOf(s)));
+  bool get anyHidden => _only != null || log.sources.any(isHidden);
 
   void toggleSource(LogSource s) {
-    if (!_hidden.remove(nameOf(s))) _hidden.add(nameOf(s));
+    final set = _only ?? _hidden;
+    if (!set.remove(nameOf(s))) set.add(nameOf(s));
     _relocate();
   }
 
   void showOnly(LogSource s) {
-    _hidden
-      ..clear()
-      ..addAll(log.sources.map(nameOf))
-      ..remove(nameOf(s));
+    _hidden.clear();
+    _only = {nameOf(s)};
     _relocate();
   }
 
   void showAllSources() {
     _hidden.clear();
+    _only = null;
     _relocate();
   }
 
@@ -367,16 +372,9 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     final pick = _pivot;
     final at = pick == null ? -1 : indexOfSeq(pick);
     if (at >= 0 && lines[at].seq == pick) {
-      _following = false;
-      // Beberapa baris sesudahnya ikut terlihat.
-      _anchor = lines[math.min(at + (_settings.wrap ? 1 : 4), lines.length - 1)]
-          .seq;
-      scrollOffset = 0;
-      _moves++;
-    } else {
-      _follow();
+      return showLine(pick!);
     }
-    notifyListeners();
+    follow();
   }
 
   // --- Posisi baca -----------------------------------------------------------
@@ -394,10 +392,21 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   /// Pindahkan titik nol tanpa memberi tahu (dipakai daftar saat menata).
   void moveAnchor(int seq) => _anchor = seq;
 
-  /// Gulir terakhir, untuk dipasang lagi setelah tab dock lain ditampilkan.
-  double scrollOffset = 0;
+  /// Baris yang harus ditampilkan daftar saat [moves] naik atau saat dipasang
+  /// lagi: `seq`-nya dan letak atasnya dari atas daftar (null = daftar yang
+  /// memilih, dengan konteks di atasnya).
+  ({int seq, double? top})? target;
 
-  /// Naik setiap kali daftar harus melompat ke titik nolnya.
+  /// Berhenti mengikuti dan tampilkan baris [seq].
+  void showLine(int seq) {
+    _following = false;
+    _anchor = seq;
+    target = (seq: seq, top: null);
+    _moves++;
+    notifyListeners();
+  }
+
+  /// Naik setiap kali daftar harus melompat ke [target] atau baris terbaru.
   int get moves => _moves;
   int _moves = 0;
 
@@ -410,7 +419,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
 
   void _follow() {
     _following = true;
-    scrollOffset = 0;
+    target = null;
     _moves++;
   }
 
@@ -451,6 +460,12 @@ class LogDockItem extends ChangeNotifier implements DockItem {
           for (final l in lines)
             if (_selected.contains(l.seq)) l,
         ];
+
+  /// Baris terpilih yang sudah dibuang karena batas penyangga.
+  int get lostSelection {
+    final oldest = log.buffer.oldestSeq;
+    return _selected.where((s) => s < oldest).length;
+  }
 
   /// Klik pada [l]; [extend] = shift, [toggle] = ⌘.
   void select(LogLine l, {bool extend = false, bool toggle = false}) {
