@@ -220,14 +220,15 @@ and the dock.
 The **Terminal** button opens your login shell (zsh, bash, or fish) on your
 own computer. Your shell startup files still run, and HegiKetok then sets
 `KUBECONFIG` again, so a line such as `export KUBECONFIG=…` in `.zshrc` does not
-send you to another cluster. Your kubeconfig is not changed and no credentials
-are copied.
+send you to another cluster. Other shells are refused. HegiKetok does not change
+your kubeconfig and copies no credentials. `kubectl config` commands that you
+type here can still write to your own file, as they do in any terminal.
 
 The line above the terminal tells you what you can rely on:
 
 | Shown | Meaning |
 | --- | --- |
-| *kubectl mengarah ke cluster/namespace* (guaranteed, *dijamin*) | HegiKetok has just checked this prompt. `kubectl` and `helm` commands typed here go to that cluster and namespace |
+| *kubectl mengarah ke cluster/namespace* (guaranteed, *dijamin*) | The shell has just checked this prompt: `kubectl` and `helm` commands typed here go to that cluster and namespace. Your kubeconfig files are compared right after that |
 | *Tujuan kubectl belum dipastikan* | The shell is still starting, so nothing is promised yet |
 | *Program berjalan* | A command is running. The check is repeated at the next prompt |
 | *Tidak dijamin lagi* | The guarantee is gone for good in this terminal. Open a new one |
@@ -244,11 +245,13 @@ It does **not** cover:
   aliases such as `kprod`, scripts that set `KUBECONFIG`, and a `kubectl` in
   your `PATH` that is itself a script;
 - another shell, `tmux`, or `ssh` started inside the terminal;
-- a kubeconfig or login that changes while the prompt is open. That is noticed
-  only when the next command starts;
-- one known gap in the bash 3.2 that comes with macOS: if you type `(zsh)`, in
-  parentheses, while another command is still running, the nested shell is not
-  noticed and the line can still say the target is guaranteed.
+- a kubeconfig file or login that changes while a prompt is open. The next
+  command can already use the new target; HegiKetok notices only at the prompt
+  after it;
+- one known gap in bash older than 4.4, including the 3.2 that comes with macOS:
+  if you type `(zsh)`, in parentheses, while another command is still running,
+  the nested shell is not noticed and the line can still say the target is
+  guaranteed.
 
 ### Known limits
 
@@ -279,10 +282,15 @@ read-only while a shell or kubectl terminal is open, typing into it is locked at
 once; what already runs there goes on. Logs and port forwards stay open.
 
 A cluster whose name or server contains `prod`, `prd`, `production`, or `live`
-as a separate word is suggested as Production until you decide. If a context
-later points to a different server, HegiKetok asks you to review its level
-again. A **global read-only** switch in the title bar applies Read-only to all
-clusters at once.
+as a separate word is suggested as Production until you decide. Once you have
+saved a cluster's settings, HegiKetok asks you to review them if the context
+later points to a different server. Clusters whose settings you never saved get
+no such notice, so save the level of the ones that matter.
+
+A **global read-only** switch in the title bar blocks shells, kubectl terminals,
+and changes on all clusters at once. A cluster's own level still applies where it
+is stricter: a port forward to a Production cluster asks for confirmation either
+way.
 
 The levels limit what you can open in HegiKetok. They do not check the commands
 you type in a shell or a kubectl terminal. They are a guard against mistakes,
@@ -387,9 +395,16 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
 - Kubeconfig files are only read. Tokens and certificates from them, and
   Secret values from a cluster, are kept in memory and never saved by the app.
 - Log contents, what you type and see in a shell, and forwarded traffic are
-  never written to disk by the app. For the kubectl terminal it writes small
-  temporary files without credentials and removes them afterwards. `kubectl`
-  itself keeps its usual cache in your home folder.
+  never written to disk by the app. Your own shell still keeps its normal
+  command history, also in the kubectl terminal, and `kubectl` keeps its usual
+  cache in your home folder.
+- The kubectl terminal, and shells or port forwards that go through `kubectl`,
+  use small temporary files without credentials. They are removed when you close
+  them, or at the next start after a crash. One small file without credentials
+  (`kubectl-terminal-ditutup.yaml`) stays in the app support folder.
+- Kubernetes settings are stored on your device: the access level, server
+  address, and bastion of each cluster you saved, the extra kubeconfig files you
+  added, and log view choices per workload (not the filter text).
 - Network traffic is limited to the servers and clusters you connect to and
   the update check. The automatic check sends one public request to `api.github.com` at
   most once a day, carries no user data, and can be turned off in Settings.
