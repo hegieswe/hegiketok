@@ -498,7 +498,7 @@ void main() {
     final s = ClusterSession(
       c,
       settings,
-      currentSettings: () => settings,
+      currentSettings: (_) => settings,
       hostLabel: (id) => 'label-$id',
       openSsh: ssh.open,
       environment: () async => const {},

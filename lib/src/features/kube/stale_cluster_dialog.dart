@@ -10,6 +10,11 @@ import 'kube_home.dart' show KubeBadge;
 /// kubeconfig kini berisi [current]. true = sambungkan ulang tab itu,
 /// false = tampilkan tab lama apa adanya, null = batal.
 ///
+/// Tanpa tab yang tersambung ([connectedTab] false) yang berubah adalah isi
+/// daftar cluster: tidak ada tab lama untuk ditampilkan, jadi hanya
+/// "Sambungkan" atau batal. [fromTab]: diminta lewat "Sambungkan ulang" di
+/// tab itu sendiri.
+///
 /// Hanya alamat server yang disebut; kredensial yang berbeda tidak pernah
 /// ditampilkan.
 Future<bool?> showStaleClusterDialog(
@@ -17,6 +22,8 @@ Future<bool?> showStaleClusterDialog(
   required KubeContext old,
   required KubeContext current,
   required ProtectionLevel protection,
+  bool connectedTab = true,
+  bool fromTab = false,
 }) {
   final before = kubeServerLabel(old.cluster.server);
   final after = kubeServerLabel(current.cluster.server);
@@ -34,7 +41,15 @@ Future<bool?> showStaleClusterDialog(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              before == after
+              !connectedTab
+                  ? before == after
+                        ? 'Alamat servernya sama ($after), tetapi pengaturan '
+                              'TLS atau proxy-nya berbeda dari yang terakhir '
+                              'Anda lihat.'
+                        : 'Terakhir terlihat server $before, sedangkan '
+                              'kubeconfig kini menunjuk ke $after. '
+                              'Kredensial belum dikirim ke sana.'
+                  : before == after
                   ? 'Tab yang terbuka masih memakai konfigurasi lama. Alamat '
                         'servernya sama ($after), tetapi kredensial atau '
                         'pengaturan koneksinya berbeda.'
@@ -48,7 +63,9 @@ Future<bool?> showStaleClusterDialog(
               spacing: 8,
               children: [
                 Text(
-                  'Perlindungan setelah disambungkan ulang:',
+                  connectedTab
+                      ? 'Perlindungan setelah disambungkan ulang:'
+                      : 'Perlindungan setelah disambungkan:',
                   style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
                 ),
                 KubeBadge(
@@ -66,7 +83,7 @@ Future<bool?> showStaleClusterDialog(
           autofocus: true,
           onPressed: () => Navigator.pop(context, false),
           child: Text(
-            'Tampilkan tab lama',
+            connectedTab && !fromTab ? 'Tampilkan tab lama' : 'Batal',
             style: TextStyle(color: AppTheme.textMuted),
           ),
         ),
@@ -76,7 +93,7 @@ Future<bool?> showStaleClusterDialog(
             backgroundColor: AppTheme.accent,
             foregroundColor: AppTheme.onAccent,
           ),
-          child: const Text('Sambungkan ulang'),
+          child: Text(connectedTab ? 'Sambungkan ulang' : 'Sambungkan'),
         ),
       ],
     ),

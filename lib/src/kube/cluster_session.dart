@@ -6,10 +6,21 @@
 //
 // Bebas Riverpod: pembuka SSH diberikan sebagai callback (`openSsh`).
 // Tidak ada aktivitas jaringan sebelum [ClusterSession.connect].
+//
+// Siapa boleh memicu apa (selebihnya tidak boleh):
+// - Pengguna — membuka tab ([connect]), "Sambungkan ulang"/"Coba lagi"
+//   ([reconnect], [userRetry]): membaca ulang kubeconfig, menjalankan plugin
+//   login walau tadi gagal, dan menyambung dari awal.
+// - Otomatis — hanya setelah terowongan SSH dari koneksi yang tadinya hidup
+//   putus: menyambung ulang ke konteks YANG SAMA dengan jeda yang makin lama
+//   dan jumlah terbatas. Tidak membaca ulang kubeconfig, tidak mengulang
+//   plugin yang gagal, dan berhenti pada kegagalan selain "tak terjangkau".
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../session/link_state.dart';
 import '../ssh/connection_progress.dart';
 import '../ssh/ssh_connector.dart';
 import '../ssh/ssh_errors.dart';
@@ -71,6 +82,23 @@ typedef OpenSsh = Future<SshConnection> Function(String hostId);
   return (host, p);
 }
 
+/// Pengguna menyambungkan ulang: kembalikan isi terbaru konteks yang lama
+/// (kubeconfig dibaca ulang), null bila pengguna membatalkan (mis. servernya
+/// berubah dan tidak disetujui), atau lempar [KubeFailure] bila tidak ada.
+typedef RefreshContext = Future<KubeContext?> Function(KubeContext old);
+
+/// Jeda sebelum tiap percobaan sambung ulang otomatis (terbatas sebanyak ini).
+const kReconnectDelays = [
+  Duration(seconds: 2),
+  Duration(seconds: 5),
+  Duration(seconds: 10),
+  Duration(seconds: 20),
+  Duration(seconds: 40),
+  Duration(seconds: 60),
+  Duration(seconds: 60),
+  Duration(seconds: 60),
+];
+
 /// Langkah progres (label tampil di `HandshakeStepper`).
 const kStepCredentials = 'Kredensial';
 const kStepApiServer = 'Menghubungi API server';
@@ -106,41 +134,72 @@ class _Superseded implements Exception {}
 
 class ClusterSession extends ChangeNotifier {
   ClusterSession(
-    this.context,
+    KubeContext context,
     ClusterSettings settings, {
     this._currentSettings,
+    this._refreshContext,
     required this.openSsh,
     this.hostLabel,
     KubeCredentialProvider? credentials,
+    KubeCredentialProvider Function(KubeUser user)? createCredentials,
     Future<Map<String, String>> Function()? environment,
     RawDialer Function(KubeCluster cluster, Map<String, String> env)? dialer,
     Future<RawDialer> Function(SshConnection conn)? tunnelDialer,
-  }) : _settings = settings,
-       credentials = credentials ?? KubeCredentialProvider(context.user),
+    this.reconnectDelays = kReconnectDelays,
+    this.stableAfter = const Duration(minutes: 1),
+    Future<void> Function(SshConnection conn)? pingTunnel,
+    this.tunnelPingInterval = const Duration(seconds: 30),
+    this.tunnelPingTimeout = const Duration(seconds: 40),
+  }) : _context = context,
+       _settings = settings,
        _environment = environment ?? loginShellEnvironment,
        _dialer = dialer ?? dialerFor,
-       _tunnelDialer = tunnelDialer ?? sshTunnelDialer;
+       _tunnelDialer = tunnelDialer ?? sshTunnelDialer,
+       _pingTunnel = pingTunnel ?? ((c) => c.client.ping()) {
+    _createCredentials =
+        createCredentials ??
+        (u) => KubeCredentialProvider(u, env: _environment);
+    _credentials = credentials ?? _createCredentials(context.user);
+  }
 
-  final KubeContext context;
+  /// Konteks yang dipakai. Hanya berganti lewat [reconnect]/[connectTo].
+  KubeContext get context => _context;
+  KubeContext _context;
+  final RefreshContext? _refreshContext;
 
   /// Pengaturan yang dipakai percobaan connect terakhir. Dibaca ulang lewat
   /// `currentSettings` di setiap [connect], sehingga "Coba lagi" memakai
   /// perubahan yang disimpan setelah tab dibuka.
   ClusterSettings get settings => _settings;
   ClusterSettings _settings;
-  final ClusterSettings Function()? _currentSettings;
+  final ClusterSettings Function(KubeContext ctx)? _currentSettings;
 
   /// Nama bastion (dari id host) untuk label langkah; null → id host.
   final String? Function(String hostId)? hostLabel;
 
   /// Penyedia kredensial; dipakai bersama oleh semua permintaan sesi ini.
-  final KubeCredentialProvider credentials;
+  KubeCredentialProvider get credentials => _credentials;
+  late KubeCredentialProvider _credentials;
+  late final KubeCredentialProvider Function(KubeUser) _createCredentials;
 
   /// Pembuka koneksi SSH ke bastion (diisi workspace).
   final OpenSsh openSsh;
   final Future<Map<String, String>> Function() _environment;
   final RawDialer Function(KubeCluster, Map<String, String>) _dialer;
   final Future<RawDialer> Function(SshConnection) _tunnelDialer;
+  final Future<void> Function(SshConnection) _pingTunnel;
+
+  /// Jeda percobaan sambung ulang otomatis; habis → menunggu pengguna.
+  final List<Duration> reconnectDelays;
+
+  /// Koneksi yang hidup selama ini mengembalikan jatah percobaan otomatis.
+  final Duration stableAfter;
+
+  /// Bastion ditanya tiap selang ini. Setelah Mac tidur, koneksi TCP bisa
+  /// mati tanpa kabar; tanpa jawaban selama [tunnelPingTimeout] ia dianggap
+  /// putus.
+  final Duration tunnelPingInterval;
+  final Duration tunnelPingTimeout;
 
   /// Progres koneksi (langkah-langkah untuk `HandshakeStepper`).
   final ConnectionProgress progress = ConnectionProgress();
@@ -163,6 +222,14 @@ class ClusterSession extends ChangeNotifier {
   Future<void>? _connecting;
   bool _disposed = false;
 
+  /// [_connecting] dimulai sendiri, bukan oleh pengguna.
+  bool _auto = false;
+  int _autoAttempt = 0;
+  Timer? _autoTimer;
+  Timer? _pingTimer;
+  final _up = Stopwatch();
+  Future<void>? _reconnecting;
+
   KubeClient? get client => _client;
   KubeDiscovery? get discovery => _discovery;
   KubeVersion? get version => _version;
@@ -179,21 +246,205 @@ class ClusterSession extends ChangeNotifier {
   bool get connected => progress.finished && _failure == null && !_disposed;
   bool get disposed => _disposed;
 
-  /// Sambungkan. Saat masih berjalan → future yang sama; sudah tersambung
-  /// → tidak melakukan apa-apa; sesudah gagal → ulang dari awal.
+  /// Koneksi yang tadinya hidup terputus karena ini; null bila tidak. Terisi
+  /// selama menunggu/mencoba menyambung ulang, sampai berhasil.
+  KubeFailure? get lost => _lost;
+  KubeFailure? _lost;
+
+  /// Kapan percobaan otomatis berikutnya; null bila tidak ada (sedang
+  /// mencoba, sudah tersambung, atau menunggu pengguna).
+  DateTime? get reconnectAt => _reconnectAt;
+  DateTime? _reconnectAt;
+
+  /// Percobaan otomatis ke berapa (1..`reconnectDelays.length`).
+  int get reconnectAttempt => _autoAttempt;
+
+  /// Tersambung, tetapi permintaan terakhir gagal karena jaringan, TLS, atau
+  /// kredensial; null lagi begitu server menjawab.
+  KubeFailure? get trouble => connected ? _trouble : null;
+  KubeFailure? _trouble;
+
+  /// Kenapa [reconnect] terakhir tidak jadi, selagi koneksi lama masih
+  /// dipakai (mis. konteksnya tidak ada lagi di kubeconfig).
+  KubeFailure? get notice => _notice;
+  KubeFailure? _notice;
+  void dismissNotice() {
+    if (_notice == null || _disposed) return;
+    _notice = null;
+    notifyListeners();
+  }
+
+  /// Keadaan NYATA untuk titik status tab.
+  LinkState get link {
+    if (_failure != null) {
+      return _reconnectAt != null ? LinkState.connecting : LinkState.failed;
+    }
+    if (!connected) return LinkState.connecting;
+    return switch (_trouble?.kind) {
+      null => LinkState.connected,
+      KubeFailureKind.auth => LinkState.failed,
+      _ => LinkState.connecting, // watch mencoba lagi sendiri
+    };
+  }
+
+  /// Sambungkan (pengguna membuka tab). Saat masih berjalan → future yang
+  /// sama; sudah tersambung → tidak melakukan apa-apa; sesudah gagal → ulang
+  /// dari awal dengan konteks yang sama.
   Future<void> connect() {
     if (_disposed) return Future.value();
     final running = _connecting;
     if (running != null) return running;
     if (connected) return Future.value();
+    return connectTo(_context);
+  }
+
+  /// Sambungkan dari awal memakai [next], yang sudah disetujui pengguna.
+  /// Koneksi lama (store, watch, klien, SSH) ditutup dulu, dan percobaan yang
+  /// sedang berjalan digantikan.
+  Future<void> connectTo(KubeContext next) {
+    if (_disposed) return Future.value();
+    _autoAttempt = 0;
+    _lost = null;
+    _notice = null;
+    return _begin(auto: false, next: next);
+  }
+
+  /// Pengguna menekan "Sambungkan ulang" / "Coba lagi": baca ulang konteks
+  /// dari kubeconfig, lalu sambungkan dari awal. Ditekan lagi selagi berjalan
+  /// → future yang sama. Dibatalkan atau konteksnya tidak ada → koneksi yang
+  /// masih hidup dibiarkan.
+  Future<void> reconnect() {
+    if (_disposed) return Future.value();
+    return _reconnecting ??= _reconnect().whenComplete(
+      () => _reconnecting = null,
+    );
+  }
+
+  Future<void> _reconnect() async {
+    final running = _connecting;
+    if (running != null && !_auto) return running;
+    _stopTimer();
+    if (_notice != null) _notice = null;
+    notifyListeners();
+    final KubeContext? next;
+    try {
+      next = _refreshContext == null ? _context : await _refreshContext(_context);
+    } catch (e) {
+      if (_disposed) return;
+      final f = describeKubeError(e, context: _context);
+      if (connected) {
+        _notice = f;
+      } else {
+        _stopTimer();
+        _attempt++; // hentikan percobaan otomatis yang sedang berjalan
+        _connecting = null;
+        _teardown();
+        _lost = null;
+        _failure = f;
+        progress.reset();
+      }
+      notifyListeners();
+      return;
+    }
+    if (_disposed || next == null) return;
+    await connectTo(next);
+  }
+
+  /// "Coba lagi" pengguna pada satu daftar/kartu yang gagal dengan [failure].
+  /// Bila kredensial sesi ini sedang ditolak, seluruh sesi disambungkan ulang (true: store lama
+  /// dibuang); selain itu plugin login yang tadi gagal boleh dicoba lagi dan
+  /// pemanggil mengulang permintaannya (false).
+  bool userRetry([KubeFailure? failure]) {
+    if (_disposed) return true;
+    if (trouble?.kind == KubeFailureKind.auth ||
+        failure?.kind == KubeFailureKind.auth) {
+      unawaited(reconnect());
+      return true;
+    }
+    credentials.allowRetry();
+    return false;
+  }
+
+  Future<void> _begin({required bool auto, KubeContext? next}) {
+    _stopTimer();
     // Ditetapkan SEBELUM notifikasi pertama: pendengar melihat
     // `connecting == true`, dan connect() re-entran dari pendengar
     // mendapat future yang sama.
     final done = Completer<void>();
     final f = _connecting = done.future;
+    _auto = auto;
     final attempt = ++_attempt;
+    _teardown();
+    if (next != null) {
+      if (!sameLogin(_context.user, next.user)) {
+        _credentials.dispose();
+        _credentials = _createCredentials(next.user);
+      }
+      _context = next;
+    }
+    if (!auto) credentials.allowRetry();
     _connect(attempt).then(done.complete, onError: done.completeError);
     return f;
+  }
+
+  void _stopTimer() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+    _reconnectAt = null;
+  }
+
+  /// Jadwalkan percobaan otomatis berikutnya; jatah habis → menunggu pengguna.
+  void _scheduleReconnect() {
+    _stopTimer();
+    if (_autoAttempt >= reconnectDelays.length) return;
+    final delay = reconnectDelays[_autoAttempt++];
+    _reconnectAt = DateTime.now().add(delay);
+    _autoTimer = Timer(delay, () => unawaited(_begin(auto: true)));
+  }
+
+  /// Pantau bastion [conn] selama ia dipakai.
+  void _watchTunnel(SshConnection conn) {
+    unawaited(conn.done.then((_) => _tunnelLost(conn)));
+    var asking = false;
+    _pingTimer = Timer.periodic(tunnelPingInterval, (_) async {
+      if (asking) return;
+      asking = true;
+      try {
+        await _pingTunnel(conn).timeout(tunnelPingTimeout);
+      } on TimeoutException {
+        _tunnelLost(conn);
+      } catch (_) {
+        // Koneksi yang benar-benar tertutup dilaporkan lewat `done`.
+      }
+      asking = false;
+    });
+  }
+
+  void _tunnelLost(SshConnection conn) {
+    if (_disposed || !identical(_ssh, conn)) return;
+    final hostId = settings.sshHostId ?? '';
+    _teardown();
+    _failure = _lost = KubeFailure(
+      KubeFailureKind.unreachable,
+      'Terowongan SSH lewat ${hostLabel?.call(hostId) ?? hostId} terputus.',
+      hint:
+          'Biasanya karena Mac sempat tidur, jaringan berganti, atau bastion '
+          'dimulai ulang.',
+    );
+    progress.reset();
+    if (_up.elapsed >= stableAfter) _autoAttempt = 0;
+    _scheduleReconnect();
+    notifyListeners();
+  }
+
+  void _onOutcome(KubeClient client, KubeFailure? f) {
+    if (_disposed || !identical(client, _client)) return;
+    if (f?.kind == _trouble?.kind) return;
+    // Kredensial ditolak tidak "pulih" karena jaringan ikut bermasalah; hanya
+    // jawaban server yang menghapusnya.
+    if (f != null && _trouble?.kind == KubeFailureKind.auth) return;
+    _trouble = f;
+    notifyListeners();
   }
 
   /// Akhiri status "menyambung" milik [attempt] (tidak menyentuh milik
@@ -203,8 +454,7 @@ class ClusterSession extends ChangeNotifier {
   }
 
   Future<void> _connect(int attempt) async {
-    _teardown();
-    _settings = _currentSettings?.call() ?? _settings;
+    _settings = _currentSettings?.call(_context) ?? _settings;
     _failure = null;
     _discovery = null;
     _version = null;
@@ -254,7 +504,14 @@ class ClusterSession extends ChangeNotifier {
             if (e is KubeFailure) rethrow;
             final f = describeSshError(e);
             throw _StepFailed(
-              KubeFailure(_kindOfSsh(f.kind), f.message, hint: f.hint),
+              KubeFailure(
+                // Galat soket apa pun = jaringan, walau teksnya tak dikenal.
+                f.kind == SshFailureKind.other && e is SocketException
+                    ? KubeFailureKind.unreachable
+                    : _kindOfSsh(f.kind),
+                f.message,
+                hint: f.hint,
+              ),
             );
           }
           if (_disposed || attempt != _attempt) {
@@ -306,13 +563,19 @@ class ClusterSession extends ChangeNotifier {
         _namespacesFromFallback = fallback;
       }, detail: (_) => '${_discovery!.types.length} jenis');
 
-      _client = client;
-      _ssh = _pendingSsh;
+      _client = client..onOutcome = (f) => _onOutcome(client, f);
+      final ssh = _ssh = _pendingSsh;
       _pendingClient = null;
       _pendingSsh = null;
       _endConnecting(attempt);
+      _lost = null;
+      _trouble = null;
+      _up
+        ..reset()
+        ..start();
       progress.finish();
       notifyListeners();
+      if (ssh != null && identical(_ssh, ssh)) _watchTunnel(ssh);
     } on _Superseded {
       // Sumber dayanya sudah ditutup oleh dispose() (lihat _teardown) atau
       // di titik pembatalan.
@@ -321,6 +584,9 @@ class ClusterSession extends ChangeNotifier {
       _closePending();
       _endConnecting(attempt);
       _failure = e.failure;
+      if (_auto && e.failure.kind == KubeFailureKind.unreachable) {
+        _scheduleReconnect();
+      }
       final s = step;
       if (s != null) progress.fail(s, e.failure.message);
       notifyListeners();
@@ -438,6 +704,8 @@ class ClusterSession extends ChangeNotifier {
   /// Tutup store, klien, dan SSH milik koneksi yang sedang berlaku (dan
   /// percobaan yang sedang berjalan).
   void _teardown() {
+    _pingTimer?.cancel();
+    _pingTimer = null;
     _closePending();
     for (final s in _stores.values) {
       s.dispose();
@@ -454,7 +722,9 @@ class ClusterSession extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _attempt++;
+    _stopTimer();
     _teardown();
+    credentials.dispose();
     super.dispose();
     progress.dispose();
   }

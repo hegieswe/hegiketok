@@ -56,8 +56,12 @@ class FakeKubeApi {
     ]);
   }
 
-  static Future<FakeKubeApi> start({bool openShift = false}) async {
-    final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  /// [port]: pakai port tertentu (mis. "server hidup lagi"); 0 = bebas.
+  static Future<FakeKubeApi> start({
+    bool openShift = false,
+    int port = 0,
+  }) async {
+    final s = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
     final api = FakeKubeApi._(s, openShift: openShift);
     s.listen((r) => unawaited(api._handle(r)));
     return api;

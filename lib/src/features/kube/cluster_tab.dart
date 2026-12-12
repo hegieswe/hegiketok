@@ -26,11 +26,9 @@ class ClusterTab implements WorkspaceTab {
   @override
   IconData get icon => Icons.hub_outlined;
 
-  // Status tab mengikuti progres koneksi sesi (menyambung/tersambung/gagal).
-  late final DerivedLink _link = DerivedLink(
-    () => linkOfProgress(session.progress),
-    [session.progress],
-  );
+  // Keadaan nyata sesi, juga SETELAH tersambung: terowongan putus, server tak
+  // terjangkau, atau kredensial ditolak.
+  late final DerivedLink _link = DerivedLink(() => session.link, [session]);
 
   @override
   ValueListenable<LinkState> get link => _link;
@@ -40,15 +38,19 @@ class ClusterTab implements WorkspaceTab {
     builder: (context, ref, _) {
       // Ditonton agar pita/bingkai ikut berubah setelah pengaturan disimpan.
       ref.watch(clusterSettingsProvider);
-      final settings = ref
-          .read(clusterSettingsProvider.notifier)
-          .forContext(session.context);
-      return ClusterView(
-        session: session,
-        settings: settings,
-        globalReadOnly: ref.watch(globalReadOnlyProvider),
-        onOpenSettings: () =>
-            showClusterSettingsDialog(context, session.context),
+      final settings = ref.read(clusterSettingsProvider.notifier);
+      final globalReadOnly = ref.watch(globalReadOnlyProvider);
+      // Sambung ulang bisa mengganti konteks sesi (mis. server baru yang
+      // disetujui): tingkat perlindungannya ikut konteks yang dipakai.
+      return ListenableBuilder(
+        listenable: session,
+        builder: (context, _) => ClusterView(
+          session: session,
+          settings: settings.forContext(session.context),
+          globalReadOnly: globalReadOnly,
+          onOpenSettings: () =>
+              showClusterSettingsDialog(context, session.context),
+        ),
       );
     },
   );

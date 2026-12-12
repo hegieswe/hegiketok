@@ -521,6 +521,8 @@ class _EventsTabState extends State<_EventsTab> {
   }
 
   void _retry() {
+    final f = _stores.map((s) => s.failure).nonNulls.firstOrNull;
+    if (widget.session.userRetry(f)) return;
     for (final s in _stores) {
       unawaited(s.retry());
     }
@@ -751,6 +753,10 @@ class _RelationsTabState extends State<_RelationsTab> {
     super.dispose();
   }
 
+  void _retry() {
+    if (!widget.session.userRetry(_failure)) unawaited(_load());
+  }
+
   Future<void> _load() async {
     final d = widget.session.discovery;
     if (d == null) return;
@@ -788,7 +794,7 @@ class _RelationsTabState extends State<_RelationsTab> {
     final groups = _groups ?? const <RelationGroup>[];
     if (owners.isEmpty && unknown.isEmpty && groups.isEmpty) {
       if (_failure != null) {
-        return _failureBox('Gagal memuat relasi', _failure!, _load);
+        return _failureBox('Gagal memuat relasi', _failure!, _retry);
       }
       if (_loading) return _spinner('Memuat relasi…');
       return const PanelMessage(
@@ -807,7 +813,7 @@ class _RelationsTabState extends State<_RelationsTab> {
           '${o.kind} ${o.name}: tidak bisa dibuka, jenis ${o.kind} '
           '(${o.apiVersion}) tidak tersedia di cluster ini.',
         ),
-      if (_failure != null) () => _stale(_failure!.full, _load),
+      if (_failure != null) () => _stale(_failure!.full, _retry),
       for (final g in groups) ...[
         () => _title(
           g.title,
@@ -852,7 +858,7 @@ class _RelationsTabState extends State<_RelationsTab> {
             tooltip: 'Muat ulang relasi',
             size: 16,
             busy: _loading,
-            onTap: _load,
+            onTap: _retry,
           ),
         ),
       ],

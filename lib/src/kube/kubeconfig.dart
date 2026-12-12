@@ -108,35 +108,33 @@ String kubeServerIdentity(Uri u) => Uri(
   path: kubeServerPath(u),
 ).toString();
 
-/// Apakah [a] dan [b] menghasilkan koneksi yang sama: server, TLS, proxy, dan
-/// semua isian pengguna/kredensial. Namespace bawaan diabaikan — ia tidak
-/// mengubah ke mana atau sebagai siapa tab tersambung.
-///
-/// Hanya mengembalikan ya/tidak: nilai kredensial tidak pernah keluar dari
-/// sini (pesan, log, atau galat).
-bool sameConnection(KubeContext a, KubeContext b) {
-  final ca = a.cluster, cb = b.cluster;
-  final ua = a.user, ub = b.user;
-  final ea = ua.exec, eb = ub.exec;
-  return ca.name == cb.name &&
-      kubeServerIdentity(ca.server) == kubeServerIdentity(cb.server) &&
-      ca.server.userInfo == cb.server.userInfo &&
-      ca.server.query == cb.server.query &&
-      ca.caData == cb.caData &&
-      ca.caFile == cb.caFile &&
-      ca.insecureSkipTlsVerify == cb.insecureSkipTlsVerify &&
-      ca.tlsServerName == cb.tlsServerName &&
-      ca.proxyUrl == cb.proxyUrl &&
-      ua.name == ub.name &&
-      ua.token == ub.token &&
-      ua.tokenFile == ub.tokenFile &&
-      ua.clientCertData == ub.clientCertData &&
-      ua.clientCertFile == ub.clientCertFile &&
-      ua.clientKeyData == ub.clientKeyData &&
-      ua.clientKeyFile == ub.clientKeyFile &&
-      ua.authProviderName == ub.authProviderName &&
-      ua.username == ub.username &&
-      ua.password == ub.password &&
+/// Apakah [a] dan [b] menuju tempat yang sama dengan cara yang sama: alamat,
+/// verifikasi TLS, dan proxy. Bila berbeda, kredensial tidak boleh dikirim
+/// tanpa persetujuan pengguna.
+bool sameEndpoint(KubeCluster a, KubeCluster b) =>
+    kubeServerIdentity(a.server) == kubeServerIdentity(b.server) &&
+    a.server.userInfo == b.server.userInfo &&
+    a.server.query == b.server.query &&
+    a.caData == b.caData &&
+    a.caFile == b.caFile &&
+    a.insecureSkipTlsVerify == b.insecureSkipTlsVerify &&
+    a.tlsServerName == b.tlsServerName &&
+    a.proxyUrl == b.proxyUrl;
+
+/// Apakah [a] dan [b] login dengan cara dan rahasia yang sama. Hanya ya/tidak:
+/// nilai kredensial tidak pernah keluar dari sini (pesan, log, atau galat).
+bool sameLogin(KubeUser a, KubeUser b) {
+  final ea = a.exec, eb = b.exec;
+  return a.name == b.name &&
+      a.token == b.token &&
+      a.tokenFile == b.tokenFile &&
+      a.clientCertData == b.clientCertData &&
+      a.clientCertFile == b.clientCertFile &&
+      a.clientKeyData == b.clientKeyData &&
+      a.clientKeyFile == b.clientKeyFile &&
+      a.authProviderName == b.authProviderName &&
+      a.username == b.username &&
+      a.password == b.password &&
       (ea == null) == (eb == null) &&
       (ea == null ||
           (ea.command == eb!.command &&
@@ -145,6 +143,13 @@ bool sameConnection(KubeContext a, KubeContext b) {
               listEquals(ea.args, eb.args) &&
               mapEquals(ea.env, eb.env)));
 }
+
+/// Apakah [a] dan [b] menghasilkan koneksi yang sama. Namespace bawaan
+/// diabaikan — ia tidak mengubah ke mana atau sebagai siapa tab tersambung.
+bool sameConnection(KubeContext a, KubeContext b) =>
+    a.cluster.name == b.cluster.name &&
+    sameEndpoint(a.cluster, b.cluster) &&
+    sameLogin(a.user, b.user);
 
 class KubeconfigProblem {
   const KubeconfigProblem({required this.path, required this.message});

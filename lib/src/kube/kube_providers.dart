@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/settings/settings_providers.dart';
 import 'cluster_settings.dart';
+import 'kube_errors.dart';
 import 'kubeconfig.dart';
 import 'shell_env.dart';
 
@@ -146,10 +147,43 @@ class KubeconfigNotifier extends AsyncNotifier<KubeconfigLoad> {
   }
 
   /// Baca ulang semua kubeconfig (mis. setelah berkasnya diubah di luar app).
-  Future<void> reload() async {
+  Future<void> reload() => _read();
+
+  Future<AsyncValue<KubeconfigLoad>> _read() async {
     final gen = ++_generation;
     final result = await AsyncValue.guard(_load);
-    if (gen == _generation) state = result;
+    if (ref.mounted && gen == _generation) state = result;
+    return result;
+  }
+
+  /// Isi TERBARU konteks [old] (berkas lokal dibaca ulang): dipakai sebelum
+  /// setiap koneksi yang diminta pengguna, agar token dari `oc login` dsb.
+  /// ikut berlaku. Melempar [KubeFailure] bila konteksnya tidak ada lagi.
+  Future<KubeContext> refresh(KubeContext old) async {
+    final result = await _read();
+    final load = result.value;
+    if (result.hasError || load == null) {
+      throw KubeFailure(
+        KubeFailureKind.other,
+        'Kubeconfig gagal dibaca ulang.',
+        hint: '${result.error}',
+      );
+    }
+    final found = load.contexts.where((c) => c.key == old.key).firstOrNull;
+    if (found != null) return found;
+    final file = old.sourcePath.split('/').last;
+    final problem = load.problems
+        .where((p) => p.path == old.sourcePath)
+        .firstOrNull;
+    throw KubeFailure(
+      KubeFailureKind.other,
+      'Konteks "${old.name}" tidak ada lagi di kubeconfig $file.',
+      hint:
+          problem?.message ??
+          'Mungkin dihapus, diganti nama, atau berkasnya tidak lagi dibaca. '
+              'Buka cluster lain dari daftar, atau pulihkan konteks itu lalu '
+              'coba lagi.',
+    );
   }
 
   /// Berkas kubeconfig tambahan yang dipilih pengguna.

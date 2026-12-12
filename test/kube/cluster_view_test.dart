@@ -608,13 +608,14 @@ void main() {
     WidgetTester tester,
     KubeContext ctx, {
     Map<String, Object> prefs = const {},
+    List<KubeContext> others = const [],
   }) async {
     await pumpWorkspace(
       tester,
       initialPrefs: prefs,
       overrides: [
         kubeconfigLoaderProvider.overrideWithValue(
-          (_) async => KubeconfigLoad(contexts: [ctx]),
+          (_) async => KubeconfigLoad(contexts: [ctx, ...others]),
         ),
         kubeconfigFilePickerProvider.overrideWithValue(() async => null),
         kubeEnvironmentProvider.overrideWithValue(() async => const {}),
@@ -715,7 +716,8 @@ void main() {
     await startApi(tester);
     seedLab(api);
     final ctx = fakeContext(api, namespace: 'default');
-    await pumpKubeWorkspace(tester, ctx);
+    final other = fakeContext(api, name: 'lain', namespace: 'team-a');
+    await pumpKubeWorkspace(tester, ctx, others: [other]);
     // Beranda hilang begitu ada tab, jadi pakai callback workspace yang
     // diberikan ke beranda (jalur yang sama dengan klik kartu).
     final open = tester
@@ -727,7 +729,6 @@ void main() {
       () => find.text('worker-crash').evaluate().isNotEmpty,
       reason: 'tab pertama',
     );
-    final other = fakeContext(api, name: 'lain', namespace: 'team-a');
     open(other);
     await pumpUntil(
       tester,

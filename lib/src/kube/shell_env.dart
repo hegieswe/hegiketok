@@ -23,7 +23,11 @@ typedef ProcessStarter =
     });
 
 /// Jalankan proses; saat [timeout] habis proses di-kill (SIGTERM, lalu
-/// SIGKILL setelah [grace]) dan hasil exit 124 dikembalikan.
+/// SIGKILL setelah [grace]) dan hasil exit 124 dikembalikan. Begitu [cancel]
+/// selesai, proses di-kill dengan cara yang sama (exit 125).
+///
+/// stdin langsung ditutup: tidak ada yang akan mengisinya, dan proses yang
+/// menunggu masukan (mis. meminta sandi) harus gagal, bukan menggantung.
 Future<ProcessResult> runKilling(
   String exe,
   List<String> args, {
@@ -32,6 +36,7 @@ Future<ProcessResult> runKilling(
   Duration timeout = const Duration(seconds: 30),
   Duration grace = const Duration(seconds: 2),
   ProcessStarter? start,
+  Future<void>? cancel,
 }) async {
   final p = await (start ?? Process.start)(
     exe,
@@ -39,6 +44,11 @@ Future<ProcessResult> runKilling(
     environment: environment,
     includeParentEnvironment: includeParentEnvironment,
   );
+  try {
+    // Proses bisa sudah selesai: pipa yang putus bukan masalah.
+    p.stdin.done.ignore();
+    p.stdin.close().ignore();
+  } catch (_) {}
   final outBuf = StringBuffer();
   final errBuf = StringBuffer();
   final subs = <StreamSubscription<String>>[];
@@ -62,13 +72,21 @@ Future<ProcessResult> runKilling(
 
   // Future terpisah dari sentinel: exit code -1 sah (mis. SIGHUP).
   var timedOut = false;
+  var cancelled = false;
   var code = 0;
   try {
-    code = await p.exitCode.timeout(timeout);
+    code = await Future.any([
+      p.exitCode,
+      if (cancel != null)
+        cancel.then((_) {
+          cancelled = true;
+          return 125;
+        }),
+    ]).timeout(timeout);
   } on TimeoutException {
     timedOut = true;
   }
-  if (timedOut) {
+  if (timedOut || cancelled) {
     p.kill();
     try {
       await p.exitCode.timeout(grace);
@@ -86,6 +104,7 @@ Future<ProcessResult> runKilling(
     unawaited(sub.cancel());
   }
   if (timedOut) return ProcessResult(p.pid, 124, '', 'timeout');
+  if (cancelled) return ProcessResult(p.pid, 125, '', 'dibatalkan');
   return ProcessResult(p.pid, code, outBuf.toString(), errBuf.toString());
 }
 

@@ -55,6 +55,10 @@ class KubeResourceType {
 
   bool supports(String verb) => verbs.contains(verb);
 
+  /// Resource yang sama, mungkin lewat versi API lain.
+  bool sameResource(KubeResourceType other) =>
+      other.group == group && other.plural == plural;
+
   @override
   bool operator ==(Object other) =>
       other is KubeResourceType &&
@@ -227,9 +231,28 @@ class KubeClient {
   /// Batas waktu memperoleh kredensial (plugin exec 120 dtk + cadangan).
   static const credentialTimeout = Duration(seconds: 130);
 
-  /// Kredensial terakhir yang sudah di-invalidate karena 401, agar beberapa
-  /// permintaan paralel yang sama-sama kena 401 tidak memicu login berulang.
-  KubeCredential? _rejected;
+  /// Hasil tiap permintaan bagi keadaan koneksi: null = server menjawab (juga
+  /// bila jawabannya 403/404/5xx), selain itu kegagalan jaringan, TLS, atau
+  /// kredensial. Tidak dipanggil lagi setelah [close].
+  void Function(KubeFailure? failure)? onOutcome;
+  bool _closed = false;
+
+  /// [KubeFailure] untuk [e], sekaligus melaporkannya ke [onOutcome].
+  KubeFailure _fail(Object e) {
+    final f = describeKubeError(e, context: context);
+    switch (f.kind) {
+      case KubeFailureKind.unreachable ||
+          KubeFailureKind.tls ||
+          KubeFailureKind.auth:
+        if (!_closed) onOutcome?.call(f);
+      default:
+    }
+    return f;
+  }
+
+  void _answered() {
+    if (!_closed) onOutcome?.call(null);
+  }
 
   /// Jam lokal; diganti di tes.
   DateTime Function() localClock = DateTime.now;
@@ -503,7 +526,7 @@ class KubeClient {
     void fail(Object e, [StackTrace? st]) {
       stopTimers();
       if (c.isClosed) return;
-      c.addError(describeKubeError(e, context: context), st);
+      c.addError(_fail(e), st);
       c.close();
     }
 
@@ -562,6 +585,7 @@ class KubeClient {
       sub = parseWatchLines(
         res.map<List<int>>((chunk) {
           kick();
+          _answered();
           return chunk;
         }),
       ).listen(
@@ -600,7 +624,10 @@ class KubeClient {
     return c.stream;
   }
 
-  void close() => transport.close();
+  void close() {
+    _closed = true;
+    transport.close();
+  }
 
   // --- Inti permintaan ---------------------------------------------------
 
@@ -632,7 +659,7 @@ class KubeClient {
       return j;
     } catch (e) {
       deadline?.cancel();
-      throw describeKubeError(e, context: context);
+      throw _fail(e);
     }
   }
 
@@ -659,7 +686,8 @@ class KubeClient {
     ),
   );
 
-  /// Kirim permintaan; 401 → invalidate kredensial lalu ulang sekali.
+  /// Kirim permintaan; 401 → ulang sekali dengan kredensial baru (lihat
+  /// [KubeCredentialProvider.rejected]).
   /// Status non-2xx dilempar sebagai [KubeApiException] (body sudah dibaca).
   ///
   /// Setiap percobaan punya [_Deadline] sendiri (dimulai SETELAH kredensial
@@ -700,16 +728,23 @@ class KubeClient {
         rethrow;
       }
       _readClock(res);
-      if (res.statusCode == 401 && attempt == 0) {
-        await d.readBody(res).then((_) {}, onError: (_) {});
-        d.cancel();
-        // Batas waktu habis saat membuang body 401: jangan login ulang.
-        if (d.expired) throw d.error;
-        if (!identical(cred, _rejected)) {
-          _rejected = cred;
-          credentials.invalidate();
+      if (res.statusCode == 401) {
+        // Dengan batas waktu yang habis saat membuang body, jangan login
+        // ulang.
+        if (attempt > 0) {
+          credentials.rejected(cred, afterLogin: true);
+        } else if (!d.expired && credentials.rejected(cred)) {
+          await d.readBody(res).then((_) {}, onError: (_) {});
+          d.cancel();
+          if (d.expired) throw d.error;
+          continue;
         }
-        continue;
+      } else if (res.statusCode < 300 ||
+          (res.statusCode >= 400 && res.statusCode < 500)) {
+        credentials.accepted(cred);
+        _answered();
+      } else if (res.statusCode >= 500) {
+        _answered();
       }
       if (res.statusCode < 200 || res.statusCode > 299) {
         final err = await _apiError(res, d, _requestInfo(method, path, query));
