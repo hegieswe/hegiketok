@@ -22,9 +22,13 @@ class _Match {
 ///
 /// Dipakai ulang oleh sesi lokal maupun SSH; berubah langsung saat tema diganti.
 class SessionView extends ConsumerStatefulWidget {
-  const SessionView(this.terminal, {super.key});
+  const SessionView(this.terminal, {super.key, this.focusNode});
 
   final Terminal terminal;
+
+  /// Simpul fokus milik pemanggil, yang lalu mengatur fokusnya sendiri. null:
+  /// terminal punya simpulnya sendiri dan langsung mengambil fokus.
+  final FocusNode? focusNode;
 
   @override
   ConsumerState<SessionView> createState() => _SessionViewState();
@@ -268,7 +272,8 @@ class _SessionViewState extends ConsumerState<SessionView> {
               widget.terminal,
               controller: _termController,
               scrollController: _scrollController,
-              autofocus: true,
+              focusNode: widget.focusNode,
+              autofocus: widget.focusNode == null,
               onSecondaryTapDown: (details, _) => _showContextMenu(details),
               padding: const EdgeInsets.all(8),
               theme: preset.theme,

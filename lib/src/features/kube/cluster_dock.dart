@@ -33,6 +33,10 @@ abstract class DockItem {
   /// Menutupnya menghentikan sesuatu yang masih berjalan: tanya dulu.
   bool get needsCloseConfirm;
 
+  /// Yang terjadi pada isinya bila ditutup sekarang, sejujurnya; tampil di
+  /// konfirmasi. Hanya dipakai bila [needsCloseConfirm].
+  String get closeWarning;
+
   /// Simpul fokus isinya (terminal, daftar log, ...). Dock memberinya fokus
   /// saat bagian mana pun dari dock diklik. Dibuang oleh item.
   FocusNode get focusNode;
@@ -96,6 +100,9 @@ class DockController extends ChangeNotifier {
   bool get disposed => _disposed;
   bool _disposed = false;
 
+  /// Konfirmasi tutup sedang tampil.
+  bool _asking = false;
+
   /// Tampilkan [i], ditambahkan bila belum ada. Sesudah dock dibuang, [i]
   /// langsung dibuang.
   void open(DockItem i) {
@@ -141,20 +148,77 @@ Future<void> confirmCloseDockItem(
   DockController dock,
   DockItem item,
 ) async {
-  if (item.needsCloseConfirm) {
-    final color = item.danger ? AppTheme.danger : AppTheme.accent;
+  final ok = await confirmEndDockItems(
+    context,
+    dock,
+    items: [item],
+    title: 'Tutup "${item.title}"?',
+    action: 'Tutup',
+  );
+  if (ok) dock.close(item); // mungkin sudah ditutup selagi dialog terbuka
+}
+
+/// Satu pertanyaan untuk semua [items] (bawaan: seluruh isi [dock]) yang
+/// [DockItem.needsCloseConfirm], sebelum tindakan yang mengakhirinya. true =
+/// lanjutkan; tanpa bertanya bila tidak ada yang perlu ditanyakan.
+Future<bool> confirmEndDockItems(
+  BuildContext context,
+  DockController dock, {
+  required String title,
+  required String action,
+  List<DockItem>? items,
+}) async {
+  final live = [
+    for (final i in items ?? dock.items)
+      if (i.needsCloseConfirm) i,
+  ];
+  if (live.isEmpty) return true;
+  if (dock._asking) return false; // ditekan dua kali
+  dock._asking = true;
+  final danger = live.any((i) => i.danger);
+  TextStyle muted() => TextStyle(color: AppTheme.textMuted, fontSize: 13);
+  try {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(
-          'Tutup "${item.title}"?',
+          title,
           maxLines: 3,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(color: AppTheme.textPrimary, fontSize: 16),
         ),
-        content: Text(
-          'Yang masih berjalan di dalamnya akan dihentikan.',
-          style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (items == null) ...[
+                Text('Masih berjalan di tab ini:', style: muted()),
+                const SizedBox(height: 6),
+                for (final i in live)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      '•  ${i.title}',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+              ],
+              // Beberapa shell cukup satu penjelasan.
+              for (final (n, w) in {
+                for (final i in live) i.closeWarning,
+              }.indexed) ...[
+                if (n > 0) const SizedBox(height: 8),
+                Text(w, style: muted()),
+              ],
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -166,17 +230,18 @@ Future<void> confirmCloseDockItem(
             key: const Key('kube.dock.confirmClose'),
             onPressed: () => Navigator.pop(context, true),
             style: FilledButton.styleFrom(
-              backgroundColor: color,
+              backgroundColor: danger ? AppTheme.danger : AppTheme.accent,
               foregroundColor: AppTheme.onAccent,
             ),
-            child: const Text('Tutup'),
+            child: Text(action),
           ),
         ],
       ),
     );
-    if (ok != true) return;
+    return ok == true;
+  } finally {
+    dock._asking = false;
   }
-  dock.close(item); // mungkin sudah ditutup selagi dialog terbuka
 }
 
 const _headerHeight = 34.0;
@@ -274,7 +339,40 @@ class _ClusterDockState extends State<ClusterDock> {
     });
   }
 
+  /// Seperti [_leave], juga selagi dock menutupi seluruh tab.
+  void _leaveDock() {
+    if (!_dock.maximized) return _leave();
+    _dock.maximized = false;
+    // Tabelnya baru bisa difokus setelah tampil lagi.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _leave();
+    });
+  }
+
+  /// ⌘J: berpindah antara dock dan tabel. Esc tidak cukup, karena terminal
+  /// memakainya sendiri; shell tidak pernah menerima tombol ⌘.
+  static bool _isSwitch(KeyEvent e) {
+    final kb = HardwareKeyboard.instance;
+    return e is KeyDownEvent &&
+        e.logicalKey == LogicalKeyboardKey.keyJ &&
+        kb.isMetaPressed &&
+        !kb.isControlPressed &&
+        !kb.isAltPressed &&
+        !kb.isShiftPressed;
+  }
+
+  KeyEventResult _onContentKey(FocusNode _, KeyEvent e) {
+    final item = _dock.active;
+    if (item == null || !_isSwitch(e)) return KeyEventResult.ignored;
+    item.focusNode.requestFocus();
+    return KeyEventResult.handled;
+  }
+
   KeyEventResult _onKey(FocusNode _, KeyEvent e) {
+    if (_isSwitch(e)) {
+      _leaveDock();
+      return KeyEventResult.handled;
+    }
     if (e is! KeyDownEvent || e.logicalKey != LogicalKeyboardKey.escape) {
       return KeyEventResult.ignored;
     }
@@ -310,7 +408,11 @@ class _ClusterDockState extends State<ClusterDock> {
               offstage: max,
               child: ExcludeFocus(
                 excluding: max,
-                child: Focus(focusNode: _content, child: widget.child),
+                child: Focus(
+                  focusNode: _content,
+                  onKeyEvent: _onContentKey,
+                  child: widget.child,
+                ),
               ),
             ),
           ),
@@ -411,6 +513,24 @@ class _ClusterDockState extends State<ClusterDock> {
                       unawaited(confirmCloseDockItem(context, _dock, i)),
                 ),
             ],
+          ),
+        ),
+        Tooltip(
+          message:
+              'Pindahkan ketikan dari dock ke tabel. Tekan ⌘J lagi untuk '
+              'kembali ke dock.',
+          child: InkWell(
+            key: const Key('kube.dock.leave'),
+            canRequestFocus: false,
+            borderRadius: BorderRadius.circular(AppTheme.rSm),
+            onTap: _leaveDock,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              child: Text(
+                '⌘J ke tabel',
+                style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
+              ),
+            ),
           ),
         ),
         GhostIconButton(

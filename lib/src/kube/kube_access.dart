@@ -94,6 +94,9 @@ final class AccessLease {
   final int _epoch;
   bool _revoked = false;
 
+  /// Gugur selamanya: [issue] tidak akan pernah berfungsi lagi.
+  bool get expired => _revoked || _access._currentEpoch() != _epoch;
+
   /// Izin sekali pakai yang baru, tanpa bertanya lagi.
   AccessGrant issue() {
     if (_revoked) throw const AccessDenied(_expired);
@@ -151,6 +154,11 @@ final class KubeAccess extends ChangeNotifier {
 
   (ProtectionLevel?, bool, int) _state() =>
       (_level(), _globalReadOnly(), _currentEpoch());
+
+  /// Cluster ini sedang bertingkat Produksi, juga selama mode hanya-baca
+  /// global menyala: akses yang terbuka ditandai merah.
+  bool get production =>
+      !_disposed && _level() == ProtectionLevel.production;
 
   /// Keputusan saat ini, untuk menggambar tombol. BUKAN izin.
   AccessDecision check(KubeAction a, {String? target}) {

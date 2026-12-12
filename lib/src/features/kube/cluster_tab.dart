@@ -12,6 +12,7 @@ import '../../session/workspace_tab.dart';
 import 'cluster_dock.dart';
 import 'cluster_settings_dialog.dart';
 import 'cluster_view.dart';
+import 'exec_launcher.dart';
 import 'log_launcher.dart';
 
 /// Tab workspace untuk satu konteks Kubernetes. Menyambung saat dibuat (yaitu
@@ -44,6 +45,12 @@ class ClusterTab implements WorkspaceTab {
     access: access,
     dock: dock,
     settings: () => _container?.read(clusterSettingsRepositoryProvider),
+  );
+
+  late final shells = ShellLauncher(
+    session: session,
+    access: access,
+    dock: dock,
   );
 
   ProviderContainer? _container;
@@ -105,6 +112,7 @@ class ClusterTab implements WorkspaceTab {
           globalReadOnly: globalReadOnly,
           dock: dock,
           logs: logs,
+          shells: shells,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
         ),
@@ -115,6 +123,7 @@ class ClusterTab implements WorkspaceTab {
   @override
   void dispose() {
     logs.dispose();
+    shells.dispose();
     dock.dispose(); // isinya memakai sesi
     _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
     session.removeListener(access.refresh);

@@ -8,13 +8,16 @@
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' show ProviderScope;
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
+import 'package:nexus_term/src/features/kube/exec_view.dart' show ShellView;
 import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
@@ -965,6 +968,149 @@ void main() {
   });
 
   // ── Palet, mode hanya-baca global, pengaturan ──────────────────────────
+  // ── Shell container ────────────────────────────────────────────────────
+  /// Pod `web-1-a` dengan container `app` dan `proxy`; shell-nya menampilkan
+  /// contoh keluaran.
+  Future<FakeKubeApi> shellApi(WidgetTester tester, {bool shell = true}) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    api.onChannel = (c) {
+      if (!shell) {
+        c.send(
+          3,
+          utf8.encode(
+            '{"status":"Failure","reason":"InternalError","message":"exec: '
+            '\\"/bin/sh\\": stat /bin/sh: no such file or directory"}',
+          ),
+        );
+        unawaited(c.close());
+        return;
+      }
+      c.send(
+        1,
+        utf8.encode(
+          '\x1b[1;32mroot@web-1-a\x1b[0m:\x1b[1;34m/srv/app\x1b[0m# ls -l\r\n'
+          'total 24\r\n'
+          'drwxr-xr-x 2 root root 4096 Nov 30 08:12 \x1b[1;34mkonfigurasi\x1b[0m\r\n'
+          '-rwxr-xr-x 1 root root 9216 Nov 30 08:12 \x1b[1;32mlayanan\x1b[0m\r\n'
+          '-rw-r--r-- 1 root root  812 Nov 30 08:12 README\r\n'
+          '\x1b[1;32mroot@web-1-a\x1b[0m:\x1b[1;34m/srv/app\x1b[0m# ps\r\n'
+          '  PID TTY          TIME CMD\r\n'
+          '    1 ?        00:04:11 layanan\r\n'
+          '   88 pts/0    00:00:00 bash\r\n'
+          '\x1b[1;32mroot@web-1-a\x1b[0m:\x1b[1;34m/srv/app\x1b[0m# ',
+        ),
+      );
+    };
+    return api;
+  }
+
+  Future<void> pumpShell(
+    WidgetTester tester,
+    String theme,
+    FakeKubeApi api, {
+    bool prod = false,
+    bool min = false,
+  }) async {
+    final name = prod ? 'acme-prod' : 'dev-cluster';
+    await pumpCluster(
+      tester,
+      theme,
+      api,
+      name: name,
+      namespace: 'default',
+      width: min ? 800 : 1280,
+      height: min ? 520 : 800,
+      waitRows: false,
+      prefs: {
+        _kubeKey('/tes/config', name):
+            '{"protection":"${prod ? 'production' : 'careful'}"}',
+      },
+    );
+    await pumpUntil(tester, () => find.text('web-1-a').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await tester.tap(find.text('web-1-a'));
+    await pumpReal(tester, 10);
+    await tester.tap(find.byKey(const Key('kube.detail.shell')));
+    final app = find.byKey(const Key('kube.container.app'));
+    await pumpUntil(tester, () => app.evaluate().isNotEmpty, reason: 'pemilih');
+    await pumpReal(tester, 20);
+  }
+
+  Future<void> enterShell(WidgetTester tester, {bool prod = false}) async {
+    await tester.tap(find.byKey(const Key('kube.container.app')));
+    if (prod) {
+      final ok = find.byKey(const Key('kube.access.confirm'));
+      await pumpUntil(tester, () => ok.evaluate().isNotEmpty, reason: 'dialog');
+      await pumpReal(tester, 20);
+      await tester.tap(ok);
+    }
+    await pumpUntil(
+        tester, () => find.byType(ShellView).evaluate().isNotEmpty,
+        reason: 'shell');
+    await pumpReal(tester, 25);
+  }
+
+  for (final min in [false, true]) {
+    final size = min ? '-min' : '';
+    scene('kube shell${min ? ' jendela terkecil' : ''}', (tester, theme) async {
+      final api = await shellApi(tester);
+      await pumpShell(tester, theme, api, min: min);
+      await shoot(tester, 'kube-shell-picker$size-$theme');
+      await enterShell(tester);
+      await shoot(tester, 'kube-shell$size-$theme');
+      await tester.tap(find.byTooltip('Tutup Shell web-1-a · app'));
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-shell-close$size-$theme');
+      await tester.tap(find.text('Batal'));
+      await pumpReal(tester, 20);
+      api.channels.single
+        ..send(1, utf8.encode('exit\r\n'))
+        ..send(3, utf8.encode('{"status":"Success"}'));
+      unawaited(api.channels.single.close());
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-shell-ended$size-$theme');
+      await closeCluster(tester, api);
+    });
+
+    scene('kube shell produksi${min ? ' jendela terkecil' : ''}',
+        (tester, theme) async {
+      final api = await shellApi(tester);
+      await pumpShell(tester, theme, api, prod: true, min: min);
+      await tester.tap(find.byKey(const Key('kube.container.app')));
+      await pumpReal(tester, 25);
+      await shoot(tester, 'kube-shell-confirm$size-$theme');
+      await tester.tap(find.byKey(const Key('kube.access.confirm')));
+      await pumpReal(tester, 40);
+      await shoot(tester, 'kube-shell-prod$size-$theme');
+      await tester.runAsync(() => ProviderScope.containerOf(
+              tester.element(find.byType(WorkspaceScreen)))
+          .read(globalReadOnlyProvider.notifier)
+          .set(true));
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-shell-locked$size-$theme');
+      api.channels.single.destroy();
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-shell-lost$size-$theme');
+      await closeCluster(tester, api);
+    });
+
+    scene('kube shell tidak ada${min ? ' jendela terkecil' : ''}',
+        (tester, theme) async {
+      final api = await shellApi(tester, shell: false);
+      api.stallUpgrades = true;
+      await pumpShell(tester, theme, api, min: min);
+      await enterShell(tester);
+      await shoot(tester, 'kube-shell-connecting$size-$theme');
+      await closeCluster(tester, api);
+      final again = await shellApi(tester, shell: false);
+      await pumpShell(tester, theme, again, min: min);
+      await enterShell(tester);
+      await shoot(tester, 'kube-shell-none$size-$theme');
+      await closeCluster(tester, again);
+    });
+  }
+
   scene('kube palet', (tester, theme) async {
     final api = await labApi(tester);
     final session = fakeSession(api, name: 'acme-prod', namespace: 'default');

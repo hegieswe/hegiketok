@@ -135,6 +135,8 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   @override
   bool get needsCloseConfirm => false;
   @override
+  String get closeWarning => '';
+  @override
   Listenable get changes => const _Never();
 
   @override
