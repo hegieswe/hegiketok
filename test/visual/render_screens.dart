@@ -145,7 +145,7 @@ final _kubeLoad = KubeconfigLoad(
     _kctx('audit-readonly', '/Users/demo/.kube/config',
         'https://audit.example.com:8443'),
     _kctx('legacy-gke', '/Users/demo/kube/legacy.yaml',
-        'https://34.120.10.2', insecure: true, authProvider: 'gcp'),
+        'https://203.0.113.10', insecure: true, authProvider: 'gcp'),
     _kctx('k3d-hegilab', '/Users/demo/.kube/config', 'https://127.0.0.1:6550'),
   ],
   problems: const [
