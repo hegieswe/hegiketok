@@ -238,14 +238,16 @@ Docker, [k3d](https://k3d.io), and `kubectl`:
 ```bash
 ./testlab/lab.sh up          # SSH lab; provides the bastion
 ./testlab/lab.sh k8s-up      # create the cluster and its sample data
+./testlab/lab.sh k8s-wait    # wait until the sample data is ready (a few minutes)
 flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
 ./testlab/lab.sh k8s-down    # remove the cluster
 ```
 
-When the lab is not running, these tests are reported as skipped. They only
-accept the lab's own kubeconfig in `testlab/kube/` and refuse any server that
-is not the local lab, so they never touch your other clusters. To try the lab
-in the app, add `testlab/kube/config` as an extra kubeconfig file. See
+When the lab is not running, these tests are reported as skipped. If it is
+still starting, they fail and say what is missing; run `k8s-wait` first. They
+only accept the lab's own kubeconfig in `testlab/kube/` and refuse any server
+that is not the local lab, so they never touch your other clusters. To try the
+lab in the app, add `testlab/kube/config` as an extra kubeconfig file. See
 [testlab/README.md](testlab/README.md) (in Indonesian) for details.
 
 ### Visual review

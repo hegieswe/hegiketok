@@ -7,6 +7,7 @@
 #   ./lab.sh reset       matikan & hapus semua data lab
 #   ./lab.sh k8s-up      buat lab Kubernetes (k3d) di testlab/kube/
 #   ./lab.sh k8s-status  cek lab Kubernetes
+#   ./lab.sh k8s-wait    tunggu sampai isi lab Kubernetes siap
 #   ./lab.sh k8s-down    hapus lab Kubernetes
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -75,6 +76,7 @@ case "${1:-help}" in
   reset) docker compose down -v ;;
   k8s-up) k8s/cluster.sh up ;;
   k8s-status) k8s/cluster.sh status ;;
+  k8s-wait) k8s/cluster.sh wait ;;
   k8s-down) k8s/cluster.sh down ;;
   ssh-config)
     echo "# ── Lab HegiKetok (127.0.0.1 saja) ──"
@@ -93,5 +95,5 @@ case "${1:-help}" in
       echo
     done
     ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,11p' "$DIR/lab.sh" | sed 's/^# \{0,1\}//' ;;
 esac

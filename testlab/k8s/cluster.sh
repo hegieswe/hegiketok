@@ -2,6 +2,7 @@
 # Lab Kubernetes lokal (k3d) untuk HegiKetok. Terisolasi: tidak menyentuh ~/.kube.
 #   ./cluster.sh up      buat cluster, seed, tulis kubeconfig ke ../kube/
 #   ./cluster.sh status  cek cluster, limited.config, via-bastion.config
+#   ./cluster.sh wait    tunggu sampai semua isi contoh siap
 #   ./cluster.sh down    hapus cluster & kubeconfig
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -120,7 +121,7 @@ up() {
   make_via_bastion
   guard_server "$LIMITED"
   echo "Kubeconfig: $CFG, $LIMITED, $VIA"
-  echo "Pod 'load' (500 replika) butuh beberapa menit untuk Running semua."
+  echo "Isi contoh (mis. 500 pod 'load') butuh beberapa menit; tunggu dengan ./lab.sh k8s-wait."
 }
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
@@ -165,6 +166,65 @@ status() {
   else echo "  tidak ada $VIA"; fi
 }
 
+# Cetak isi contoh yang belum siap, dipisah "; " (kosong = siap). Padanan
+# labPending() di test/support/kube_lab.dart; ubah keduanya.
+pending() {
+  local metrics
+  metrics=$(kc get --raw /apis/metrics.k8s.io/v1beta1/nodes 2>/dev/null \
+    | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))' 2>/dev/null) || metrics=0
+  kc get pods,jobs,events -A -o json | python3 -c '
+import json, sys
+metrics = int(sys.argv[1])
+items = json.load(sys.stdin)["items"]
+pods = lambda ns, app: [o for o in items if o["kind"] == "Pod"
+    and o["metadata"]["namespace"] == ns
+    and o["metadata"].get("labels", {}).get("app") == app]
+cs = lambda pod: pod["status"].get("containerStatuses") or []
+ready = lambda pod: bool(cs(pod)) and all(c["ready"] for c in cs(pod))
+shop = lambda app: [c for p in pods("shop", app) for c in cs(p)]
+oom = lambda s: (s or {}).get("terminated", {}).get("reason") == "OOMKilled"
+out = []
+for ns, app, want in [("shop", "api", 3), ("shop", "web", 2), ("batch", "db", 2),
+                      ("batch", "node-agent", 3), ("team-a", "sample", 1),
+                      ("load", "pause", 500)]:
+    n = sum(map(ready, pods(ns, app)))
+    if n < want:
+        out.append(f"pod {ns}/{app} siap {n}/{want}")
+backoff = any(o["kind"] == "Event" and o.get("reason") == "BackOff"
+              and o["involvedObject"]["name"].startswith("crasher-")
+              and (o.get("count") or 0) > 1 for o in items)
+if not (backoff and any(c["restartCount"] > 0 for c in shop("crasher"))):
+    out.append("crasher belum CrashLoopBackOff")
+if not any(oom(c.get("state")) or oom(c.get("lastState")) for c in shop("hungry")):
+    out.append("hungry belum OOMKilled")
+if not any(c["state"].get("waiting", {}).get("reason") in ("ImagePullBackOff", "ErrImagePull")
+           for c in shop("worker")):
+    out.append("worker belum ImagePullBackOff")
+if not pods("shop", "pending"):
+    out.append("pod shop/pending belum ada")
+if not any(o["kind"] == "Job" and o["metadata"]["name"].startswith("tick-")
+           and any(c["type"] == "Complete" and c["status"] == "True"
+                   for c in o["status"].get("conditions") or []) for o in items):
+    out.append("CronJob batch/tick belum selesai sekali")
+if metrics < 3:
+    out.append(f"metrik node {metrics}/3")
+print("; ".join(out))
+' "$metrics"
+}
+
+wait_ready() { # batas waktu dalam detik: K8S_WAIT (bawaan 900)
+  [ -f "$CFG" ] || die "belum ada $CFG; jalankan k8s-up dulu."
+  guard_server "$CFG"
+  local limit=$((SECONDS + ${K8S_WAIT:-900})) now last=""
+  while :; do
+    now=$(pending 2>/dev/null) || now="API server belum menjawab"
+    if [ -z "$now" ]; then echo "Lab siap."; return 0; fi
+    if [ "$now" != "$last" ]; then echo "Lab masih menyiapkan: $now"; last=$now; fi
+    [ "$SECONDS" -lt "$limit" ] || die "lab belum siap setelah ${K8S_WAIT:-900} detik."
+    sleep 5
+  done
+}
+
 down() {
   if docker inspect "$BASTION" >/dev/null 2>&1; then
     docker network disconnect "$NET" "$BASTION" >/dev/null 2>&1 || true
@@ -177,6 +237,7 @@ down() {
 case "${1:-help}" in
   up) up ;;
   status) status ;;
+  wait) wait_ready ;;
   down) down ;;
-  *) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,6p' "$HERE/cluster.sh" | sed 's/^# \{0,1\}//' ;;
 esac

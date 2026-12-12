@@ -152,7 +152,7 @@ class KubeCredentialProvider {
     final gen = _generation;
     if (exec.interactiveMode == 'Always') {
       throw KubeAuthException(
-        'Plugin `${exec.command}` butuh login interaktif.',
+        'Plugin `${exec.displayCommand}` butuh login interaktif.',
         hint: 'Jalankan sekali di terminal, lalu coba lagi.',
       );
     }
@@ -182,7 +182,7 @@ class KubeCredentialProvider {
     if (r.exitCode != 0) {
       final err = _summary(r.stderr.toString());
       throw KubeAuthException(
-        'Plugin `${exec.command}` gagal (exit ${r.exitCode})'
+        'Plugin `${exec.displayCommand}` gagal (exit ${r.exitCode})'
         '${err.isEmpty ? '.' : ': $err'}',
         hint: 'Coba jalankan perintah yang sama di terminal untuk melihat '
             'penyebabnya (misalnya sesi login sudah habis).',
@@ -194,7 +194,7 @@ class KubeCredentialProvider {
   }
 
   KubeAuthException _timedOut(KubeExecConfig exec) => KubeAuthException(
-    'Plugin login `${exec.command}` tidak selesai dalam '
+    'Plugin login `${exec.displayCommand}` tidak selesai dalam '
     '${kExecPluginTimeout.inSeconds} detik.',
     hint:
         'Bila plugin membuka browser untuk login, selesaikan login di sana; '
@@ -202,9 +202,9 @@ class KubeCredentialProvider {
   );
 
   KubeAuthException _notFound(KubeExecConfig exec) => KubeAuthException(
-    'Plugin `${exec.command}` tidak bisa dijalankan.',
+    'Plugin `${exec.displayCommand}` tidak bisa dijalankan.',
     hint:
-        'Karena perintah `${exec.command}` tidak ditemukan di PATH shell '
+        'Karena perintah `${exec.displayCommand}` tidak ditemukan di PATH shell '
         'login. Pasang perintahnya atau tambahkan ke PATH di profil shell '
         'Anda.',
   );
@@ -216,7 +216,7 @@ class KubeCredentialProvider {
 
   KubeCredential _parse(String out, KubeExecConfig exec) {
     final bad = KubeAuthException(
-      'Keluaran plugin `${exec.command}` bukan ExecCredential yang valid.',
+      'Keluaran plugin `${exec.displayCommand}` bukan ExecCredential yang valid.',
       hint: 'Pastikan plugin mencetak JSON ExecCredential ke stdout.',
     );
     final Object? j;

@@ -3,6 +3,11 @@
 // kecuali satu pod uji bernama unik yang selalu dihapus lagi.
 //
 // Pemilihan server dijaga oleh ../support/kube_lab.dart.
+//
+// Batas waktu di atas jumlah semua penantian _until (30 dtk) di satu tes.
+@Timeout(Duration(minutes: 4))
+library;
+
 import 'dart:convert';
 import 'dart:io';
 
@@ -86,6 +91,8 @@ Future<void> main() async {
   final bastionSkip = skip ?? await kubeLabBastionSkipReason();
 
   group('lab, admin', () {
+    setUpAll(expectLabReady);
+
     test('connect: versi, discovery dengan CRD lab, namespace', () async {
       final s = labSession();
       final sw = Stopwatch()..start();
@@ -227,24 +234,15 @@ Future<void> main() async {
       final store = s.store(_type(s, '', 'pods'), {'team-a'});
       await _until(store, () => store.live, 'watch terbuka');
 
-      final name =
-          'hegi-probe-$pid-${DateTime.now().microsecondsSinceEpoch}';
-      Future<void> delete() => labKubectl([
-        'delete',
-        'pod',
-        name,
-        '-n',
-        'team-a',
-        '--ignore-not-found',
-        '--grace-period=1',
-      ]);
+      final name = newLabProbeName();
       // Didaftarkan sebelum membuat: terhapus juga bila tes gagal.
-      addTearDown(delete);
+      addTearDown(() => deleteLabProbes(name));
       await labKubectl([
         'run',
         name,
         '-n',
-        'team-a',
+        labProbeNamespace,
+        '--labels=$labProbeLabel',
         '--image=registry.k8s.io/pause:3.9',
         '--restart=Never',
       ]);
@@ -257,7 +255,7 @@ Future<void> main() async {
             statusOf(store.type, store.find('team-a', name)!).text == 'Running',
         'MODIFIED → Running',
       );
-      await delete();
+      await deleteLabProbes(name);
       await _until(store, () => store.find('team-a', name) == null, 'DELETED');
       expect(store.live, isTrue, reason: 'semuanya lewat satu watch');
       expect(store.failure, isNull);
@@ -422,6 +420,8 @@ Future<void> main() async {
   }, skip: skip);
 
   group('lab, akun terbatas di team-a', () {
+    setUpAll(expectLabReady);
+
     test('namespace jatuh ke milik konteks; deployments team-b ditolak dengan '
         'alasan', () async {
       final s = labSession(labLimitedConfig);
@@ -484,6 +484,8 @@ Future<void> main() async {
   }, skip: skip);
 
   group('lab, lewat bastion SSH', () {
+    setUpAll(expectLabReady);
+
     test('connect & list Pods; sertifikat dicocokkan dengan nama server',
         () async {
       final s = labBastionSession();

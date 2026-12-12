@@ -216,6 +216,16 @@ KubeFailure describeKubeError(Object error, {KubeContext? context}) {
     );
   }
 
+  // Teks galat pemrograman (mis. ArgumentError) mengutip nilainya, yang bisa
+  // berupa token.
+  if (error is Error) {
+    return KubeFailure(
+      KubeFailureKind.other,
+      'Permintaan ke Kubernetes gagal karena galat internal '
+      '(${error.runtimeType}).',
+    );
+  }
+
   return KubeFailure(
     KubeFailureKind.other,
     'Permintaan ke Kubernetes gagal: ${_short(error.toString())}',
@@ -289,7 +299,7 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
             ? 'Kredensial ditolak oleh API server.'
             : 'Kredensial ditolak oleh cluster "$clusterName".',
         hint: exec != null
-            ? 'Plugin login "${exec.command}" sudah dijalankan ulang tetapi '
+            ? 'Plugin login "${exec.displayCommand}" sudah dijalankan ulang tetapi '
                   'tokennya tetap ditolak. Login ulang di terminal, lalu '
                   'sambungkan lagi.'
             : 'Token mungkin kedaluwarsa atau dicabut. Login ulang (mis. '

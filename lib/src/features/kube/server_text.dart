@@ -22,17 +22,19 @@ class ServerText extends StatelessWidget {
 
     final head = text.substring(0, slash).characters;
     final tail = text.substring(slash);
-    final painter = TextPainter(
-      maxLines: 1,
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
-    );
     final full = DefaultTextStyle.of(context).style.merge(style);
+    final direction = Directionality.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
     Size measure(String s) {
-      painter
-        ..text = TextSpan(text: s, style: full)
-        ..layout();
-      return painter.size;
+      final painter = TextPainter(
+        text: TextSpan(text: s, style: full),
+        maxLines: 1,
+        textDirection: direction,
+        textScaler: scaler,
+      )..layout();
+      final size = painter.size;
+      painter.dispose();
+      return size;
     }
 
     final size = measure(text);

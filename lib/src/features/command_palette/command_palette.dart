@@ -577,11 +577,15 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                         ),
                       ),
                       if (cluster != null)
-                        ServerText(
-                          subtitle!,
-                          style: TextStyle(
-                            color: AppTheme.textMuted,
-                            fontSize: 11.5,
+                        // Dua alamat panjang bisa terpotong sama.
+                        Tooltip(
+                          message: subtitle!,
+                          child: ServerText(
+                            subtitle,
+                            style: TextStyle(
+                              color: AppTheme.textMuted,
+                              fontSize: 11.5,
+                            ),
                           ),
                         )
                       else if (subtitle != null)
