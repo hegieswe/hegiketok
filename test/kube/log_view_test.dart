@@ -298,7 +298,9 @@ void main() {
     await pumpTab(tester);
     await tester.tap(cell('web-1-a'));
     const reason = 'Butuh izin get pods/log di namespace default.';
-    await pumpUntil(tester, () => find.byTooltip(reason).evaluate().isNotEmpty,
+    final denied =
+        find.byTooltip('$reason\nKlik untuk memeriksa izinnya lagi.');
+    await pumpUntil(tester, () => denied.evaluate().isNotEmpty,
         reason: 'alasan');
     await tester.tap(find.byKey(const Key('kube.detail.log')),
         warnIfMissed: false);
@@ -313,6 +315,12 @@ void main() {
         reason: 'pesan');
     expect(api.logStreams, isEmpty);
     expect(tab!.dock.items, isEmpty);
+
+    // Izinnya baru diberikan: tombol yang sama memeriksa lagi dan membukanya.
+    api.accessPolicy = (_) => true;
+    await tester.tap(find.byKey(const Key('kube.detail.log')));
+    await pumpUntil(tester, () => tab!.dock.items.isNotEmpty, reason: 'log');
+    await pumpUntil(tester, () => denied.evaluate().isEmpty);
     await finish(tester);
   });
 

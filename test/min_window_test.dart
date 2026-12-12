@@ -35,6 +35,12 @@ void main() {
     await pressChord(tester, LogicalKeyboardKey.comma);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull, reason: 'pengaturan');
+    await tester.scrollUntilVisible(
+      find.text('⌘J'),
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('Pindah antara dock dan tabel cluster'), findsOneWidget);
     await pressChord(tester, LogicalKeyboardKey.comma);
     await tester.pumpAndSettle();
 

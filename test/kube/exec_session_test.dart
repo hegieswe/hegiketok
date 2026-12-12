@@ -17,7 +17,12 @@ import 'package:nexus_term/src/kube/protection.dart';
 import '../support/fake_kube_api.dart';
 
 const _execPath = '/api/v1/namespaces/shop/pods/api-0/exec';
+const _podPath = '/api/v1/namespaces/shop/pods/api-0';
 const _secret = 'ISI-RAHASIA';
+
+Map<String, dynamic> _pod([String uid = 'uid-1']) => {
+  'metadata': {'name': 'api-0', 'namespace': 'shop', 'uid': uid},
+};
 
 Future<void> _until(bool Function() cond, String what) async {
   final sw = Stopwatch()..start();
@@ -76,6 +81,7 @@ void main() {
   var readOnly = false;
   var route = 'a';
   var confirms = 0;
+  var late = Duration.zero; // jam izin dimajukan
   final sessions = <ExecSession>[];
 
   KubeClient newClient({RawDialer? dial}) {
@@ -104,7 +110,11 @@ void main() {
     readOnly = false;
     route = 'a';
     confirms = 0;
+    late = Duration.zero;
+    final watch = Stopwatch()..start();
+    api.emit(FakeKubeApi.pods, _pod());
     access = KubeAccess(
+      clock: () => watch.elapsed + late,
       level: () => level,
       globalReadOnly: () => readOnly,
       routeIdentity: () => route,
@@ -138,6 +148,7 @@ void main() {
       namespace: 'shop',
       pod: 'api-0',
       container: 'app',
+      uid: 'uid-1',
     );
     sessions.add(s);
     return s;
@@ -172,7 +183,7 @@ void main() {
 
       s.terminal.resize(101, 31);
       await _until(() => s.connected.value, 'terbuka');
-      expect(api.requestCount(''), 1);
+      expect(api.requestCount(_execPath), 1);
       final q = api.channels.single.uri.queryParametersAll;
       expect(q['container'], ['app']);
       expect(q['tty'], ['true']);
@@ -283,6 +294,142 @@ void main() {
       final e = await end(s);
       expect(e.reason, contains('tidak ditemukan'));
       expect(e.websocketUnsupported, isFalse);
+    });
+  });
+
+  group('pod yang disetujui', () {
+    Future<ExecSession> starting() async {
+      final s = await create();
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      return s;
+    }
+
+    /// Berakhir dengan [reason]; tidak ada yang tampil, terkirim, atau
+    /// tertinggal terbuka.
+    Future<void> refused(ExecSession s, Matcher reason) async {
+      var opened = false;
+      s.connected.addListener(() => opened |= s.connected.value);
+      final e = await end(s);
+      expect(e.reason, reason);
+      expect(opened, isFalse);
+      expect(screen(s), isNot(contains(_secret)));
+      expect(api.requestCount(_execPath), 1);
+      final ch = api.channels.single;
+      await _until(() => ch.closed, 'kanal tertutup');
+      expect(ch.received, isEmpty);
+    }
+
+    test('wajar: satu exec, lalu satu pemeriksaan sesudahnya', () async {
+      await open();
+      expect([for (final u in api.requestUris) u.path], [_execPath, _podPath]);
+    });
+
+    test('diganti pod bernama sama: ditutup tanpa menampilkan apa pun', () async {
+      api.onChannel = (c) {
+        c.out(_secret);
+        api.emit(FakeKubeApi.pods, _pod('uid-BARU'));
+      };
+      await refused(await starting(), contains('sudah diganti'));
+    });
+
+    test('dihapus', () async {
+      api.onChannel = (c) {
+        c.out(_secret);
+        api.emit(FakeKubeApi.pods, _pod(), event: 'DELETED');
+      };
+      await refused(await starting(), contains('sudah tidak ada'));
+    });
+
+    for (final (what, status, body) in [
+      ('galat server', 500, 'rusak'),
+      ('tidak diizinkan', 403, '{"kind":"Status","reason":"Forbidden"}'),
+      ('tanpa uid', 200, '{"metadata":{"name":"api-0"}}'),
+    ]) {
+      test('pemeriksaan gagal ($what): ditutup', () async {
+        api.override(_podPath, body, status: status);
+        api.onChannel = (c) => c.out(_secret);
+        await refused(await starting(), contains('tidak bisa dipastikan'));
+      });
+    }
+
+    test('pemeriksaan tidak dijawab: dibatasi waktu', () async {
+      api.override(_podPath, '{', stall: true);
+      final s = await create();
+      s
+        ..identityTimeout = const Duration(milliseconds: 150)
+        ..start()
+        ..terminal.resize(80, 24);
+      await refused(s, contains('tidak bisa dipastikan'));
+    });
+
+    test('belum ada yang terkirim atau tampil selama pemeriksaan', () async {
+      api.onChannel = (c) {
+        c.out(_secret);
+        api.latency = const Duration(milliseconds: 300);
+      };
+      final s = await starting();
+      await _until(() => api.requestUris.length == 2, 'pemeriksaan dimulai');
+      s
+        ..writeInput('rm')
+        ..terminal.textInput('rm')
+        ..terminal.resize(90, 25);
+      await _settle(100);
+      final ch = api.channels.single;
+      expect(s.connected.value, isFalse);
+      expect(screen(s), isNot(contains(_secret)));
+      expect(ch.received, isEmpty);
+      await _until(() => screen(s).contains(_secret), 'keluaran');
+      s.writeInput('x');
+      await _until(() => ch.input.isNotEmpty, 'x');
+      expect(ch.input, 'x');
+      expect(ch.sizes, [(90, 25)]);
+    });
+
+    test('ditutup selama pemeriksaan: kanalnya ikut tertutup', () async {
+      api.override(_podPath, '{', stall: true);
+      final s = await starting();
+      await _until(() => api.requestUris.length == 2, 'pemeriksaan dimulai');
+      s.dispose();
+      final ch = api.channels.single;
+      await _until(() => ch.closed, 'kanal tertutup');
+      expect(ch.received, isEmpty);
+    });
+
+    for (final (what, change, reason) in [
+      ('hanya-baca menyala', () => readOnly = true, 'hanya-baca'),
+      ('jalur berganti', () => route = 'b', 'jalur lain'),
+    ]) {
+      test('$what selama pemeriksaan: ditutup', () async {
+        api.onChannel = (c) {
+          c.out(_secret);
+          api.latency = const Duration(milliseconds: 200);
+        };
+        final s = await starting();
+        await _until(() => api.requestUris.length == 2, 'pemeriksaan dimulai');
+        change();
+        access.refresh();
+        await refused(s, contains(reason));
+      });
+    }
+
+    test('shell selesai selama pemeriksaan: alasannya tetap sampai', () async {
+      api.onChannel = (c) {
+        api.latency = const Duration(milliseconds: 200);
+        c.status(_internal('exec: "/bin/sh": no such file or directory'));
+        unawaited(c.close());
+      };
+      expect((await end(await starting())).noShell, isTrue);
+    });
+
+    test('ukuran baru ada setelah izin kedaluwarsa: 0 permintaan', () async {
+      final s = await create();
+      s.start();
+      late = const Duration(seconds: 31);
+      s.terminal.resize(80, 24);
+      expect((await end(s)).reason, contains('tidak berlaku'));
+      expect(api.requestCount(''), 0);
     });
   });
 

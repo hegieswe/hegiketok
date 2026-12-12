@@ -3,7 +3,8 @@
 //
 // Persetujuan hanya berlaku untuk yang ditampilkan. Pod-nya dibaca ulang
 // sebelum memilih dan sesudah tiap dialog: nama yang sama dengan uid lain
-// adalah pod lain.
+// adalah pod lain. Pemeriksaan terakhir ada di `ExecSession`, setelah shell
+// dibuka dan sebelum bisa dipakai.
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -17,7 +18,7 @@ import 'access_dialog.dart';
 import 'cluster_dock.dart';
 import 'container_picker.dart';
 import 'exec_view.dart';
-import 'log_launcher.dart' show KubeActionButton;
+import 'kube_action_button.dart';
 import 'pod_permission.dart';
 import 'resource_summary.dart' show kubeToast;
 
@@ -70,8 +71,14 @@ class ShellLauncher extends ChangeNotifier {
         : nothingRunning(pod);
   }
 
-  Future<bool> check(Map<String, dynamic> pod) =>
-      _permission.check(kPodType, pod);
+  /// Ditolak karena izin RBAC, yang bisa diperiksa lagi dengan [open].
+  bool canRecheck(Map<String, dynamic> pod) =>
+      access.check(KubeAction.shell) is! Denied &&
+      _permission.denied(kPodType, pod);
+
+  /// Lihat [PodPermission.check].
+  Future<bool> check(Map<String, dynamic> pod, {bool again = false}) =>
+      _permission.check(kPodType, pod, again: again);
 
   /// Buka shell di [pod], atau tampilkan yang masih hidup di container yang
   /// sama. Bila tidak bisa, alasannya ditampilkan.
@@ -128,7 +135,7 @@ class ShellLauncher extends ChangeNotifier {
     }
 
     allowed();
-    final ok = await check(shown);
+    final ok = await check(shown, again: true);
     if (!current()) return;
     if (!ok) throw _Refused(_permission.reason(shown));
     var pod = await _read(shown);
@@ -291,7 +298,7 @@ class _ShellButtonState extends State<ShellButton> {
   @override
   void initState() {
     super.initState();
-    unawaited(widget.launcher.check(widget.pod));
+    unawaited(widget.launcher.check(widget.pod, again: true));
   }
 
   @override
@@ -305,6 +312,7 @@ class _ShellButtonState extends State<ShellButton> {
       deniedReason: widget.deleted
           ? 'Objek ini sudah dihapus dari cluster.'
           : widget.launcher.denied(widget.pod),
+      canRecheck: !widget.deleted && widget.launcher.canRecheck(widget.pod),
       onTap: widget.onOpen,
     ),
   );

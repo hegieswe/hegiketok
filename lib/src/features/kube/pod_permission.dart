@@ -1,5 +1,6 @@
 // Izin RBAC atas satu subresource pod (log, exec, portforward), ditanyakan
-// sekali per koneksi dan per tempat. Dipakai pembuka log dan shell.
+// sekali per koneksi dan per tempat; penolakan bisa ditanyakan lagi. Dipakai
+// pembuka log dan shell.
 import 'package:flutter/foundation.dart';
 
 import '../../kube/cluster_session.dart';
@@ -21,7 +22,7 @@ Map<String, dynamic> metaOf(Map<String, dynamic> object) {
   return m is Map ? m.cast<String, dynamic>() : const {};
 }
 
-/// Pendengar diberi tahu saat sebuah penolakan diketahui.
+/// Pendengar diberi tahu saat sebuah penolakan diketahui atau dicabut.
 class PodPermission extends ChangeNotifier {
   PodPermission(this._session, {required this.subresource, required this.verbs});
 
@@ -55,7 +56,15 @@ class PodPermission extends ChangeNotifier {
 
   /// Boleh untuk [object] (pod, atau pemilik pod)? Tanpa jawaban → dianggap
   /// boleh; galat sebenarnya tampil saat dibuka.
-  Future<bool> check(KubeResourceType type, Map<String, dynamic> object) {
+  ///
+  /// [again]: penolakan yang sudah diketahui ditanyakan lagi, karena izinnya
+  /// mungkin baru diberikan. Hanya untuk tindakan pengguna (menekan tombol,
+  /// membuka detail). Satu pertanyaan pada satu waktu per tempat.
+  Future<bool> check(
+    KubeResourceType type,
+    Map<String, dynamic> object, {
+    bool again = false,
+  }) {
     final client = _session.client;
     if (client == null) return Future.value(true);
     if (!identical(client, _client)) {
@@ -65,6 +74,9 @@ class PodPermission extends ChangeNotifier {
     }
     final meta = metaOf(object);
     final key = _key(type, object);
+    if (_denied.contains(key) && !again && !_answers.containsKey(key)) {
+      return Future.value(false);
+    }
     return _answers[key] ??= () async {
       try {
         // RBAC juga bisa memberi izin hanya untuk pod bernama tertentu.
@@ -77,19 +89,25 @@ class PodPermission extends ChangeNotifier {
               namespace: '${meta['namespace'] ?? ''}',
               name: name,
             );
-            if (ok) return true;
+            if (ok) {
+              _set(client, key, denied: false);
+              return true;
+            }
           }
         }
       } catch (_) {
         if (identical(client, _client)) _answers.remove(key);
         return true;
       }
-      if (!_disposed && identical(client, _client)) {
-        _denied.add(key);
-        notifyListeners();
-      }
+      if (identical(client, _client)) _answers.remove(key);
+      _set(client, key, denied: true);
       return false;
     }();
+  }
+
+  void _set(KubeClient client, String key, {required bool denied}) {
+    if (_disposed || !identical(client, _client)) return;
+    if (denied ? _denied.add(key) : _denied.remove(key)) notifyListeners();
   }
 
   @override

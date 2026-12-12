@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../kube/protection.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/ui.dart';
 
 /// Tanyakan [d] bila perlu. [cluster] dan [target] selalu ditampilkan utuh,
 /// karena persetujuannya hanya untuk itu. [target]: satu baris `Label: nilai`
@@ -92,14 +93,17 @@ class _AccessDialog extends StatelessWidget {
         TextButton(
           autofocus: true, // Enter tak sengaja = tidak dibuka
           onPressed: () => answer(false),
+          style: withFocusRing(const ButtonStyle()),
           child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
         ),
         FilledButton(
           key: const Key('kube.access.confirm'),
           onPressed: () => answer(true),
-          style: FilledButton.styleFrom(
-            backgroundColor: AppTheme.danger,
-            foregroundColor: AppTheme.onAccent,
+          style: withFocusRing(
+            FilledButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              foregroundColor: AppTheme.onAccent,
+            ),
           ),
           child: const Text('Buka'),
         ),

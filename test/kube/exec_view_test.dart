@@ -437,7 +437,7 @@ void main() {
         'Butuh izin create atau get pods/exec di namespace default.';
     await pumpUntil(
       tester,
-      () => find.byTooltip(reason).evaluate().isNotEmpty,
+      () => find.byTooltip('$reason\nKlik untuk memeriksa izinnya lagi.').evaluate().isNotEmpty,
       reason: 'alasan',
     );
     expect(
@@ -451,8 +451,46 @@ void main() {
     await pumpUntil(tester, () => find.text(reason).evaluate().isNotEmpty);
     expect(api.channels, isEmpty);
 
+    // Tombol yang nonaktif bertanya lagi saat diklik.
     allowed = {'get'};
-    await openShell(tester, name: 'web-1-b');
+    await tester.tap(button);
+    await opened(tester);
+    expect(find.byTooltip('$reason\nKlik untuk memeriksa izinnya lagi.'), findsNothing);
+    await finish(tester);
+  });
+
+  testWidgets('izin yang baru diberikan: cukup buka lagi detailnya atau tekan '
+      's; tanpa banjir pertanyaan', (tester) async {
+    await startApi(tester);
+    var allowed = false;
+    api.accessPolicy = (a) => a['subresource'] != 'exec' || allowed;
+    int asked() =>
+        api.accessReviews.where((a) => a['subresource'] == 'exec').length;
+    final denied = find.byTooltip(RegExp('^Butuh izin create'));
+    await pumpTab(tester);
+    await detail(tester);
+    await pumpUntil(tester, () => denied.evaluate().isNotEmpty);
+    expect(asked(), 4); // dua verb, untuk namespace lalu pod-nya
+
+    // Menggambar ulang tidak bertanya lagi; menekan berkali-kali bertanya
+    // sekali selama jawabannya belum datang.
+    put(_pod('web-1-a')..['metadata']['labels'] = {'a': 'b'});
+    await pumpReal(tester, 20);
+    expect(asked(), 4);
+    for (var i = 0; i < 5; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+    }
+    await pumpReal(tester, 20);
+    expect(asked(), 8);
+    expect(denied, findsOneWidget);
+
+    allowed = true;
+    await tester.tap(find.byKey(const Key('kube.detail.close')));
+    await pumpReal(tester, 6);
+    await detail(tester);
+    await pumpUntil(tester, () => denied.evaluate().isEmpty);
+    await tester.tap(button);
+    await opened(tester);
     await finish(tester);
   });
 
@@ -565,6 +603,57 @@ void main() {
     });
   }
 
+  testWidgets('disetujui, lalu jendela tidak tampil dan pod-nya diganti: '
+      'tidak ada shell ke pod baru', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester, prefs: level('production'));
+    await detail(tester);
+    await tester.tap(button);
+    await pumpUntil(tester, () => confirm.evaluate().isNotEmpty);
+    await settle(tester);
+    await tester.tap(confirm);
+    // Waktu berjalan tanpa satu bingkai pun.
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 2)),
+      );
+      await tester.binding.delayed(const Duration(milliseconds: 20));
+    }
+    expect(dock.active, isA<ShellDockItem>());
+    expect(api.channels, isEmpty);
+    put(_pod('web-1-a', uid: 'uid-BARU'));
+    await pumpUntil(tester, () => ended.evaluate().isNotEmpty);
+    expect(shows('sudah diganti'), isTrue);
+    expect(item().terminal.buffer.getText(), isNot(contains('/ #')));
+    final ch = api.channels.single;
+    await pumpUntil(tester, () => ch.closed);
+    expect(ch.received, isEmpty);
+    await finish(tester);
+  });
+
+  testWidgets('jendela tidak tampil sampai izinnya habis: tidak dibuka, dan '
+      'dikatakan sebabnya', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    await detail(tester);
+    await tester.tap(button);
+    for (var i = 0; i < 100; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 2)),
+      );
+      await tester.binding.delayed(const Duration(milliseconds: 20));
+    }
+    expect(item().end, isNull);
+    await tester.binding.delayed(const Duration(seconds: 31));
+    expect(item().end?.reason, contains('30 detik'));
+    await pumpReal(tester, 10);
+    expect(ended, findsOneWidget);
+    expect(api.channels, isEmpty);
+    await tester.tap(reopen);
+    await opened(tester);
+    await finish(tester);
+  });
+
   testWidgets('hanya-baca menyala selagi konfirmasi terbuka: tidak dibuka', (
     tester,
   ) async {
@@ -604,6 +693,58 @@ void main() {
     await opened(tester, 2); // yang pertama: permintaan yang macet
     await finish(tester);
   });
+
+  for (final theme in ['dark', 'light']) {
+    testWidgets('tombol yang terfokus terlihat di kedua konfirmasi ($theme)', (
+      tester,
+    ) async {
+      await startApi(tester);
+      await pumpTab(tester, prefs: level('production'), theme: theme);
+      await detail(tester);
+
+      double contrast(Color a, Color b) {
+        final x = a.computeLuminance(), y = b.computeLuminance();
+        return (x > y ? x + 0.05 : y + 0.05) / (x > y ? y + 0.05 : x + 0.05);
+      }
+
+      BorderSide side(Finder b) {
+        final m = tester.widget<Material>(
+          find.descendant(of: b, matching: find.byType(Material)).first,
+        );
+        return (m.shape! as OutlinedBorder).side;
+      }
+
+      Future<void> check(Finder safe, Finder go) async {
+        void only(Finder on, Finder off) {
+          expect(side(on).width, greaterThanOrEqualTo(2));
+          expect(
+            contrast(side(on).color, AppTheme.surfaceHigh),
+            greaterThanOrEqualTo(3),
+          );
+          expect(side(off).style, BorderStyle.none);
+        }
+
+        only(safe, go);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await settle(tester);
+        only(go, safe);
+      }
+
+      await tester.tap(button);
+      await pumpUntil(tester, () => confirm.evaluate().isNotEmpty);
+      await settle(tester);
+      final safe = find.widgetWithText(TextButton, 'Batal');
+      await check(safe, confirm);
+      await tester.tap(confirm);
+      await opened(tester);
+      await tester.tap(find.byTooltip('Tutup Shell web-1-a · app'));
+      await settle(tester);
+      await check(safe, endConfirm);
+      await tester.tap(safe);
+      await settle(tester);
+      await finish(tester);
+    });
+  }
 
   testWidgets('confirmAccess: boleh langsung tanpa dialog, ditolak tetap '
       'ditolak', (tester) async {

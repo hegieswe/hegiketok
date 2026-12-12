@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import '../workspace/workspace_shortcuts.dart' show kDockSwitchShortcut;
 
 /// Satu tab di dock.
 ///
@@ -224,14 +225,17 @@ Future<bool> confirmEndDockItems(
           TextButton(
             autofocus: true,
             onPressed: () => Navigator.pop(context, false),
+            style: withFocusRing(const ButtonStyle()),
             child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
           ),
           FilledButton(
             key: const Key('kube.dock.confirmClose'),
             onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(
-              backgroundColor: danger ? AppTheme.danger : AppTheme.accent,
-              foregroundColor: AppTheme.onAccent,
+            style: withFocusRing(
+              FilledButton.styleFrom(
+                backgroundColor: danger ? AppTheme.danger : AppTheme.accent,
+                foregroundColor: AppTheme.onAccent,
+              ),
             ),
             child: Text(action),
           ),
@@ -517,7 +521,8 @@ class _ClusterDockState extends State<ClusterDock> {
         ),
         Tooltip(
           message:
-              'Pindahkan ketikan dari dock ke tabel. Tekan ⌘J lagi untuk '
+              'Pindahkan ketikan dari dock ke tabel. Tekan '
+              '$kDockSwitchShortcut lagi untuk '
               'kembali ke dock.',
           child: InkWell(
             key: const Key('kube.dock.leave'),
@@ -527,7 +532,7 @@ class _ClusterDockState extends State<ClusterDock> {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
               child: Text(
-                '⌘J ke tabel',
+                '$kDockSwitchShortcut ke tabel',
                 style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
               ),
             ),
