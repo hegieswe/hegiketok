@@ -20,6 +20,7 @@ import 'kube_errors.dart';
 import 'kube_transport.dart';
 import 'kubeconfig.dart';
 import 'protection.dart';
+import 'socket_bridge.dart';
 
 /// Satu tipe sumber daya hasil discovery (mis. `apps/v1 deployments`).
 class KubeResourceType {
@@ -1356,7 +1357,7 @@ class KubeClient {
     Map<String, String>? upgrade,
     void Function()? beforeSend,
   ) async {
-    final req = await _http.openUrl(method, uri);
+    final req = await d.connecting.run(() => _http.openUrl(method, uri));
     if (!d.attach(req)) throw d.error;
     req.followRedirects = false;
     req.headers.set(HttpHeaders.acceptHeader, accept);
@@ -1532,6 +1533,9 @@ class _Deadline {
     _timer = Timer(left < limit ? left : limit, _expire);
   }
 
+  /// Koneksi yang dibuka untuk percobaan ini, selama belum tersambung.
+  final connecting = ConnectScope();
+
   HttpClientRequest? _req;
   final _waiters = <void Function()>{};
   bool expired = false;
@@ -1550,6 +1554,7 @@ class _Deadline {
       w();
     }
     _waiters.clear();
+    connecting.cancel();
   }
 
   /// Pasang [req]; false (dan langsung di-abort) bila waktu sudah habis.

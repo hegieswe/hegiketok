@@ -7,6 +7,7 @@
 // jabat tangan, dan kanal SSH bukan `Socket` sama sekali — maka keduanya
 // disambungkan ke pasangan socket 127.0.0.1 dan sisi kliennya yang dipakai.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -167,6 +168,186 @@ bool isBridgePeer({
   required int clientPort,
 }) => peerPort == clientPort && peerAddress.address == clientAddress.address;
 
+/// Semua yang dibuka untuk SATU upaya menyambung, supaya bisa dilepas seketika
+/// saat upaya itu dibatalkan. Dibawa lewat zone, jadi dialer mana pun bisa
+/// mendaftarkan soketnya tanpa menambah parameter.
+class ConnectScope {
+  static ConnectScope? get current =>
+      Zone.current[ConnectScope] as ConnectScope?;
+
+  final _owned = <void Function()>[];
+  final _cancelled = Completer<void>();
+
+  bool get cancelled => _cancelled.isCompleted;
+  Future<void> get whenCancelled => _cancelled.future;
+
+  Future<T> run<T>(Future<T> Function() body) =>
+      runZoned(body, zoneValues: {ConnectScope: this});
+
+  /// Panggil [release] saat dibatalkan; langsung bila sudah dibatalkan.
+  void own(void Function() release) {
+    if (cancelled) {
+      release();
+    } else {
+      _owned.add(release);
+    }
+  }
+
+  /// Koneksinya jadi: sejak ini pemakainya yang menutup.
+  void finish() => _owned.clear();
+
+  void cancel() {
+    if (cancelled) return;
+    _cancelled.complete();
+    for (final release in _owned.toList()) {
+      release();
+    }
+    _owned.clear();
+  }
+}
+
+/// Jembatan di belakang sebuah soket klien hasil [loopbackBridge].
+class BridgeLink {
+  BridgeLink._(this._stop);
+
+  static final _of = Expando<BridgeLink>();
+
+  /// Jembatan milik [client], atau null bila soket itu bukan hasil jembatan.
+  static BridgeLink? of(Socket client) => _of[client];
+
+  final void Function() _stop;
+  bool _finished = false;
+  int _taken = 0;
+  Timer? _drain;
+
+  /// Putuskan kedua sisi sekarang juga.
+  void cut() {
+    if (_finished) return;
+    _finished = true;
+    _drain?.cancel();
+    _stop();
+  }
+
+  /// Sisi klien sudah dibuang. Yang sudah ditulisnya masih diteruskan, tetapi
+  /// seberang yang berhenti membaca tidak boleh menahan koneksinya.
+  void clientGone() {
+    if (_finished || _drain != null) return;
+    var seen = _taken;
+    _drain = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_taken == seen) cut();
+      seen = _taken;
+    });
+  }
+}
+
+/// TLS di atas [raw], dengan batas waktu yang benar-benar melepas soketnya.
+///
+/// `SecureSocket.secure` mengambil alih soketnya: sejak itu `destroy()` pada
+/// [raw] tidak berpengaruh, dan jabat tangan yang tidak dijawab memegangnya
+/// selamanya. Karena itu TLS selalu dipasang di ujung jembatan loopback, dan
+/// yang diputus adalah ujung lainnya.
+Future<SecureSocket> secureBridged(
+  Socket raw, {
+  required String host,
+  required Duration timeout,
+  required Exception Function() onTimeout,
+  SecurityContext? context,
+  bool Function(X509Certificate certificate)? onBadCertificate,
+}) async {
+  var client = raw;
+  if (BridgeLink.of(raw) == null) {
+    // HttpClient hanya menyetelnya di ujung jembatan.
+    raw.setOption(SocketOption.tcpNoDelay, true);
+    client = await loopbackBridge(
+      input: raw,
+      output: raw,
+      closeRemote: raw.destroy,
+    );
+  }
+  final link = BridgeLink.of(client)!;
+  ConnectScope.current?.own(link.cut);
+  try {
+    final tls = await SecureSocket.secure(
+      client,
+      host: host,
+      context: context,
+      onBadCertificate: onBadCertificate,
+    ).timeout(timeout, onTimeout: () => throw onTimeout());
+    return _BridgedSecureSocket(tls, link);
+  } catch (_) {
+    link.cut();
+    rethrow;
+  }
+}
+
+/// Soket TLS yang ikut memberi tahu jembatannya saat dibuang; selain itu
+/// meneruskan semuanya.
+class _BridgedSecureSocket extends StreamView<Uint8List>
+    implements SecureSocket {
+  _BridgedSecureSocket(this._tls, this._link) : super(_tls);
+
+  final SecureSocket _tls;
+  final BridgeLink _link;
+
+  @override
+  void destroy() {
+    _tls.destroy();
+    _link.clientGone();
+  }
+
+  @override
+  Encoding get encoding => _tls.encoding;
+  @override
+  set encoding(Encoding value) => _tls.encoding = value;
+  @override
+  void add(List<int> data) => _tls.add(data);
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) =>
+      _tls.addError(error, stackTrace);
+  @override
+  Future<dynamic> addStream(Stream<List<int>> stream) => _tls.addStream(stream);
+  @override
+  Future<dynamic> flush() => _tls.flush();
+  @override
+  Future<dynamic> close() => _tls.close();
+  @override
+  Future<dynamic> get done => _tls.done;
+  @override
+  void write(Object? object) => _tls.write(object);
+  @override
+  void writeAll(Iterable<dynamic> objects, [String separator = '']) =>
+      _tls.writeAll(objects, separator);
+  @override
+  void writeCharCode(int charCode) => _tls.writeCharCode(charCode);
+  @override
+  void writeln([Object? object = '']) => _tls.writeln(object);
+  @override
+  bool setOption(SocketOption option, bool enabled) =>
+      _tls.setOption(option, enabled);
+  @override
+  Uint8List getRawOption(RawSocketOption option) => _tls.getRawOption(option);
+  @override
+  void setRawOption(RawSocketOption option) => _tls.setRawOption(option);
+  @override
+  InternetAddress get address => _tls.address;
+  @override
+  int get port => _tls.port;
+  @override
+  InternetAddress get remoteAddress => _tls.remoteAddress;
+  @override
+  int get remotePort => _tls.remotePort;
+  @override
+  X509Certificate? get peerCertificate => _tls.peerCertificate;
+  @override
+  String? get selectedProtocol => _tls.selectedProtocol;
+  @override
+  void renegotiate({
+    bool useSessionCache = true,
+    bool requestClientCertificate = false,
+    bool requireClientCertificate = false,
+  }) => throw UnsupportedError('renegotiate');
+}
+
 const _acceptTimeout = Duration(seconds: 5);
 
 /// Jembatan loopback sekali-pakai: membuka `ServerSocket` di 127.0.0.1:0,
@@ -245,16 +426,19 @@ Future<Socket> loopbackBridge({
   client.setOption(SocketOption.tcpNoDelay, true);
   peer.setOption(SocketOption.tcpNoDelay, true);
 
-  var finished = false;
-  void teardown() {
-    if (finished) return;
-    finished = true;
+  final link = BridgeLink._(() {
     peer.destroy();
     closeRemote();
-  }
+  });
+  BridgeLink._of[client] = link;
+  final teardown = link.cut;
 
   // lokal → remote. Selesai saat klien menutup socket-nya.
-  output.addStream(peer).then((_) => teardown(), onError: (_) => teardown());
+  final upstream = peer.map((data) {
+    link._taken++;
+    return data;
+  });
+  output.addStream(upstream).then((_) => teardown(), onError: (_) => teardown());
   // remote → lokal. Saat remote selesai, kirim sisa data lalu FIN ke klien;
   // klien menutup → cabang di atas memanggil teardown.
   peer
