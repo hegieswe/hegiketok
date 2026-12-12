@@ -124,6 +124,50 @@ Map<String, dynamic> _workload(String uid, {String? owner}) => {
   },
 };
 
+/// Pengatur waktu yang hanya berbunyi bila tes memanggil [fire].
+class _ManualTimer implements Timer {
+  _ManualTimer(this._ring);
+  final void Function() _ring;
+
+  @override
+  bool isActive = true;
+
+  @override
+  int get tick => 0;
+
+  @override
+  void cancel() => isActive = false;
+
+  void fire() {
+    expect(isActive, isTrue);
+    isActive = false;
+    _ring();
+  }
+}
+
+/// Jalankan [body] dengan setiap pengatur waktu selama [durations] dipegang
+/// tes, sehingga hasilnya tidak bergantung pada kecepatan mesin.
+Future<void> _holding(
+  Set<Duration> durations,
+  Future<void> Function(List<_ManualTimer> Function(Duration) active) body,
+) {
+  final timers = <(Duration, _ManualTimer)>[];
+  return runZoned(
+    () => body((d) => [
+      for (final (of, t) in timers)
+        if (of == d && t.isActive) t,
+    ]),
+    zoneSpecification: ZoneSpecification(
+      createTimer: (self, parent, zone, d, f) {
+        if (!durations.contains(d)) return parent.createTimer(zone, d, f);
+        final t = _ManualTimer(() => zone.runGuarded(f));
+        timers.add((d, t));
+        return t;
+      },
+    ),
+  );
+}
+
 /// Klien TCP lokal yang mencatat semua yang diterimanya.
 class _Client {
   _Client(this.socket, {bool paused = false}) {
@@ -497,6 +541,34 @@ void main() {
       );
     });
 
+    test('memeriksa port tidak pernah menyambung ke program lain', () async {
+      var touched = 0;
+      for (final (address, v6Only) in [
+        (InternetAddress.loopbackIPv4, false),
+        (InternetAddress.loopbackIPv6, false),
+        (InternetAddress.anyIPv4, false),
+        (InternetAddress.anyIPv6, false),
+        (InternetAddress.anyIPv6, true),
+      ]) {
+        final busy = await ServerSocket.bind(address, 0, v6Only: v6Only);
+        busy.listen((s) {
+          touched++;
+          s.destroy();
+        });
+        final f = await open(port: ForwardPort(busy.port));
+        expect(f.localPort, isNot(busy.port), reason: '$address');
+        expect(
+          await manager.localPortProblem(busy.port),
+          contains('sudah dipakai'),
+          reason: '$address',
+        );
+        await _settle(50);
+        await busy.close();
+        expect(await manager.localPortProblem(busy.port), isNull);
+      }
+      expect(touched, 0);
+    });
+
     test('izin untuk tujuan lain atau yang sudah dipakai ditolak', () async {
       final t = await manager.resolve(
         _pods,
@@ -720,21 +792,76 @@ void main() {
     });
 
     test('klien selesai dan pod diam: ditutup setelah batas diam, dihitung '
-        'dari data terakhir', () async {
+        'dari data terakhir, dengan catatan', () async {
+      const quiet = Duration(seconds: 77);
       manager.dispose();
-      create(const ForwardTiming(quiet: Duration(milliseconds: 600)));
-      final f = await open();
-      final (c, ch) = await flowing(f);
-      await c.socket.close();
-      for (var i = 0; i < 6; i++) {
-        await _settle(200);
-        expect(ch.closed, isFalse);
-        ch.text('.');
-      }
-      await _until(() => ch.closed && c.ended, 'ditutup');
-      expect(ch.closeCode, 1000);
-      expect(c.text, 'hai......');
-      expect(f.active, 0);
+      create(const ForwardTiming(quiet: quiet));
+      await _holding({quiet}, (active) async {
+        final f = await open();
+        final (c, ch) = await flowing(f);
+        expect(active(quiet), isEmpty, reason: 'klien belum selesai');
+        await c.socket.close();
+        await _until(() => active(quiet).isNotEmpty, 'mulai menghitung');
+        for (var i = 1; i <= 3; i++) {
+          final before = active(quiet).single;
+          ch.text('.');
+          await _until(() => c.text == 'hai${'.' * i}', 'data');
+          expect(before.isActive, isFalse, reason: 'dihitung ulang');
+          expect(active(quiet), hasLength(1));
+        }
+        expect((ch.closed, f.lastNote), (false, null));
+        active(quiet).single.fire();
+        await _until(() => ch.closed && c.ended, 'ditutup');
+        expect(ch.closeCode, 1000);
+        expect(c.text, 'hai...');
+        expect(f.active, 0);
+        expect(f.lastError, isNull, reason: 'biasanya tidak ada yang salah');
+        expect(f.lastNote, contains('77 detik'));
+      });
+    });
+
+    test('klien sudah pergi dan pod berhenti membaca: tempatnya dilepas bila '
+        'kirimannya tidak maju', () async {
+      const quiet = Duration(seconds: 77);
+      const stuck = Duration(seconds: 78);
+      manager.dispose();
+      create(const ForwardTiming(quiet: quiet, stuck: stuck));
+      await _holding({quiet, stuck}, (active) async {
+        final f = await open();
+        // Dicari ukuran yang sisanya masih di tangan mesin ini saat kliennya
+        // pergi: lebih dari yang muat di penyangga soketnya, tetapi belum
+        // sebanyak yang membuat kliennya dijeda (akhirnya lalu tak terbaca).
+        var kb = 64;
+        for (var attempt = 0; ; attempt++) {
+          expect(attempt, lessThan(300), reason: 'tidak pernah tertahan');
+          final before = api.channels.length;
+          final c = await dial(f);
+          await _until(() => api.channels.length > before, 'kanal');
+          final ch = api.channels.last..pauseReading();
+          c.socket.add(Uint8List(kb * 1024));
+          c.socket.close().ignore();
+          final sw = Stopwatch()..start();
+          while (active(quiet).isEmpty && sw.elapsedMilliseconds < 300) {
+            await _settle(5);
+          }
+          if (active(quiet).isNotEmpty || active(stuck).isEmpty) {
+            kb += active(quiet).isNotEmpty ? 32 : -24;
+            ch.resumeReading();
+            await _until(() => active(quiet).isNotEmpty, 'semuanya terkirim');
+            expect(active(stuck), isEmpty);
+            active(quiet).single.fire();
+            await _until(() => f.active == 0, 'dilepas');
+            continue;
+          }
+          expect((f.active, f.lastError), (1, null));
+          active(stuck).single.fire();
+          expect(f.active, 0);
+          expect(f.lastError, allOf(contains('78 detik'), contains('api-0')));
+          ch.resumeReading();
+          await _until(() => ch.closed && c.ended, 'ditutup');
+          break;
+        }
+      });
     });
 
     test('tanpa setengah-tutup, koneksi diam tidak diputus', () async {
@@ -851,21 +978,81 @@ void main() {
       expect(f.active, 64);
     });
 
-    test('klien yang sudah pergi tidak menghabiskan tempat', () async {
-      manager.dispose();
-      create(const ForwardTiming(leftover: Duration(milliseconds: 50)));
+    /// Forward yang [count] kliennya sudah selesai, sudah dibalas, dan
+    /// sudah mulai dihitung diamnya, berurutan.
+    Future<(KubeForward, List<(_Client, FakeChannel)>)> finished(
+      int count,
+      List<_ManualTimer> Function() quiet,
+    ) async {
       final f = await open();
-      final waiting = await dial(f); // belum dibalas: tidak boleh diputus
-      await _until(() => api.channels.length == 1, 'kanalnya');
-      await waiting.socket.close();
-      for (var i = 0; i < 100; i++) {
-        final (c, _) = await flowing(f);
-        c.socket.destroy();
-        if (i == 62) await _settle(200);
+      final all = <(_Client, FakeChannel)>[];
+      for (var i = 0; i < count; i++) {
+        all.add(await flowing(f));
+        await all.last.$1.socket.close();
+        await _until(() => quiet().length == i + 1, 'klien $i selesai');
       }
-      expect(f.lastError, isNull);
-      expect(f.active, lessThanOrEqualTo(64));
-      expect(waiting.ended, isFalse);
+      return (f, all);
+    }
+
+    const quiet = Duration(seconds: 77);
+
+    test('klien yang sudah pergi tidak menghabiskan tempat', () async {
+      const leftover = Duration(milliseconds: 50);
+      manager.dispose();
+      create(const ForwardTiming(quiet: quiet, leftover: leftover));
+      await _holding({quiet}, (active) async {
+        final (f, _) = await finished(62, () => active(quiet));
+        final waiting = await dial(f); // belum dibalas: tidak boleh diputus
+        await _until(() => api.channels.length == 63, 'kanalnya');
+        await waiting.socket.close();
+        await _until(() => active(quiet).length == 63, 'selesai mengirim');
+        await _settle(60);
+        for (var i = 0; i < 40; i++) {
+          await flowing(f);
+        }
+        expect(f.active, 64);
+        expect(waiting.ended, isFalse);
+        expect(f.lastError, contains('lebih awal'));
+      });
+    });
+
+    test('yang diputus untuk memberi tempat: yang paling lama diam, dan '
+        'dilaporkan', () async {
+      const leftover = Duration(milliseconds: 50);
+      manager.dispose();
+      create(const ForwardTiming(quiet: quiet, leftover: leftover));
+      await _holding({quiet}, (active) async {
+        final (f, all) = await finished(64, () => active(quiet));
+        // Yang tertua justru masih membaca balasannya.
+        final (reader, ch) = all.first;
+        ch.text('!');
+        await _until(() => reader.text == 'hai!', 'masih dibalas');
+        await _settle(60); // semuanya kini memenuhi syarat
+        expect(f.lastError, isNull);
+        await flowing(f);
+        expect(f.lastError, contains('lebih awal'), reason: 'tetap terbaca');
+        await _until(() => all[1].$1.ended, 'yang paling lama diam');
+        expect([for (final (c, _) in all) c.ended].where((e) => e).length, 1);
+        ch.text('?');
+        await _until(() => reader.text == 'hai!?', 'balasannya utuh');
+      });
+    });
+
+    test('penuh dan tidak ada yang cukup lama diam: yang ke-65 ditolak', () async {
+      manager.dispose();
+      create(const ForwardTiming(quiet: quiet, leftover: Duration(hours: 1)));
+      await _holding({quiet}, (active) async {
+        final (f, all) = await finished(64, () => active(quiet));
+        final extra = await dial(f);
+        await _until(() => extra.ended, 'ke-65 ditutup');
+        expect(f.lastError, contains('serentak'));
+        expect((f.active, f.total), (64, 64));
+        expect(all.any((e) => e.$1.ended), isFalse);
+      });
+    });
+
+    test('jarak diam bawaan sebelum boleh diputus: 2 detik', () {
+      expect(const ForwardTiming().leftover, const Duration(seconds: 2));
     });
 
     test('pembukaan serentak dibatasi, sisanya mengantre', () async {
@@ -968,13 +1155,152 @@ void main() {
   });
 
   group('Service dan workload', () {
+    /// Pemantaunya sudah melihat tepat [names] sebagai pod siap.
+    Future<void> ready(KubeForward f, List<String> names) => _until(
+      () => f.readyPods.join(',') == names.join(','),
+      'pod siap $names (kini ${f.readyPods})',
+    );
+
+    /// Koneksi baru ditolak tanpa kanal apa pun; alasannya.
+    Future<String> refusedNow(KubeForward f) async {
+      final before = api.channels.length;
+      final c = await dial(f);
+      await _until(() => c.ended, 'ditolak');
+      expect(api.channels, hasLength(before));
+      return f.lastError!;
+    }
+
+    for (final (status, message) in [(403, 'pods'), (500, '500')]) {
+      test('daftar pod gagal dimuat ulang ($status) setelah 410: yang lama '
+          'tidak dipakai, lalu pulih', () async {
+        const listPath = '/api/v1/namespaces/shop/pods';
+        final f = await openService();
+        await flowing(f);
+        void broken(bool on) {
+          if (status == 403) {
+            on
+                ? api.forbiddenLists.add('pods')
+                : api.forbiddenLists.remove('pods');
+          } else {
+            on
+                ? api.override(listPath, 'mati', status: status)
+                : api.restore(listPath);
+          }
+        }
+
+        broken(true);
+        final lists = api.requestCount(listPath);
+        await api.sendWatchError(410);
+        // Selagi tidak terpantau: api-0 keluar dari Service, api-1 siap.
+        api.emit(_pods, _pod('api-0', labels: {'app': 'lain'}));
+        api.emit(_pods, _pod('api-1'));
+        await _until(() => api.requestCount(listPath) > lists, 'LIST ulang');
+        for (var i = 0; i < 3; i++) {
+          // Setelah jarak antar-percobaan, dimuat ulang lagi: tetap gagal.
+          if (i == 2) await _settle(2100);
+          expect(
+            await refusedNow(f),
+            allOf(contains('tidak bisa dibaca'), contains(message)),
+          );
+        }
+        broken(false);
+        await _settle(2100);
+        await flowing(f);
+        expect(api.channels.last.pod, 'api-1');
+      });
+    }
+
+    for (final status in [403, 500, 405]) {
+      test('pod boleh di-LIST tetapi tidak bisa di-WATCH ($status): daftar '
+          'lama tidak dipakai', () async {
+        api.failWatches['pods'] = status;
+        final f = await openService();
+        await flowing(f);
+        expect(api.channels.last.pod, 'api-0');
+        api.emit(_pods, _pod('api-0', labels: {'app': 'lain'}));
+        api.emit(_pods, _pod('api-1'));
+        await _settle(2100);
+        const listPath = '/api/v1/namespaces/shop/pods';
+        await flowing(f);
+        expect(api.channels.last.pod, 'api-1');
+        final lists = api.requestUris
+            .where((u) => u.path == listPath && !u.query.contains('watch='))
+            .length;
+        // Beberapa koneksi berdekatan cukup satu daftar.
+        final sw = Stopwatch()..start();
+        await flowing(f);
+        if (sw.elapsedMilliseconds < 1000) {
+          expect(
+            api.requestUris
+                .where((u) => u.path == listPath && !u.query.contains('watch='))
+                .length,
+            lessThanOrEqualTo(lists + 1),
+          );
+        }
+      });
+    }
+
+    test('Service hanya boleh di-GET: dibaca ulang tiap koneksi', () async {
+      api.forbiddenLists.add('services');
+      api.emit(_pods, _pod('hijau-0', labels: {'app': 'hijau'}));
+      final f = await openService();
+      await flowing(f);
+      expect(api.channels.last.pod, 'api-0');
+      api.emit(_services, _service(selector: {'app': 'hijau'}));
+      await flowing(f);
+      expect(api.channels.last.pod, 'hijau-0');
+      const path = '/api/v1/namespaces/shop/services/api';
+      api.override(path, 'mati', status: 500);
+      expect(await refusedNow(f), contains('Service api tidak bisa dibaca'));
+      api.restore(path);
+      api.emit(_services, _service(uid: 'svc-2'));
+      await refusedNow(f);
+      await _until(() => f.state == ForwardState.stopped, 'berhenti');
+      expect(f.stopReason, contains('diganti'));
+    });
+
+    test('workload dihapus atau dibuat ulang: berhenti dengan alasan', () async {
+      for (final t in [
+        FakeKubeApi.deployments,
+        FakeKubeApi.statefulSets,
+        FakeKubeApi.daemonSets,
+        FakeKubeApi.replicaSets,
+      ]) {
+        for (final (deleted, hidden) in [
+          (true, false),
+          (false, false),
+          (false, true),
+        ]) {
+          final uid = 'a-${t.plural}';
+          api.emit(t, _workload(uid));
+          hidden
+              ? api.forbiddenLists.add(t.plural)
+              : api.forbiddenLists.remove(t.plural);
+          if (hidden && t.kind == 'Deployment') {
+            api.emit(FakeKubeApi.replicaSets, _workload('rs', owner: uid));
+          }
+          final f = await open(type: t, object: _workload(uid));
+          if (deleted) {
+            api.emit(t, _workload(uid), event: 'DELETED');
+          } else {
+            api.emit(t, _workload('b-${t.plural}'));
+          }
+          // Tanpa pemantauan, ketahuan saat koneksi berikutnya datang.
+          if (hidden) await refusedNow(f);
+          await _until(() => f.state == ForwardState.stopped, 'berhenti');
+          expect(f.stopReason, contains(deleted ? 'dihapus' : 'diganti'));
+          expect(f.stopReason, contains('${t.kind} api'));
+        }
+      }
+    });
+
     test('tanpa GET per koneksi; satu pod selama masih siap', () async {
       api.emit(_pods, _pod('api-1'));
       final f = await openService();
       await flowing(f);
       final gets = api.requestCount(_podPath);
       api.emit(_pods, _pod('api-00')); // terurut lebih dulu
-      await _settle();
+      await ready(f, ['api-0', 'api-00', 'api-1']);
       await flowing(f);
       expect([for (final c in api.channels) c.pod], ['api-0', 'api-0']);
       expect(api.requestCount(_podPath) - gets, 1, reason: 'hanya kanalnya');
@@ -989,7 +1315,7 @@ void main() {
       api.emit(_pods, _pod('api-4', labels: {'app': 'lain'}));
       api.emit(_pods, _pod('api-5'));
       api.emit(_pods, _pod('api-0'), event: 'DELETED');
-      await _settle();
+      await ready(f, ['api-5']);
       await flowing(f);
       expect(api.channels.last.pod, 'api-5');
       expect(f.pod, 'api-5');
@@ -999,13 +1325,13 @@ void main() {
     test('tidak ada pod siap: ditolak, lalu berfungsi begitu ada', () async {
       final f = await openService();
       api.emit(_pods, _pod('api-0', ready: false));
-      await _settle();
+      await ready(f, []);
       final c = await dial(f);
       await _until(() => c.ended, 'ditolak');
       expect(f.lastError, contains('Belum ada pod siap'));
       expect(f.state, ForwardState.listening);
       api.emit(_pods, _pod('api-0'));
-      await _settle();
+      await ready(f, ['api-0']);
       await flowing(f);
       expect(f.lastError, isNull);
     });
@@ -1035,7 +1361,7 @@ void main() {
       expect((api.channels.last.pod, api.channels.last.port), ('api-2', '3000'));
       api.emit(_pods, _pod('api-2', ready: false));
       api.emit(_pods, _pod('api-0'));
-      await _settle();
+      await ready(f, ['api-0', 'api-1']);
       await flowing(f);
       expect((api.channels.last.pod, api.channels.last.port), ('api-0', '8080'));
     });
@@ -1056,7 +1382,7 @@ void main() {
       final f = await openService();
       await flowing(f);
       api.emit(_services, _service(selector: {'app': 'hijau'}));
-      await _settle();
+      await ready(f, ['hijau-0']);
       await flowing(f);
       expect(api.channels.last.pod, 'hijau-0');
     });
@@ -1151,6 +1477,16 @@ void main() {
       await _until(() => c.ended, 'ditolak');
       expect(f.websocketUnsupported, isTrue);
       expect(f.state, ForwardState.listening);
+      api.restore(_forwardPath);
+      await flowing(f);
+      expect(f.websocketUnsupported, isFalse, reason: 'ternyata berhasil');
+
+      api.override(_forwardPath, '', status: 426);
+      final again = await dial(f);
+      await _until(() => again.ended, 'ditolak');
+      expect(f.websocketUnsupported, isTrue);
+      await cluster.reconnect();
+      expect(f.websocketUnsupported, isFalse, reason: 'klien baru');
 
       api.override(_forwardPath, '', status: 403);
       final f2 = await open();
@@ -1291,6 +1627,31 @@ void main() {
         manager.open(t, grant: await grantFor(t)),
         refused(contains('ditutup')),
       );
+    });
+
+    test('target yang sudah diperiksa tidak meninggalkan apa pun sampai '
+        'dispose', () async {
+      var counting = false;
+      var callbacks = 0;
+      await runZoned(
+        () async {
+          for (var i = 0; i < 30; i++) {
+            await manager.resolve(_pods, _pod('api-0'), const ForwardPort(80));
+          }
+          await _settle(50);
+          counting = true;
+          manager.dispose();
+          await _settle(50);
+          counting = false;
+        },
+        zoneSpecification: ZoneSpecification(
+          runUnary: <R, T>(self, parent, zone, f, arg) {
+            if (counting) callbacks++;
+            return parent.runUnary(zone, f, arg);
+          },
+        ),
+      );
+      expect(callbacks, lessThan(10));
     });
 
     /// Pengatur waktu yang dibuat mesin ini, kanalnya, atau pemantau pod-nya.

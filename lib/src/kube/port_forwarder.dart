@@ -6,7 +6,8 @@
 // - Untuk target Pod, persetujuannya hanya untuk pod ber-uid itu: uid-nya
 //   dibaca ulang SESUDAH kanal terbuka dan sebelum satu byte pun lewat. Untuk
 //   Service dan workload, persetujuannya untuk pod siap mana pun yang sedang
-//   melayaninya, dipilih dari data hidup ([_Backends]).
+//   melayaninya, dipilih dari data hidup ([_Backends]): daftar yang tidak
+//   lagi dipantau dimuat ulang dulu, dan koneksinya ditolak bila itu gagal.
 // - Kedua arah tertahan bila seberangnya lambat; yang ditampung per koneksi
 //   dan arah hanya sekitar [_window].
 // - Protokolnya tidak mengenal setengah-tutup. Klien yang selesai mengirim
@@ -48,8 +49,11 @@ const _window = 64 * 1024;
 /// Teks galat dari server yang ditampung paling banyak (byte).
 const _maxErrorBytes = 1024;
 
-/// Jarak terpendek antara dua percobaan memuat ulang daftar pod yang gagal.
+/// Jarak terpendek antara dua percobaan memuat ulang daftar yang gagal.
 const _reloadGap = Duration(seconds: 2);
+
+/// Daftar yang tidak sedang dipantau hanya dipercaya selama ini.
+const _freshList = Duration(seconds: 2);
 
 /// Batas waktu satu koneksi; dipendekkan di tes.
 class ForwardTiming {
@@ -58,7 +62,8 @@ class ForwardTiming {
     this.identity = const Duration(seconds: 10),
     this.backends = const Duration(seconds: 15),
     this.quiet = const Duration(seconds: 10),
-    this.leftover = const Duration(seconds: 1),
+    this.leftover = const Duration(seconds: 2),
+    this.stuck = const Duration(seconds: 60),
     this.linger = const Duration(seconds: 5),
     this.errorGrace = const Duration(seconds: 1),
   });
@@ -77,6 +82,9 @@ class ForwardTiming {
 
   /// Seperti [quiet], bila balasannya sudah ada dan tempat koneksi habis.
   final Duration leftover;
+
+  /// Klien selesai mengirim, tetapi pod tidak membaca sisa kirimannya.
+  final Duration stuck;
 
   /// Menunggu klien menutup setelah semua data diserahkan.
   final Duration linger;
@@ -333,8 +341,8 @@ typedef _Pick = ({String name, String uid, int port});
 
 /// Pod di balik satu Service atau workload, dipantau langsung.
 class _Backends {
-  /// [onGone] dipanggil paling banyak sekali, bila Service yang disetujui
-  /// sudah dihapus atau diganti.
+  /// [onGone] dipanggil paling banyak sekali, bila objek yang disetujui sudah
+  /// dihapus atau diganti.
   _Backends(
     this._client, {
     required this.type,
@@ -345,15 +353,13 @@ class _Backends {
     required this._object,
     this.onGone,
   }) {
-    switch (type.kind) {
-      case _services:
-        _service = _open(
-          '',
-          'services',
-          fieldSelector: 'metadata.name=$name',
-        );
-      case 'Deployment':
-        _owners = _open('apps', 'replicasets', labelSelector: _wanted);
+    _source = _open(
+      type.group,
+      type.plural,
+      fieldSelector: 'metadata.name=$name',
+    );
+    if (type.kind == 'Deployment') {
+      _owners = _open('apps', 'replicasets', labelSelector: _wanted);
     }
     _syncPods();
   }
@@ -366,15 +372,23 @@ class _Backends {
   final ForwardPort port;
   final void Function(String reason)? onGone;
 
-  /// Service: yang terbaru. Selector workload tidak bisa diubah.
+  /// Service atau workload-nya, yang terbaru.
   Map<String, dynamic> _object;
-  ResourceStore? _service;
+  late final ResourceStore _source;
   ResourceStore? _owners;
   ResourceStore? _pods;
   String? _selector;
   var _changed = Completer<void>();
-  Stopwatch? _sinceReload;
-  bool _gone = false;
+
+  /// Sejak percobaan terakhir memuat ulang, dan sejak LIST terakhir selesai.
+  final _reloads = Expando<Stopwatch>();
+  final _lists = Expando<(DateTime, Stopwatch)>();
+
+  /// [settle] yang sedang menunggu; selesai = berhenti menunggu.
+  final _waiting = <Completer<void>>{};
+
+  /// Kenapa objek yang disetujui sudah tidak ada; null selama masih ada.
+  String? _gone;
   bool _disposed = false;
 
   String get _what => '${type.kind} $name';
@@ -427,80 +441,137 @@ class _Backends {
 
   void _onStore() {
     if (_disposed) return;
-    final service = _service;
-    if (service != null && service.listedAt != null && !_gone) {
-      final now = service.find(namespace, name);
-      final replaced = now != null && _meta(now)['uid'] != uid;
-      if (now == null || replaced) {
-        _gone = true;
-        // Store tidak boleh dibuang di tengah pemberitahuannya sendiri.
-        scheduleMicrotask(() {
-          if (_disposed) return;
-          onGone?.call(
-            replaced
-                ? '$_what sudah diganti yang baru bernama sama, jadi '
-                      'port-forward dihentikan. Buka lagi bila yang baru yang '
-                      'dimaksud.'
-                : '$_what sudah dihapus, jadi port-forward dihentikan.',
-          );
-        });
-      } else {
-        _object = now;
-        _syncPods();
-      }
-    }
+    _needed.forEach(_listAge);
+    if (_source.listedAt != null) _adopt(_source.find(namespace, name));
     final c = _changed;
     _changed = Completer();
     c.complete();
   }
 
-  /// Yang wajib terbaca. Service boleh tidak: isinya sudah dibaca saat
-  /// diselesaikan, dan akunnya mungkin hanya boleh GET.
+  /// [now]: objeknya menurut server saat ini; null = tidak ada.
+  void _adopt(Map<String, dynamic>? now) {
+    if (_gone != null) return;
+    if (now != null && _meta(now)['uid'] == uid) {
+      _object = now;
+      _syncPods();
+      return;
+    }
+    final reason = _gone = now == null
+        ? '$_what sudah dihapus, jadi port-forward dihentikan.'
+        : '$_what sudah diganti yang baru bernama sama, jadi port-forward '
+              'dihentikan. Buka lagi bila yang baru yang dimaksud.';
+    // Store tidak boleh dibuang di tengah pemberitahuannya sendiri.
+    scheduleMicrotask(() {
+      if (!_disposed) onGone?.call(reason);
+    });
+  }
+
+  /// Yang wajib terbaca.
   Iterable<ResourceStore> get _needed => [
-    if (_service case final s? when !_mayMiss(s)) s,
+    if (!_getOnly) _source,
     ?_owners,
     ?_pods,
   ];
 
-  static bool _mayMiss(ResourceStore service) =>
-      service.failure?.kind == KubeFailureKind.forbidden;
+  /// Akunnya tidak boleh mendaftar jenis objek ini; GET pasti boleh, karena
+  /// sudah dipakai saat targetnya diperiksa ([_readSource]).
+  bool get _getOnly =>
+      _source.listedAt == null &&
+      _source.failure?.kind == KubeFailureKind.forbidden;
 
-  static bool _pending(ResourceStore s) => s.loading
-      // LIST ulang biasa: daftar sebelumnya masih dipakai.
-      ? s.listedAt == null || s.failure != null
+  /// Sejak LIST terakhir [s] selesai, dengan jam yang tidak bisa mundur.
+  Duration? _listAge(ResourceStore s) {
+    final at = s.listedAt;
+    if (at == null) return null;
+    var seen = _lists[s];
+    if (!identical(seen?.$1, at)) {
+      _lists[s] = seen = (at, Stopwatch()..start());
+    }
+    return seen!.$2.elapsed;
+  }
+
+  /// Isi [s] adalah keadaan cluster saat ini: sedang dipantau, atau baru saja
+  /// didaftar. Persetujuannya untuk pod yang melayani target SEKARANG, jadi
+  /// daftar yang lebih lama tidak boleh dipakai memilih pod.
+  bool _current(ResourceStore s) {
+    final age = _listAge(s);
+    return age != null && (s.live || age < _freshList);
+  }
+
+  /// LIST terakhir gagal (bukan hanya WATCH-nya).
+  static bool _listFailed(ResourceStore s) =>
+      !s.loading && !s.complete && s.failure != null;
+
+  bool _pending(ResourceStore s) => s.loading
+      ? s.failure != null || !_current(s)
       : s.listedAt == null && s.failure == null;
 
   /// Kenapa pod-nya tidak bisa diketahui; null bila bisa, atau belum pasti.
   KubeFailure? get failure {
     for (final s in _needed) {
-      if (s.listedAt == null && s.failure != null && !s.loading) {
+      if (_listFailed(s) ||
+          (!s.loading && s.failure != null && !_current(s))) {
         return s.failure;
       }
     }
     return null;
   }
 
-  /// Tunggu daftarnya termuat, paling lama [limit]. Daftar yang tadi gagal
-  /// dimuat dicoba lagi (store tidak mengulang LIST yang gagal).
+  /// Pastikan semuanya terbaca dan [_current], paling lama [limit]. Store
+  /// tidak mengulang sendiri LIST yang gagal atau WATCH yang ditolak.
   Future<void> settle(Duration limit) async {
-    final since = _sinceReload;
-    if (since == null || since.elapsed >= _reloadGap) {
-      for (final s in _needed.toList()) {
-        if (s.failure == null || s.loading) continue;
-        _sinceReload = Stopwatch()..start();
-        unawaited(s.retry());
-      }
-    }
-    if (!_needed.any(_pending)) return;
     final late = Completer<void>();
+    _waiting.add(late);
     final timer = Timer(limit, late.complete);
+    final tried = <ResourceStore>{};
+    var read = false;
     try {
-      while (!_disposed && !late.isCompleted && _needed.any(_pending)) {
-        await Future.any([_changed.future, late.future]);
+      while (!_disposed && !late.isCompleted && _gone == null) {
+        for (final s in _needed.toList()) {
+          if (s.loading || _pending(s)) continue;
+          if (_listFailed(s)) {
+            final since = _reloads[s];
+            if (since != null && since.elapsed < _reloadGap) continue;
+            if (!tried.add(s)) continue;
+          } else if (_current(s)) {
+            continue;
+          }
+          _reloads[s] = Stopwatch()..start();
+          unawaited(s.retry());
+        }
+        if (_getOnly && !read) {
+          read = true;
+          await _readSource(late);
+        } else if (_needed.any(_pending)) {
+          await Future.any([_changed.future, late.future]);
+        } else {
+          return;
+        }
       }
     } finally {
       timer.cancel();
+      _waiting.remove(late);
     }
+  }
+
+  Future<void> _readSource(Completer<void> cancel) async {
+    Map<String, dynamic>? now;
+    try {
+      now = await _client.getJson(
+        type.path(namespace: namespace, name: name),
+        cancel: cancel.future,
+      );
+    } catch (e) {
+      if (_disposed) return;
+      final f = describeKubeError(e);
+      if (f.kind != KubeFailureKind.notFound) {
+        throw ForwardRefused(
+          '$_what tidak bisa dibaca. '
+          '${cancel.isCompleted ? 'Server tidak menjawab.' : f.full}',
+        );
+      }
+    }
+    if (!_disposed) _adopt(now);
   }
 
   static bool _ready(Map<String, dynamic> pod) {
@@ -538,6 +609,8 @@ class _Backends {
   /// kubectl, supaya satu peramban tidak berpindah-pindah pod), dan [avoid]
   /// hanya bila tidak ada yang lain. Melempar [ForwardRefused].
   _Pick pick({String? current, String? avoid}) {
+    final gone = _gone;
+    if (gone != null) throw ForwardRefused(gone);
     final f = failure;
     if (f != null) {
       throw ForwardRefused('Pod untuk $_what tidak bisa dibaca. ${f.full}');
@@ -585,8 +658,11 @@ class _Backends {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    [_service, _owners, _pods].forEach(_close);
+    [_source, _owners, _pods].forEach(_close);
     _changed.complete();
+    for (final c in _waiting) {
+      if (!c.isCompleted) c.complete();
+    }
   }
 }
 
@@ -647,6 +723,19 @@ class KubeForward {
   String? _lastError;
   int _errorAt = 0;
 
+  /// Terakhir kali sebuah koneksi diakhiri karena pod diam setelah kliennya
+  /// selesai mengirim. Hampir selalu wajar (kliennya sudah pergi), jadi bukan
+  /// [lastError]; berguna bila ada balasan yang ternyata terpotong.
+  String? get lastNote => _lastNote;
+  String? _lastNote;
+
+  /// Pod siap yang kini terlihat oleh pemantau target ini.
+  @visibleForTesting
+  List<String> get readyPods => [
+    for (final p in _backends?.ready() ?? const <Map<String, dynamic>>[])
+      _str(_meta(p)['name']),
+  ];
+
   /// Pod yang terakhir dipakai.
   String? get pod => _pod;
   String? _pod;
@@ -664,13 +753,14 @@ class KubeForward {
 
   /// Server tidak melayani WebSocket (lihat
   /// [ChannelRejected.websocketUnsupported]), jadi tidak ada koneksi yang
-  /// akan berhasil lewat jalur ini.
+  /// akan berhasil lewat jalur ini. false lagi setelah ada kanal yang terbuka
+  /// atau sesinya tersambung ulang.
   bool get websocketUnsupported => _websocketUnsupported;
   bool _websocketUnsupported = false;
 
   void _accept(Socket socket) {
     if (!_stopped && _connections.length >= kMaxForwardConnections) {
-      _connections.where((c) => c.leftover).firstOrNull?.end();
+      _makeRoom();
     }
     if (_stopped || _connections.length >= kMaxForwardConnections) {
       socket.done.ignore();
@@ -689,10 +779,34 @@ class KubeForward {
     _manager._changed();
   }
 
-  void _report(String message) {
+  /// Lepaskan koneksi yang paling lama diam, bila ada yang boleh dilepas.
+  void _makeRoom() {
+    _Connection? oldest;
+    for (final c in _connections) {
+      if (c.leftover && (oldest == null || c.quietFor > oldest.quietFor)) {
+        oldest = c;
+      }
+    }
+    if (oldest == null) return;
+    oldest.end();
+    _report(
+      'Batas $kMaxForwardConnections koneksi serentak tercapai, jadi koneksi '
+      'yang paling lama diam ditutup lebih awal untuk memberi tempat. '
+      'Balasannya bisa terpotong bila kliennya masih menunggu.',
+      at: _total + 1, // tidak dihapus oleh koneksi yang diberi tempat
+    );
+  }
+
+  /// Galat koneksi; dihapus oleh balasan untuk koneksi setelah nomor [at].
+  void _report(String message, {int? at}) {
     if (_stopped) return;
     _lastError = _clean(message);
-    _errorAt = _total;
+    _errorAt = at ?? _total;
+    _manager._changed();
+  }
+
+  void _note(String message) {
+    _lastNote = message;
     _manager._changed();
   }
 
@@ -719,6 +833,7 @@ class KubeForward {
     _backends?.dispose();
     _backends = null;
     _client = client;
+    _websocketUnsupported = false;
     final t = target;
     if (client != null && !t.isPod) {
       _backends = _Backends(
@@ -783,6 +898,7 @@ class _Connection {
   KubeTicket? _ticket;
   Timer? _openTimer;
   Timer? _quietTimer;
+  Timer? _stuckTimer;
   Timer? _errorTimer;
   Timer? _lingerTimer;
 
@@ -882,6 +998,7 @@ class _Connection {
         channel.terminate(_dropped);
         return;
       }
+      _f._websocketUnsupported = false;
       _channel = channel;
       final channels = _f._channels..add(channel);
       unawaited(channel.done.then((_) => channels.remove(channel)));
@@ -991,6 +1108,7 @@ class _Connection {
         while (_up.isNotEmpty) {
           final data = _up.first;
           for (var i = 0; i < data.length; i += _piece) {
+            if (_clientDone) _armStuck();
             await channel.flush();
             if (_ended || _podDone || channel.closed) return;
             channel.send(
@@ -1002,6 +1120,7 @@ class _Connection {
           _upBytes -= data.length;
           if (_upBytes < _window && _fromClient.isPaused) _fromClient.resume();
         }
+        if (_clientDone) _armStuck();
         await channel.flush();
         if (_ended || _podDone || channel.closed) return;
         if (_up.isEmpty) break;
@@ -1018,10 +1137,12 @@ class _Connection {
   /// klien yang menyambung berkali-kali tidak menghabiskan batasnya sendiri.
   bool get leftover =>
       _quietFor.isRunning &&
-      _quietFor.elapsed >= _timing.leftover &&
+      quietFor >= _timing.leftover &&
       _gotReply &&
       _unflushed == 0 &&
       _flushing == null;
+
+  Duration get quietFor => _quietFor.elapsed;
 
   void _onClientDone() {
     _clientDone = true;
@@ -1031,12 +1152,30 @@ class _Connection {
       if (_lingerTimer != null) end();
       return;
     }
+    if (_pumping) _armStuck(); // menunggu pod sejak sebelum klien selesai
     unawaited(_pump());
+  }
+
+  /// Sisa kiriman klien yang sudah selesai belum bisa diserahkan: beri batas,
+  /// karena kliennya mungkin sudah pergi dan tidak akan ada yang memutusnya.
+  /// Dihitung dari kemajuan terakhir, ke arah mana pun.
+  void _armStuck() {
+    _stuckTimer?.cancel();
+    _stuckTimer = Timer(_timing.stuck, () {
+      if (_flushing != null) return _armStuck(); // klien yang lambat membaca
+      _refuse(
+        'Pod $_pod tidak membaca kiriman di port $_port selama '
+        '${_timing.stuck.inSeconds} detik, jadi koneksinya ditutup dan sisa '
+        'kirimannya tidak sampai.',
+      );
+    });
   }
 
   /// Klien sudah selesai mengirim, tetapi pod tidak bisa diberi tahu: tunggu
   /// balasannya sampai habis atau diam.
   void _armQuiet() {
+    _stuckTimer?.cancel();
+    _stuckTimer = null;
     if (_unflushed > 0 && _flushing == null) _flush();
     _quietFor
       ..reset()
@@ -1044,7 +1183,14 @@ class _Connection {
     _quietTimer?.cancel();
     _quietTimer = Timer(_timing.quiet, () {
       // Bukan pod yang diam, melainkan klien yang lambat membaca.
-      _flushing != null ? _armQuiet() : unawaited(_finish());
+      if (_flushing != null) return _armQuiet();
+      _f._note(
+        'Sebuah koneksi ditutup karena kliennya sudah selesai mengirim dan '
+        'pod $_pod diam selama ${_timing.quiet.inSeconds} detik. Ini wajar '
+        'bila kliennya memang sudah pergi; bila balasannya terpotong, '
+        'mintalah klien tetap membuka koneksinya sampai selesai.',
+      );
+      unawaited(_finish());
     });
   }
 
@@ -1069,7 +1215,11 @@ class _Connection {
     _socket.add(data);
     _unflushed += data.length;
     if (_unflushed >= _window) _flush();
-    if (_quietTimer != null) _armQuiet();
+    if (_quietTimer != null) {
+      _armQuiet();
+    } else if (_stuckTimer != null) {
+      _armStuck();
+    }
   }
 
   void _flush() {
@@ -1078,7 +1228,10 @@ class _Connection {
     _flushing = _socket.flush().then<void>(
       (_) {
         _flushing = null;
-        if (!_ended) _fromPod?.resume();
+        if (_ended) return;
+        _fromPod?.resume();
+        // Diamnya dihitung sejak klien menerima, bukan sejak pod mengirim.
+        if (_quietTimer != null && !_podDone) _armQuiet();
       },
       onError: (_) => end(),
     );
@@ -1121,6 +1274,7 @@ class _Connection {
     if (_ended || _podDone) return;
     _podDone = true;
     _quietTimer?.cancel();
+    _stuckTimer?.cancel();
     _errorTimer?.cancel();
     final problem = _problem();
     if (problem != null) _f._report(problem);
@@ -1145,7 +1299,13 @@ class _Connection {
   void end({bool hard = false}) {
     if (_ended) return;
     _ended = true;
-    for (final t in [_openTimer, _quietTimer, _errorTimer, _lingerTimer]) {
+    for (final t in [
+      _openTimer,
+      _quietTimer,
+      _stuckTimer,
+      _errorTimer,
+      _lingerTimer,
+    ]) {
       t?.cancel();
     }
     _ticket?.release();
@@ -1185,10 +1345,11 @@ class KubeForwardManager extends ChangeNotifier {
   List<KubeForward> get forwards => List.unmodifiable(_forwards);
   final _forwards = <KubeForward>[];
   final _resolving = <_Backends>{};
-  final _disposing = Completer<void>();
-  bool _notifying = false;
 
-  bool get _disposed => _disposing.isCompleted;
+  /// Pemutus permintaan [resolve] yang sedang berjalan.
+  final _requests = <Completer<void>>{};
+  bool _notifying = false;
+  bool _disposed = false;
 
   void _changed() {
     if (_notifying || _disposed) return;
@@ -1238,10 +1399,12 @@ class KubeForwardManager extends ChangeNotifier {
     final what = '${type.kind} $name';
 
     final Map<String, dynamic> now;
+    final cancel = Completer<void>();
+    _requests.add(cancel);
     try {
       now = await client.getJson(
         type.path(namespace: namespace, name: name),
-        cancel: _disposing.future,
+        cancel: cancel.future,
       );
     } catch (e) {
       if (_disposed) throw _closed;
@@ -1251,6 +1414,8 @@ class KubeForwardManager extends ChangeNotifier {
             ? '$what sudah tidak ada.'
             : '$what tidak bisa diperiksa. ${_clean(f.full)}',
       );
+    } finally {
+      _requests.remove(cancel);
     }
     if (_disposed) throw _closed;
     final uid = _str(_meta(now)['uid']);
@@ -1330,8 +1495,11 @@ class KubeForwardManager extends ChangeNotifier {
       'Port lokal $port sudah dipakai program lain. Pilih port lain, atau '
       'kosongkan agar dipilihkan.';
 
-  /// Kenapa [port] tidak bisa dipakai sebagai port lokal; null bila bisa.
-  Future<String?> localPortProblem(int port) async {
+  /// Kenapa [port], yang diketik pengguna, tidak bisa dipakai sebagai port
+  /// lokal; null bila bisa.
+  Future<String?> localPortProblem(int port) => _portProblem(port, typed: true);
+
+  Future<String?> _portProblem(int port, {required bool typed}) async {
     if (port < 1 || port > 65535) {
       return 'Port lokal harus antara 1024 dan 65535.';
     }
@@ -1342,13 +1510,30 @@ class KubeForwardManager extends ChangeNotifier {
     if (_forwards.any((f) => !f._stopped && f.localPort == port)) {
       return 'Port lokal $port sudah dipakai port-forward lain di tab ini.';
     }
-    // Bind saja tidak cukup: program yang mendengarkan di semua alamat, atau
-    // hanya di ::1, tidak menghalangi 127.0.0.1, dan `localhost` akan
-    // menunjuk ke salah satunya tanpa kepastian.
+    // `localhost` bisa berarti 127.0.0.1 maupun ::1, jadi keduanya harus
+    // bebas, juga dari program yang mendengarkan di semua alamat.
+    final families = <InternetAddress>[];
     for (final address in [
       InternetAddress.loopbackIPv4,
       InternetAddress.loopbackIPv6,
     ]) {
+      try {
+        await (await ServerSocket.bind(address, port)).close();
+        families.add(address);
+      } on SocketException catch (e) {
+        if (address.type == InternetAddressType.IPv4 ||
+            !_noAddress.contains(e.osError?.errorCode)) {
+          return _taken(port);
+        }
+      }
+    }
+    for (final address in families) {
+      if (!await _wildcardFree(address, port)) return _taken(port);
+    }
+    // Port yang tidak diketik pengguna tidak pernah disambung: pendengar
+    // sekali pakai milik program lain (`nc -l`) akan habis karenanya.
+    if (!typed) return null;
+    for (final address in families) {
       try {
         final s = await Socket.connect(
           address,
@@ -1357,11 +1542,56 @@ class KubeForwardManager extends ChangeNotifier {
         );
         s.destroy();
         return _taken(port);
-      } on SocketException {
-        // Tidak ada yang mendengarkan.
+      } on SocketException catch (e) {
+        if (!_connectionRefused.contains(e.osError?.errorCode)) {
+          return 'Port lokal $port tidak bisa dipastikan bebas. Pilih port '
+              'lain, atau kosongkan agar dipilihkan.';
+        }
       }
     }
     return null;
+  }
+
+  // Nomor galat di macOS, Linux, Windows.
+
+  /// Komputer ini tidak punya alamat, atau keluarga alamat, itu.
+  static const _noAddress = {49, 47, 99, 97, 10049, 10047};
+  static const _connectionRefused = {61, 111, 10061};
+
+  /// Tidak ada program yang mendengarkan [port] di semua alamat. Pendengar
+  /// seperti itu tidak menghalangi bind ke [loopback], tetapi menghalangi bind
+  /// ke alamat wildcard yang sama.
+  ///
+  /// Yang di-bind soket KLIEN yang menyambung ke pendengar kita sendiri:
+  /// tidak ada yang sempat terbuka ke jaringan, dan program lain tidak
+  /// tersentuh.
+  static Future<bool> _wildcardFree(InternetAddress loopback, int port) async {
+    ServerSocket? own;
+    try {
+      own = await ServerSocket.bind(loopback, 0);
+      // Sisi ini menutup lebih dulu, supaya [port] tidak tertinggal TIME_WAIT.
+      own.listen((s) {
+        s.done.ignore();
+        s.destroy();
+      });
+      final s = await Socket.connect(
+        loopback,
+        own.port,
+        sourceAddress: loopback.type == InternetAddressType.IPv4
+            ? InternetAddress.anyIPv4
+            : InternetAddress.anyIPv6,
+        sourcePort: port,
+        timeout: const Duration(seconds: 1),
+      );
+      s.done.ignore();
+      await s.drain<void>().then((_) {}, onError: (_) {});
+      s.destroy();
+      return true;
+    } on SocketException {
+      return false;
+    } finally {
+      unawaited(own?.close());
+    }
   }
 
   /// Buka pendengar di 127.0.0.1 untuk [t]. [grant] dari `access.request`
@@ -1386,7 +1616,7 @@ class KubeForwardManager extends ChangeNotifier {
       );
     }
     var port = localPort ?? t.preferredLocalPort;
-    final problem = await localPortProblem(port);
+    final problem = await _portProblem(port, typed: localPort != null);
     if (_disposed) throw _closed;
     if (problem != null) {
       if (localPort != null) throw ForwardRefused(problem);
@@ -1437,7 +1667,10 @@ class KubeForwardManager extends ChangeNotifier {
   @override
   void dispose() {
     if (_disposed) return;
-    _disposing.complete();
+    _disposed = true;
+    for (final c in _requests) {
+      c.complete();
+    }
     _session.removeListener(_sync);
     _access.removeListener(_sync);
     for (final b in _resolving.toList()) {
