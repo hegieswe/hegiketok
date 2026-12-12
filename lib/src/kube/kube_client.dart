@@ -349,11 +349,25 @@ class KubeClient {
 
   HttpClient get _http => transport.httpClient;
 
-  /// GET [path] (mis. `/api/v1/namespaces`) lalu decode JSON-nya.
+  /// GET [path] (mis. `/api/v1/namespaces`) lalu decode JSON-nya. Begitu
+  /// [cancel] selesai, permintaannya diputus dan galat dilempar.
   Future<Map<String, dynamic>> getJson(
     String path, {
     Map<String, String>? query,
-  }) => _json('GET', path, query: query);
+    Future<void>? cancel,
+  }) {
+    if (cancel == null) return _json('GET', path, query: query);
+    final abort = _Abort();
+    var done = false;
+    unawaited(
+      cancel.then((_) {
+        if (!done) abort.fire();
+      }),
+    );
+    return abort
+        .guard(_json('GET', path, query: query, abort: abort))
+        .whenComplete(() => done = true);
+  }
 
   Future<KubeVersion> version() => _parsing(() async {
     final j = await _json('GET', '/version');
@@ -968,6 +982,8 @@ class KubeClient {
   /// [targetKind] dan [targetName] adalah [forwardTarget] yang disetujui
   /// pengguna. Untuk service dan workload, pemanggil yang memilih [pod] dan
   /// wajib memastikan pod itu miliknya. Izin dan galat seperti [openExec].
+  /// Begitu [cancel] selesai, pembukaan yang masih berjalan diputus dan
+  /// [ChannelRejected] dilempar; kanal yang sudah terbuka tidak terpengaruh.
   Future<KubeChannel> openPortForward({
     required String namespace,
     required String pod,
@@ -975,6 +991,7 @@ class KubeClient {
     required String targetKind,
     required String targetName,
     required AccessGrant grant,
+    Future<void>? cancel,
   }) async {
     RangeError.checkValueInInterval(port, 1, 65535, 'port');
     final target = forwardTarget(namespace, targetKind, targetName);
@@ -990,6 +1007,7 @@ class KubeClient {
       protocols: const ['v4.channel.k8s.io'],
       grant: grant,
       action: KubeAction.portForward,
+      cancel: cancel,
     );
   }
 
@@ -1008,6 +1026,7 @@ class KubeClient {
     required List<String> protocols,
     required AccessGrant grant,
     required KubeAction action,
+    Future<void>? cancel,
   }) async {
     if (_closed) throw ChannelRejected(_closedFailure);
     final path = '${_podPath(namespace, pod)}/$subresource';
@@ -1016,6 +1035,13 @@ class KubeClient {
     final abort = _Abort();
     final stop = abort.fire;
     _streams.add(stop);
+    if (cancel != null) {
+      unawaited(
+        cancel.then((_) {
+          if (_streams.contains(stop)) stop(); // masih dibuka
+        }),
+      );
+    }
     try {
       // Menunggu login (paling lama [credentialTimeout]) tidak menahan
       // penutupan klien.
