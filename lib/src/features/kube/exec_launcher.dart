@@ -13,6 +13,7 @@ import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_channel.dart' show execTarget;
 import '../../kube/kube_errors.dart';
+import '../../kube/kubectl_fallback.dart';
 import '../../kube/protection.dart';
 import 'access_dialog.dart';
 import 'cluster_dock.dart';
@@ -34,6 +35,7 @@ class ShellLauncher extends ChangeNotifier {
     required this.session,
     required this.access,
     required this.dock,
+    this.kubectl,
   }) {
     _permission.addListener(notifyListeners);
   }
@@ -41,6 +43,9 @@ class ShellLauncher extends ChangeNotifier {
   final ClusterSession session;
   final KubeAccess access;
   final DockController dock;
+
+  /// Lihat [ShellDockItem.kubectl].
+  final KubectlFallback? kubectl;
 
   late final _permission = PodPermission(
     session,
@@ -220,6 +225,7 @@ class ShellLauncher extends ChangeNotifier {
           pod: name,
           uid: uid,
           container: container,
+          kubectl: kubectl,
           onReopen: (c, i) => unawaited(_reopen(c, i)),
         ),
       );

@@ -12,6 +12,7 @@ import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
+import '../../kube/kubectl_fallback.dart';
 import '../../kube/protection.dart';
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
@@ -192,11 +193,15 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // tertelan terminal.
     FocusManager.instance.addEarlyKeyEventHandler(_onEarlyKey);
 
-    // App ditutup: tab tidak di-dispose, padahal shell terminal kubectl dan
-    // berkas sementaranya harus ikut hilang.
+    // App ditutup: tab tidak di-dispose, padahal shell terminal kubectl,
+    // kubectl untuk shell dan port-forward, dan berkas sementaranya harus
+    // ikut hilang.
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        await KubectlTerminalItem.closeAll();
+        await Future.wait([
+          KubectlTerminalItem.closeAll(),
+          KubectlFallback.closeAll(),
+        ]);
         return AppExitResponse.exit;
       },
     );

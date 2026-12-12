@@ -372,7 +372,7 @@ Future<void> expectLabReady() async {
 /// Sesi langsung ke lab; ditutup di akhir tes. Tanpa shell, tanpa proxy.
 ClusterSession labSession([String path = labAdminConfig]) {
   final ctx = labContext(path);
-  return _tracked(
+  return trackedLabSession(
     ClusterSession(
       ctx,
       ClusterSettings(contextKey: ctx.key),
@@ -385,13 +385,17 @@ ClusterSession labSession([String path = labAdminConfig]) {
 
 /// Sesi lewat bastion SSH lab. Kegagalan terowongan tidak pernah jatuh ke
 /// koneksi langsung: dialer langsungnya melempar. [tlsServerName] mengganti
-/// nama yang dicocokkan dengan sertifikat.
-ClusterSession labBastionSession({String? tlsServerName}) {
+/// nama yang dicocokkan dengan sertifikat; [environment] untuk kubectl yang
+/// dijalankan app (HOME-nya wajib folder sementara).
+ClusterSession labBastionSession({
+  String? tlsServerName,
+  Map<String, String> environment = const {},
+}) {
   final ctx = labBastionContext();
   final c = ctx.cluster;
   final known = Directory.systemTemp.createTempSync('hegi-lab-known');
   addTearDown(() => known.deleteSync(recursive: true));
-  return _tracked(
+  return trackedLabSession(
     ClusterSession(
       KubeContext(
         sourcePath: ctx.sourcePath,
@@ -407,7 +411,7 @@ ClusterSession labBastionSession({String? tlsServerName}) {
         ),
       ),
       ClusterSettings(contextKey: ctx.key, sshHostId: 'lab-bastion'),
-      environment: () async => const {},
+      environment: () async => environment,
       dialer: (_, _) =>
           (host, port) => throw StateError('harus lewat bastion'),
       openSsh: (_, attempt) => connectSsh(
@@ -426,7 +430,7 @@ ClusterSession labBastionSession({String? tlsServerName}) {
   );
 }
 
-ClusterSession _tracked(ClusterSession s) {
+ClusterSession trackedLabSession(ClusterSession s) {
   addTearDown(() {
     if (!s.disposed) s.dispose();
   });

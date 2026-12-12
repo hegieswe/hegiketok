@@ -9,12 +9,14 @@ import 'package:xterm/xterm.dart';
 import '../../kube/exec_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_client.dart';
+import '../../kube/kubectl_fallback.dart';
 import '../../kube/protection.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../terminal/session_view.dart';
 import 'cluster_dock.dart';
 import 'kube_action_button.dart';
+import 'kubectl_tag.dart';
 import 'log_list.dart' show readableColor;
 
 enum ShellPhase {
@@ -39,6 +41,7 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
     required this.pod,
     required this.uid,
     required this.container,
+    this.kubectl,
     required this._onReopen,
   }) {
     access.addListener(_onAccess);
@@ -53,6 +56,9 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
   /// Nama pod bisa dipakai lagi oleh pod lain; uid tidak.
   final String uid;
   final String container;
+
+  /// Pengganti bila server tidak melayani WebSocket; null = tidak ada.
+  final KubectlFallback? kubectl;
   final void Function(BuildContext context, ShellDockItem item) _onReopen;
 
   ExecSession get session => _session!;
@@ -78,6 +84,7 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
       pod: pod,
       container: container,
       uid: uid,
+      kubectl: kubectl,
     )..start();
     for (final n in _signals(s)) {
       n.addListener(_changed);
@@ -89,6 +96,7 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
     s.ended,
     s.inputLocked,
     s.lockReason,
+    s.viaKubectl,
   ];
 
   void _drop(ExecSession s) {
@@ -111,6 +119,9 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
   }
 
   void reopen(BuildContext context) => _onReopen(context, this);
+
+  /// Lihat [ExecSession.viaKubectl].
+  bool get viaKubectl => session.viaKubectl.value;
 
   ExecEnd? get end => _aborted ?? session.ended.value;
 
@@ -269,7 +280,8 @@ class _ShellViewState extends State<ShellView> {
                   const SizedBox(width: 10),
                   Flexible(
                     child: Text(
-                      'Membuka shell di ${_item.container}…',
+                      'Membuka shell di ${_item.container}'
+                      '${_item.session.viaKubectl.value ? ' lewat kubectl' : ''}…',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -320,6 +332,10 @@ class _ShellViewState extends State<ShellView> {
             key: const Key('kube.shell.status'),
             style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
           ),
+          if (_item.viaKubectl) ...[
+            const SizedBox(width: 8),
+            const KubectlTag(),
+          ],
           const SizedBox(width: 12),
           Expanded(
             child: Tooltip(

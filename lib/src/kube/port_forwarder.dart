@@ -27,6 +27,7 @@ import 'kube_access.dart';
 import 'kube_channel.dart';
 import 'kube_client.dart';
 import 'kube_errors.dart';
+import 'kubectl_fallback.dart';
 import 'log_lines.dart' show sanitizeLogText;
 import 'protection.dart';
 import 'relations.dart' show labelSelectorOf;
@@ -196,6 +197,10 @@ class KubeForward {
   bool get websocketUnsupported => _websocketUnsupported;
   bool _websocketUnsupported = false;
 
+  /// Koneksi terakhir dibuka lewat kubectl, bukan WebSocket.
+  bool get viaKubectl => _viaKubectl;
+  bool _viaKubectl = false;
+
   void _accept(Socket socket) {
     if (!_stopped && _connections.length >= kMaxForwardConnections) {
       _makeRoom();
@@ -268,6 +273,8 @@ class KubeForward {
     if (identical(client, _client)) return;
     // Kanal lama ikut tertutup bersama kliennya.
     _endAll();
+    unawaited(_closeKubectls());
+    _viaKubectl = false;
     _backends?.dispose();
     _backends = null;
     _client = client;
@@ -305,11 +312,130 @@ class KubeForward {
     _accepting.cancel().ignore();
     final closed = _server.close().then<void>((_) {}, onError: (_) {});
     _endAll();
+    final kubectls = _closeKubectls();
     _backends?.dispose();
     _backends = null;
     _client = null;
     _manager._changed();
-    return closed;
+    return Future.wait([closed, kubectls]);
+  }
+
+  // --- Lewat kubectl ----------------------------------------------------------
+
+  /// Yang dipakai koneksi berikutnya, untuk pod ber-uid dan port [_kubectlTo].
+  Future<KubectlForward>? _kubectl;
+  KubectlForward? _current;
+  (String uid, int port)? _kubectlTo;
+
+  /// Semua yang belum selesai dihentikan, termasuk untuk pod sebelumnya.
+  final _kubectls = <KubectlForward>{};
+
+  /// kubectl yang terhubung ke pod [to], yang sudah dipastikan sesudah ia
+  /// terhubung. Satu proses dipakai bersama semua koneksi ke pod itu.
+  Future<KubectlForward> _kubectlFor(
+    KubectlFallback fallback,
+    KubeClient client,
+    _Pick to,
+  ) {
+    final key = (to.uid, to.port);
+    final ready = _kubectl;
+    if (ready != null && key == _kubectlTo && !(_current?.dead ?? true)) {
+      return ready;
+    }
+    _current?.retire();
+    final k = fallback.forward(
+      namespace: target.namespace,
+      pod: to.name,
+      port: to.port,
+      lease: _lease,
+      onTrouble: _report,
+    );
+    _kubectls.add(k);
+    _current = k;
+    _kubectlTo = key;
+    return _kubectl = _openKubectl(k, client, to);
+  }
+
+  Future<KubectlForward> _openKubectl(
+    KubectlForward k,
+    KubeClient client,
+    _Pick to,
+  ) async {
+    try {
+      await _mustBe(client, to); // jangan menyambung ke yang jelas diganti
+      await k.open();
+      // Sejak "Forwarding from", kubectl terikat ke satu pod: yang bernama ini
+      // saat itu. Masih ber-uid sama sekarang berarti pod itulah orangnya.
+      await _mustBe(client, to);
+      _lease.issue(); // aksesnya bisa berubah selagi menunggu
+      return k;
+    } catch (_) {
+      if (!target.isPod) _avoid = to.uid;
+      unawaited(_closeKubectl(k));
+      rethrow;
+    }
+  }
+
+  Future<void> _mustBe(KubeClient client, _Pick to) async {
+    final problem = await _podProblem(client, to);
+    if (problem == null) return;
+    if (problem.gone && target.isPod) unawaited(_halt(problem.why));
+    throw ForwardRefused(problem.why);
+  }
+
+  Future<void> _closeKubectl(KubectlForward k) =>
+      k.close().then((_) => _kubectls.remove(k));
+
+  Future<void> _closeKubectls() {
+    _kubectl = _current = _kubectlTo = null;
+    return Future.wait([for (final k in _kubectls.toList()) _closeKubectl(k)]);
+  }
+
+  // --- Pengenal pod -----------------------------------------------------------
+
+  /// null bila pod [to] masih ber-uid yang sama; selain itu alasannya, dan
+  /// apakah pod itu memang sudah tidak ada.
+  Future<({bool gone, String why})?> _podProblem(
+    KubeClient client,
+    _Pick to, {
+    Future<void>? cancel,
+  }) async {
+    final then = target.isPod
+        ? 'jadi port-forward dihentikan.'
+        : 'jadi koneksi ditutup sebelum dipakai. Coba lagi; koneksi '
+              'berikutnya memilih pod yang siap.';
+    final unsure =
+        'Pod ${to.name} tidak bisa dipastikan masih yang disetujui, jadi '
+        'koneksi ditutup sebelum dipakai.';
+    final Object? now;
+    try {
+      final json = await client
+          .getJson(
+            '/api/v1/namespaces/${kubeSegment(target.namespace)}/pods/'
+            '${kubeSegment(to.name)}',
+            cancel: cancel,
+          )
+          .timeout(_manager.timing.identity);
+      now = _meta(json)['uid'];
+    } catch (e) {
+      final f = describeKubeError(e);
+      return f.kind == KubeFailureKind.notFound
+          ? (gone: true, why: 'Pod ${to.name} sudah tidak ada, $then')
+          : (
+              gone: false,
+              why:
+                  '$unsure '
+                  '${e is TimeoutException ? 'Server tidak menjawab.' : f.full}',
+            );
+    }
+    if (now is! String || now.isEmpty) return (gone: false, why: unsure);
+    if (now == to.uid) return null;
+    return (
+      gone: true,
+      why:
+          'Pod ${to.name} sudah diganti pod baru bernama sama, $then'
+          '${target.isPod ? ' Buka lagi bila pod yang baru yang dimaksud.' : ''}',
+    );
   }
 }
 
@@ -406,7 +532,8 @@ class _Connection {
       _pod = to.name;
       _port = to.port;
 
-      final KubeChannel channel;
+      KubeChannel channel;
+      var viaKubectl = false;
       try {
         channel = await client.openPortForward(
           namespace: t.namespace,
@@ -419,24 +546,28 @@ class _Connection {
         );
       } on ChannelRejected catch (e) {
         if (_ended) return;
-        if (e.websocketUnsupported) {
-          // Satu-satunya penolakan yang menjamin belum ada yang diteruskan.
-          // Jalur lain (kubectl) dipasang di sini, dengan `_lease.issue()`
-          // yang baru, dan wajib lulus [_samePod] sebelum dipakai.
-          _f._websocketUnsupported = true;
-        } else {
-          _f._avoid = to.uid;
+        final kubectl = _f._manager._kubectl;
+        if (!e.websocketUnsupported || kubectl == null) {
+          if (e.websocketUnsupported) {
+            _f._websocketUnsupported = true;
+          } else {
+            _f._avoid = to.uid;
+          }
+          if (t.isPod && e.failure.kind == KubeFailureKind.notFound) {
+            if (!await _samePod(client) || _ended) return;
+          }
+          return _refuse(e.failure.full);
         }
-        if (t.isPod && e.failure.kind == KubeFailureKind.notFound) {
-          if (!await _samePod(client) || _ended) return;
-        }
-        return _refuse(e.failure.full);
+        // Satu-satunya penolakan yang menjamin belum ada yang diteruskan, jadi
+        // hanya di sini jalur lain boleh dicoba.
+        _f._websocketUnsupported = viaKubectl = true;
+        channel = await (await _f._kubectlFor(kubectl, client, to)).connect();
       }
       if (_ended) {
         channel.terminate(_dropped);
         return;
       }
-      _f._websocketUnsupported = false;
+      _f._websocketUnsupported = _f._viaKubectl = viaKubectl;
       _channel = channel;
       final channels = _f._channels..add(channel);
       unawaited(channel.done.then((_) => channels.remove(channel)));
@@ -461,6 +592,8 @@ class _Connection {
       _f._manager._sync(); // sewanya mungkin gugur untuk seterusnya
     } on ForwardRefused catch (e) {
       _refuse(e.reason);
+    } on KubectlFailed catch (e) {
+      _refuse(e.reason);
     } catch (e) {
       _refuse(describeKubeError(e).full);
     }
@@ -474,47 +607,20 @@ class _Connection {
   /// berarti pod itulah yang tersambung. Sebelumnya saja tidak cukup.
   Future<bool> _samePod(KubeClient client) async {
     final t = _f.target;
-    final Object? now;
-    try {
-      final json = await client
-          .getJson(
-            t.type.path(namespace: t.namespace, name: t.name),
-            cancel: _gone.future,
-          )
-          .timeout(_timing.identity);
-      now = _meta(json)['uid'];
-    } catch (e) {
-      if (_ended) return false;
-      final f = describeKubeError(e);
-      if (f.kind == KubeFailureKind.notFound) {
-        unawaited(
-          _f._halt('Pod ${t.name} sudah tidak ada, jadi port-forward dihentikan.'),
-        );
-      } else {
-        _refuse(
-          '$_unsure ${e is TimeoutException ? 'Server tidak menjawab.' : f.full}',
-        );
-      }
-      return false;
-    }
+    final problem = await _f._podProblem(client, (
+      name: t.name,
+      uid: t.uid,
+      port: t.podPort!,
+    ), cancel: _gone.future);
     if (_ended) return false;
-    if (now is! String || now.isEmpty) {
-      _refuse(_unsure);
-      return false;
+    if (problem == null) return true;
+    if (problem.gone) {
+      unawaited(_f._halt(problem.why));
+    } else {
+      _refuse(problem.why);
     }
-    if (now == t.uid) return true;
-    unawaited(
-      _f._halt(
-        'Pod ${t.name} sudah diganti pod baru bernama sama, jadi port-forward '
-        'dihentikan. Buka lagi bila pod yang baru yang dimaksud.',
-      ),
-    );
     return false;
   }
-
-  String get _unsure =>
-      'Pod ${_f.target.name} tidak bisa dipastikan masih yang disetujui, jadi '
-      'koneksi ditutup sebelum dipakai.';
 
   void _refuse(String message) {
     if (_ended) return;
@@ -769,6 +875,7 @@ class KubeForwardManager extends ChangeNotifier {
   KubeForwardManager({
     required this._session,
     required this._access,
+    this._kubectl,
     this.timing = const ForwardTiming(),
   }) {
     _session.addListener(_sync);
@@ -777,6 +884,9 @@ class KubeForwardManager extends ChangeNotifier {
 
   final ClusterSession _session;
   final KubeAccess _access;
+
+  /// Pengganti bila server tidak melayani WebSocket; null = tidak ada.
+  final KubectlFallback? _kubectl;
   final ForwardTiming timing;
 
   /// Urut dibuka. Yang berhenti sendiri tetap ada, dengan
