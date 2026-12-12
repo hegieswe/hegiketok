@@ -404,6 +404,83 @@ void main() {
     });
   });
 
+  group('panel Pengaturan terbuka', () {
+    Finder terminals() => find.byType(TerminalView, skipOffstage: false);
+
+    Future<ScaffoldState> openSettings(WidgetTester tester) async {
+      await pressChord(tester, LogicalKeyboardKey.comma);
+      await settleBriefly(tester);
+      final s = tester.state<ScaffoldState>(find.byType(Scaffold).first);
+      expect(s.isEndDrawerOpen, isTrue);
+      return s;
+    }
+
+    for (final (name, key) in [
+      ('⌘W', LogicalKeyboardKey.keyW),
+      ('⌘,', LogicalKeyboardKey.comma),
+    ]) {
+      testWidgets('$name menutup panelnya, bukan sesi di belakangnya',
+          (tester) async {
+        final t = _Tabs();
+        await pumpWorkspace(tester, tabs: t.tabs, settle: false);
+        final s = await openSettings(tester);
+        await pressChord(tester, key);
+        await settleBriefly(tester);
+        expect(s.isEndDrawerOpen, isFalse);
+        expect(find.text('web-01'), findsNWidgets(2), reason: 'tab tetap ada');
+        expect(_visibleTerminal(tester), t.terminal(0));
+        // Panelnya sudah tertutup: ⌘W kembali menutup tab.
+        await pressChord(tester, LogicalKeyboardKey.keyW);
+        await settleBriefly(tester);
+        expect(find.text('web-01'), findsOneWidget);
+        await unmountWorkspace(tester);
+      });
+    }
+
+    testWidgets('⌘W tidak menutup split di belakangnya', (tester) async {
+      final t = _Tabs();
+      await pumpWorkspace(tester, settle: false, tabs: [
+        InitialWorkspaceTab(SplitTab(t.tabs[0].tab, t.tabs[1].tab)),
+      ]);
+      await settleBriefly(tester);
+      final s = await openSettings(tester);
+      await pressChord(tester, LogicalKeyboardKey.keyW);
+      await settleBriefly(tester);
+      expect(s.isEndDrawerOpen, isFalse);
+      expect(terminals(), findsNWidgets(2));
+      await unmountWorkspace(tester);
+    });
+
+    testWidgets('pintasan tab dan panel lain diam', (tester) async {
+      final t = _Tabs();
+      await pumpWorkspace(tester, tabs: t.tabs, settle: false);
+      final s = await openSettings(tester);
+      const meta = LogicalKeyboardKey.metaLeft;
+      const shift = LogicalKeyboardKey.shiftLeft;
+      const ctrl = LogicalKeyboardKey.controlLeft;
+      for (final (key, mods) in [
+        (LogicalKeyboardKey.keyD, [meta]),
+        (LogicalKeyboardKey.keyD, [meta, shift]),
+        (LogicalKeyboardKey.digit2, [meta]),
+        (LogicalKeyboardKey.digit9, [meta]),
+        (LogicalKeyboardKey.tab, [ctrl]),
+        (LogicalKeyboardKey.tab, [ctrl, shift]),
+        (LogicalKeyboardKey.bracketRight, [meta, shift]),
+        (LogicalKeyboardKey.keyT, [meta]),
+        (LogicalKeyboardKey.keyB, [meta]),
+        (LogicalKeyboardKey.keyF, [meta]),
+      ]) {
+        await pressChord(tester, key, modifiers: mods);
+        await settleBriefly(tester);
+        expect(s.isEndDrawerOpen, isTrue, reason: key.keyLabel);
+        expect(_visibleTerminal(tester), t.terminal(0), reason: key.keyLabel);
+        expect(terminals(), findsOneWidget, reason: key.keyLabel);
+        expect(find.text('staging-api'), findsOneWidget, reason: 'sidebar');
+      }
+      await unmountWorkspace(tester);
+    });
+  });
+
   group('split', () {
     testWidgets('⌘D memecah tab; panel BARU yang menerima ketikan',
         (tester) async {

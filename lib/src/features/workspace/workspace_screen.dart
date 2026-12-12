@@ -777,9 +777,33 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       alt: keyboard.isAltPressed,
     );
     if (shortcut == null) return KeyEventResult.ignored;
+    if (_scaffoldKey.currentState?.isEndDrawerOpen ?? false) {
+      return _runInSettings(shortcut);
+    }
     return _runShortcut(shortcut)
         ? KeyEventResult.handled
         : KeyEventResult.ignored;
+  }
+
+  /// Panel Pengaturan menutupi tab, tetapi bukan rute tersendiri: pintasan
+  /// tidak boleh mengenai sesi di belakangnya.
+  KeyEventResult _runInSettings(WorkspaceShortcut shortcut) {
+    switch (shortcut.command) {
+      case WorkspaceCommand.closeTab || WorkspaceCommand.settings:
+        _scaffoldKey.currentState?.closeEndDrawer();
+      case WorkspaceCommand.palette || WorkspaceCommand.newHost:
+        _runShortcut(shortcut); // dialog di atas panel, seperti biasa
+      case WorkspaceCommand.newLocalTab ||
+          WorkspaceCommand.nextTab ||
+          WorkspaceCommand.previousTab ||
+          WorkspaceCommand.selectTab ||
+          WorkspaceCommand.splitRight ||
+          WorkspaceCommand.splitDown ||
+          WorkspaceCommand.toggleSidebar ||
+          WorkspaceCommand.find:
+        break;
+    }
+    return KeyEventResult.handled;
   }
 
   /// Jalankan sebuah pintasan. Mengembalikan false bila tombolnya harus
