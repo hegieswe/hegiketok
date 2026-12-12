@@ -141,7 +141,11 @@ class _Deque {
 }
 
 class LogBuffer {
-  LogBuffer({this._maxLines = 5000, this.maxBytes = kLogBufferBytes});
+  LogBuffer({
+    this._maxLines = 5000,
+    this.maxBytes = kLogBufferBytes,
+    this.scanBudget = const Duration(milliseconds: 8),
+  });
 
   /// Batas byte (perkiraan, lihat [LogLine.cost]).
   final int maxBytes;
@@ -223,9 +227,12 @@ class LogBuffer {
 
   // --- Tampilan ------------------------------------------------------------
 
-  /// Waktu memeriksa saringan paling lama per [view]. Satu baris paling
-  /// banyak 16 KB, jadi kelebihannya pun terbatas.
-  static const scanBudget = Duration(milliseconds: 8);
+  /// Waktu memeriksa saringan paling lama per [view], juga di dalam satu
+  /// baris: yang belum selesai dilanjutkan panggilan berikutnya (lihat
+  /// [LogFilter.resume]), jadi kelebihannya satu langkah saringan saja.
+  /// Terukur (debug, baris 16 KB, ekspresi terberat): satu baris butuh sampai
+  /// 910 md seluruhnya, sedangkan satu [view] paling lama 13 md.
+  final Duration scanBudget;
 
   List<LogLine>? _all;
   LogFilter _filter = LogFilter('');
@@ -288,15 +295,23 @@ class LogBuffer {
       return _all ??= _lines.snapshot();
     }
     final sw = Stopwatch()..start();
+    bool expired() => sw.elapsedMicroseconds > scanBudget.inMicroseconds;
     while (_position < _lines.length) {
-      final l = _lines[_position++];
+      final l = _lines[_position];
+      final bool? hit;
+      if (_hidden.contains(l.source)) {
+        hit = false;
+      } else {
+        hit = l.isMarker ? true : _filter.resume(l.text, expired);
+      }
+      if (hit == null) break; // baris ini dilanjutkan panggilan berikutnya
+      _position++;
       _scanned++;
-      if (!_hidden.contains(l.source) &&
-          (l.isMarker || _filter.matches(l.text))) {
+      if (hit) {
         _matched.add(l);
         _result = null;
       }
-      if (sw.elapsedMicroseconds > scanBudget.inMicroseconds) break;
+      if (expired()) break;
     }
     _scanning = _position < _lines.length;
     final out = _result ??= _matched.snapshot();
