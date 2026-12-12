@@ -49,6 +49,10 @@ class FakePodLogs {
         () => FakeContainerLog()..instances.add(FakeInstance('cid-${++_ids}')),
       );
 
+  /// Stream yang sedang mengikuti, di semua pod.
+  int get openFollowers =>
+      _logs.values.fold(0, (n, l) => n + l.followers.length);
+
   /// Tambah satu baris; kembalikan waktunya.
   int write(
     String pod,
@@ -166,6 +170,7 @@ Map<String, dynamic> fakePod(
   List<String> ephemeral = const [],
   Map<String, Map<String, dynamic>> states = const {},
   String phase = 'Running',
+  String? restartPolicy,
 }) {
   Map<String, dynamic> status(String c) {
     final l = logs.log(name, c);
@@ -202,6 +207,7 @@ Map<String, dynamic> fakePod(
         ],
     },
     'spec': {
+      'restartPolicy': ?restartPolicy,
       'containers': [
         for (final c in containers) {'name': c},
       ],

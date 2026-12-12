@@ -142,20 +142,29 @@ class _Status {
     this.startedAt,
     this.reason,
     this.exitCode,
+    this.restarting = false,
   });
 
   factory _Status.of(Map<String, dynamic> pod, String container) {
     final status = _map(pod['status']);
     final phase = _str(status['phase']);
     final over = phase == 'Succeeded' || phase == 'Failed';
+    final spec = _map(pod['spec']);
     Map<String, dynamic>? c;
-    for (final k in const [
-      'containerStatuses',
-      'initContainerStatuses',
-      'ephemeralContainerStatuses',
+    Object? policy;
+    for (final (k, specs) in const [
+      ('containerStatuses', 'containers'),
+      ('initContainerStatuses', 'initContainers'),
+      ('ephemeralContainerStatuses', ''),
     ]) {
       for (final e in _maps(status[k])) {
-        if (e['name'] == container) c = e;
+        if (e['name'] != container) continue;
+        c = e;
+        policy = specs == 'containers' ? spec['restartPolicy'] : null;
+        // Sidecar: init container dengan restartPolicy sendiri.
+        for (final s in _maps(spec[specs])) {
+          if (s['name'] == container) policy = s['restartPolicy'] ?? policy;
+        }
       }
     }
     if (c == null) {
@@ -199,6 +208,11 @@ class _Status {
         startedAt: _str(terminated['startedAt']),
         reason: _str(terminated['reason']),
         exitCode: terminated['exitCode'] as Object?,
+        restarting:
+            !over &&
+            _map(pod['metadata'])['deletionTimestamp'] == null &&
+            (policy == 'Always' ||
+                (policy == 'OnFailure' && terminated['exitCode'] != 0)),
       );
     }
     return _Status(
@@ -222,6 +236,12 @@ class _Status {
 
   /// Akan (kembali) berjalan.
   final bool waiting;
+
+  /// Baru berhenti, tetapi kubelet akan memulainya lagi.
+  final bool restarting;
+
+  /// Container-nya belum benar-benar selesai.
+  bool get live => running || waiting || restarting;
   final int restarts;
   final String? startedAt;
   final String? reason;
@@ -296,7 +316,8 @@ class _Reader {
   /// [retry] menunggu kabar status, bukan pulih dari kegagalan.
   bool idle = false;
 
-  /// Stream terakhir putus karena galat.
+  /// Stream terakhir putus sebelum selesai, jadi mungkin ada yang belum
+  /// terbaca.
   bool broken = false;
 
   /// Ada baris baru sejak stream ini dibuka.
@@ -332,6 +353,11 @@ class _Reader {
       source.state == LogSourceState.ended ||
       source.state == LogSourceState.failed;
 
+  /// Memakai satu dari [kMaxLogSources] tempat. Yang sudah selesai dibaca
+  /// atau gagal tetap menempatinya selama container-nya masih hidup; kalau
+  /// tidak, sumber lain terus menggantikan sampai semua pod terbaca.
+  bool get holdsSlot => !settledForGood || (!gone && status.live);
+
   void cut() {
     generation++;
     ticket?.release();
@@ -360,7 +386,7 @@ class _Candidate {
   final _Status status;
 
   String get key => '$uid/$pod/$container';
-  bool get live => status.running || status.waiting;
+  bool get live => status.live;
 }
 
 // --- Sesi -------------------------------------------------------------------
@@ -605,7 +631,16 @@ class LogSession extends ChangeNotifier {
   /// Tutup stream dan store; letak baca tiap sumber dipertahankan.
   void _detach() {
     for (final r in _readers) {
-      r.cut();
+      if (r.settledForGood) {
+        r.cut();
+      } else if (r.gone) {
+        // Namanya tidak bisa diminta lagi: yang belum terbaca hilang.
+        _endGone(r, cut: true);
+      } else {
+        r
+          ..cut()
+          ..broken = r.everOpened;
+      }
     }
     _endRound();
     _storeRetry?.cancel();
@@ -823,7 +858,10 @@ class LogSession extends ChangeNotifier {
         }
       }
     }
-    _containerNames = names;
+    if (!setEquals(names, _containerNames)) {
+      _containerNames = names;
+      _changed();
+    }
 
     for (final e in _byKey.entries) {
       final r = e.value;
@@ -852,6 +890,14 @@ class LogSession extends ChangeNotifier {
 
   bool _reconciling = false;
 
+  /// Ada sumber yang menunggu stream lain berakhir.
+  bool _crowded = false;
+  void _streamFreed() {
+    if (!_crowded) return;
+    _crowded = false;
+    _reconcileSoon();
+  }
+
   /// Ada tempat kosong untuk sumber yang belum dibaca.
   void _reconcileSoon() {
     if (_reconciling) return;
@@ -864,7 +910,8 @@ class LogSession extends ChangeNotifier {
 
   /// Tambahkan sumber baru sebanyak yang muat: yang masih hidup didahulukan,
   /// lalu container utama, lalu pod terbaru. Yang sudah selesai hanya mengisi
-  /// tempat kosong, jadi ribuan pod Job lama tidak dibaca bergiliran.
+  /// tempat kosong, jadi ribuan pod Job lama tidak dibaca bergiliran. Tempat
+  /// baru kosong bila pod-nya hilang atau container-nya benar-benar selesai.
   void _admit(List<_Candidate> cands) {
     const rank = {
       LogContainerKind.main: 0,
@@ -882,7 +929,7 @@ class LogSession extends ChangeNotifier {
     var present = 0;
     for (final r in _readers) {
       if (!r.gone) present++;
-      if (!r.settledForGood) active++;
+      if (r.holdsSlot) active++;
     }
     final chosen = <_Candidate>[];
     for (final c in cands) {
@@ -948,18 +995,20 @@ class LogSession extends ChangeNotifier {
     if (r.settledForGood) return;
     if (r.sub == null) return _endGone(r);
     // Server menutupnya sendiri sesudah baris terakhir.
-    r.grace = Timer(timing.podGrace, () => _endGone(r));
+    r.grace = Timer(timing.podGrace, () => _endGone(r, cut: true));
   }
 
-  void _endGone(_Reader r) {
-    final lost = r.broken || r.cursor.catching;
+  /// [cut]: stream-nya masih mengalir saat diputus.
+  void _endGone(_Reader r, {bool cut = false}) {
+    final lost = cut || r.broken || r.cursor.catching;
     r.cut();
     if (lost && !r.done) {
-      _mark(r, 'pod dihapus sebelum log-nya tersambung lagi; baris '
+      _mark(r, 'pod dihapus sebelum log-nya selesai dibaca; baris '
           'terakhirnya mungkin hilang');
     }
     _unsettle(r);
     _state(r, LogSourceState.ended, 'Pod sudah dihapus.');
+    _streamFreed();
   }
 
   void _statusChanged(_Reader r, _Status s) {
@@ -994,6 +1043,7 @@ class LogSession extends ChangeNotifier {
           : _state(r, LogSourceState.ended, s.endedText);
     }
     if (s.instance != null && s.instance == r.finished) {
+      r.broken = false;
       _unsettle(r);
       return s.waiting
           ? _state(r, LogSourceState.waiting, s.waitingText)
@@ -1005,7 +1055,13 @@ class LogSession extends ChangeNotifier {
     }
     // Container lama yang hidup lagi bisa melebihi batas.
     if (_readers.where((x) => x.busy).length >= kMaxLogSources) {
-      return _later(r, idle: true);
+      _crowded = true;
+      _unsettle(r);
+      return _state(
+        r,
+        LogSourceState.waiting,
+        'Menunggu tempat: paling banyak $kMaxLogSources log dibuka sekaligus.',
+      );
     }
     // Nama pod StatefulSet dipakai ulang: jangan minta ulang lewat nama
     // sebelum daftar pod kembali mengikuti cluster.
@@ -1379,6 +1435,7 @@ class LogSession extends ChangeNotifier {
     r.settle = null;
     r.notice?.cancel();
     r.notice = null;
+    _streamFreed();
   }
 
   void _later(_Reader r, {bool idle = false}) {

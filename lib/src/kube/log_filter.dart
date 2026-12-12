@@ -5,7 +5,9 @@
 // sudah bisa berjalan bermenit-menit tanpa bisa dihentikan, dan membatasi
 // panjang baris tidak menolong. Karena itu ekspresi pengguna dijalankan mesin
 // kecil di sini (automata yang dibangun sambil jalan): setiap karakter dilihat
-// sekali, dan ukuran ekspresinya dibatasi. Harganya: rujukan mundur (`\1`) dan
+// sekali, dan ukuran ekspresinya dibatasi. Ekspresi seperti `a.{500}z` tetap
+// bisa memakan puluhan mikrodetik per karakter, jadi pemeriksaan satu baris
+// bisa dihentikan di tengah dan dilanjutkan ([LogFilter.resume]). Harganya: rujukan mundur (`\1`) dan
 // lihat-sekitar (`(?=…)`) tidak ada — dilaporkan sebagai galat, bukan diam-diam
 // salah. Hasilnya diuji sama dengan RegExp Dart untuk sisanya.
 import 'dart:typed_data';
@@ -45,8 +47,51 @@ class LogFilter {
   String? get error => _error;
   String? _error;
 
-  bool matches(String line) =>
-      _plain?.hasMatch(line) ?? _machine?.matches(line) ?? true;
+  /// Baris yang pemeriksaannya belum selesai, dan sampai mana.
+  String? _line;
+  int _at = 0;
+
+  bool matches(String line) => resume(line, () => false)!;
+
+  /// Apakah [line] cocok; null bila [expired] menjadi true sebelum selesai.
+  /// Panggilan berikutnya dengan baris yang sama melanjutkan dari situ, dan
+  /// setiap panggilan selalu maju. [expired] ditanya paling jarang sesudah
+  /// satu langkah mesin atau [_window] karakter.
+  bool? resume(String line, bool Function() expired) {
+    final plain = _plain;
+    final machine = _machine;
+    if (plain == null && machine == null) return true;
+    if (!identical(line, _line)) {
+      _line = line;
+      _at = 0;
+      machine?.begin();
+    }
+    final bool? hit;
+    if (plain != null) {
+      hit = _resumePlain(plain, line, expired);
+    } else {
+      final (result, next) = machine!.run(line, _at, expired);
+      hit = result;
+      _at = next;
+    }
+    if (hit != null) _line = null;
+    return hit;
+  }
+
+  static const _window = 1024;
+
+  /// Teks harfiah dicari per jendela yang saling menutupi sepanjang teksnya.
+  bool? _resumePlain(RegExp plain, String line, bool Function() expired) {
+    while (true) {
+      final end = _at + _window + text.length - 1;
+      if (end >= line.length) {
+        return plain.hasMatch(_at == 0 ? line : line.substring(_at));
+      }
+      if (plain.hasMatch(line.substring(_at, end))) return true;
+      _at += _window;
+      if (expired()) return null;
+    }
+  }
 }
 
 // --- Ekspresi ---------------------------------------------------------------
@@ -454,16 +499,39 @@ class _Machine {
     return _states[key] = _State(at, start: start, word: word);
   }
 
-  bool matches(String line) {
-    var s = _first;
-    for (var i = 0; i < line.length; i++) {
+  /// Keadaan baris yang sedang diperiksa.
+  late _State _now;
+  void begin() => _now = _first;
+
+  /// Lanjutkan [line] dari karakter [from]: (hasilnya atau null bila
+  /// [expired], karakter berikutnya). Keadaan yang sudah dikenal hanya
+  /// beberapa nanodetik per karakter, jadi waktu ditanya sesudah langkah
+  /// yang harus dihitung, atau tiap 1024 karakter.
+  (bool?, int) run(String line, int from, bool Function() expired) {
+    var s = _now;
+    for (var i = from; i < line.length; i++) {
       final c = line.codeUnitAt(i);
-      s = c < 128
-          ? s.ascii[c] ??= _step(s, c)
-          : s.other[c] ??= _step(s, c);
-      if (identical(s, _accept)) return true;
+      final known = c < 128 ? s.ascii[c] : s.other[c];
+      if (known == null) {
+        final next = _step(s, c);
+        if (c < 128) {
+          s.ascii[c] = next;
+        } else {
+          // Isi log menentukan karakternya, jadi simpanannya dibatasi.
+          if (s.other.length >= 512) s.other.clear();
+          s.other[c] = next;
+        }
+        s = next;
+      } else {
+        s = known;
+      }
+      if (identical(s, _accept)) return (true, i);
+      if ((known == null || i & 1023 == 1023) && expired()) {
+        _now = s;
+        return (null, i + 1);
+      }
     }
-    return identical(s.ascii[128] ??= _step(s, -1), _accept);
+    return (identical(s.ascii[128] ??= _step(s, -1), _accept), line.length);
   }
 
   final _stack = <int>[];

@@ -300,6 +300,131 @@ void main() {
       await until(() => plain(l).length == 51);
     });
 
+    /// 130 pod berjalan; hasilnya (sumber, tidak dibaca, permintaan log).
+    Future<(int, int, int)> crowd(LogOptions options) async {
+      for (var i = 0; i < 130; i++) {
+        logs.write('p$i', 'x');
+        if (options.previous) logs.restart('p$i');
+        put(fakePod(logs, 'p$i', owner: 'w1'));
+      }
+      final l = start(
+        FakeKubeApi.replicaSets,
+        workload('w1', kind: 'ReplicaSet'),
+        options: options,
+      );
+      await until(
+        () => l.sources.length >= 50 &&
+            l.sources.every((s) => s.state != LogSourceState.connecting),
+      );
+      await wait(600);
+      return (
+        l.sources.length,
+        l.omitted,
+        api.requestUris.where((u) => u.path.endsWith('/log')).length,
+      );
+    }
+
+    test('batas 50 berlaku saat mengikuti', () async {
+      expect(await crowd(const LogOptions()), (50, 80, 50));
+    });
+    test('batas 50 berlaku tanpa mengikuti: yang selesai dibaca tetap '
+        'memakai tempatnya', () async {
+      expect(await crowd(const LogOptions(follow: false)), (50, 80, 50));
+    });
+    test('batas 50 berlaku untuk previous', () async {
+      expect(await crowd(const LogOptions(previous: true)), (50, 80, 50));
+    });
+    test('batas 50 berlaku saat semua log ditolak 403', () async {
+      for (var i = 0; i < 130; i++) {
+        api.forbid('/api/v1/namespaces/shop/pods/p$i/log');
+      }
+      expect(await crowd(const LogOptions()), (50, 80, 50));
+    });
+
+    test('container yang berhenti sebentar sebelum dimulai lagi tidak '
+        'melepas tempatnya; yang tuntas melepasnya', () async {
+      for (var i = 0; i < 51; i++) {
+        put(fakePod(logs, 'p$i', owner: 'w1', restartPolicy: 'Always'));
+      }
+      final l = start(
+        FakeKubeApi.replicaSets,
+        workload('w1', kind: 'ReplicaSet'),
+      );
+      await until(() => logs.openFollowers == 50);
+      final pod = l.sources.first.pod;
+      await logs.stop(pod);
+      put(fakePod(logs, pod, owner: 'w1', restartPolicy: 'Always'));
+      await until(() => l.sources.first.state == LogSourceState.ended);
+      await wait(150);
+      expect((l.sources.length, l.omitted), (50, 1));
+      put(fakePod(logs, pod, owner: 'w1', restartPolicy: 'Never'));
+      await until(() => l.omitted == 0);
+      expect(l.sources, hasLength(51));
+    });
+
+    test('container selesai yang hidup lagi: tetap paling banyak 50 stream, '
+        'sisanya menunggu tempat', () async {
+      Map<String, dynamic> pod(String n) =>
+          fakePod(logs, n, owner: 'w1', restartPolicy: 'Never');
+      for (var i = 0; i < 10; i++) {
+        logs.log('tuntas$i').current.running = false;
+        put(pod('tuntas$i'));
+      }
+      for (var i = 0; i < 40; i++) {
+        put(pod('hidup$i'));
+      }
+      final l = start(
+        FakeKubeApi.replicaSets,
+        workload('w1', kind: 'ReplicaSet'),
+      );
+      await until(() => l.sources.length == 50 && logs.openFollowers == 40);
+      await until(() => l.sources
+          .where((s) => s.state == LogSourceState.ended).length == 10);
+      for (var i = 0; i < 10; i++) {
+        put(pod('tambah$i'));
+      }
+      await until(() => logs.openFollowers == 50);
+      for (var i = 0; i < 10; i++) {
+        logs.restart('tuntas$i');
+        put(pod('tuntas$i'));
+      }
+      await wait(400);
+      expect(l.sources, hasLength(60));
+      expect(api.logStreams.where((s) => !s.closed), hasLength(50));
+      final queued = [
+        for (final s in l.sources)
+          if (s.state == LogSourceState.waiting) s,
+      ];
+      expect(queued, hasLength(10));
+      expect(queued.first.reason, contains('50'));
+
+      // Kabar hapus datang dulu; tempatnya baru kosong saat stream berakhir.
+      put(pod('hidup0'), event: 'DELETED');
+      await wait(120);
+      expect(api.logStreams.where((s) => !s.closed), hasLength(50));
+      await logs.stop('hidup0');
+      await until(
+        () => l.sources.where((s) => s.state == LogSourceState.waiting)
+            .length == 9,
+        'tempat kosong dipakai',
+      );
+      await until(() => logs.openFollowers == 50);
+    });
+
+    test('nama container baru diberitahukan walau tidak dipilih', () async {
+      put(fakePod(logs, 'p', containers: ['app']));
+      final l = start(FakeKubeApi.pods, fakePod(logs, 'p'),
+          options: const LogOptions(containers: {'app'}));
+      await until(() => logs.openFollowers == 1);
+      await wait(200);
+      Set<String>? told;
+      l.addListener(() => told = l.containerNames);
+      put(fakePod(logs, 'p', containers: ['app'], ephemeral: ['debug']));
+      await until(() => told != null, 'pemberitahuan');
+      expect(told, {'app', 'debug'});
+      expect(l.sources, hasLength(1));
+    });
+
     test('pilihan container membatasi sumber dan barisnya', () async {
       logs.write('p', 'a', container: 'app');
       logs.write('p', 's', container: 'sidecar');
@@ -788,6 +913,102 @@ void main() {
       l.resume();
       await shows(l, ['a', for (var i = 0; i < 50; i++) 'j$i']);
       expect(markers(l), isEmpty);
+    });
+
+    /// Pod 'p' dihapus selagi stream-nya masih terbuka.
+    Future<LogSession> deleted() async {
+      put(fakePod(logs, 'p'));
+      logs.write('p', 'a');
+      final l = start(FakeKubeApi.pods, fakePod(logs, 'p'),
+          timing: const LogTiming(recoveryGap: Duration(milliseconds: 50)));
+      await shows(l, ['a']);
+      put(fakePod(logs, 'p'), event: 'DELETED');
+      await wait(150);
+      expect(l.sources.single.state, LogSourceState.streaming);
+      return l;
+    }
+
+    Future<void> endsWithMarker(LogSession l) async {
+      await until(
+        () => l.sources.single.state == LogSourceState.ended,
+        'sumber berakhir',
+      );
+      await wait(50);
+      expect(plain(l), ['a']);
+      expect(markers(l).single, contains('mungkin hilang'));
+    }
+
+    test('pod dihapus lalu jeda di masa tenggang: berakhir dengan penanda',
+        () async {
+      final l = await deleted();
+      l.pause();
+      logs.write('p', 'b');
+      l.resume();
+      await endsWithMarker(l);
+    });
+
+    test('pod dihapus lalu klien baru di masa tenggang: berakhir dengan '
+        'penanda', () async {
+      final l = await deleted();
+      await cluster.reconnect();
+      await endsWithMarker(l);
+    });
+
+    test('pod dihapus lalu cluster pulih dari gangguan di masa tenggang: '
+        'berakhir dengan penanda', () async {
+      final l = await deleted();
+      cluster.client!.onOutcome!(
+        KubeFailure(KubeFailureKind.unreachable, 'jaringan'),
+      );
+      cluster.client!.onOutcome!(null);
+      await endsWithMarker(l);
+    });
+
+    test('pod dihapus selagi dijeda: berakhir dengan penanda', () async {
+      put(fakePod(logs, 'p'));
+      logs.write('p', 'a');
+      final l = follow('p');
+      await shows(l, ['a']);
+      l.pause();
+      logs.write('p', 'b');
+      put(fakePod(logs, 'p'), event: 'DELETED');
+      l.resume();
+      await endsWithMarker(l);
+    });
+
+    test('sudah tuntas terbaca, cluster pulih, lalu pod dihapus: tanpa '
+        'penanda', () async {
+      logs.write('p', 'a');
+      await logs.stop('p');
+      final pod = fakePod(logs, 'p');
+      final c = (pod['status'] as Map)['containerStatuses'][0] as Map;
+      c['lastState'] = c['state'];
+      c['state'] = {
+        'waiting': {'reason': 'CrashLoopBackOff'},
+      };
+      put(pod);
+      final l = follow('p');
+      await until(
+        () => l.sources.isNotEmpty &&
+            l.sources.single.state == LogSourceState.waiting,
+      );
+      l.pause();
+      l.resume();
+      await until(() => l.sources.single.state == LogSourceState.waiting);
+      put(pod, event: 'DELETED');
+      await until(() => l.sources.single.state == LogSourceState.ended);
+      await wait(80);
+      expect(texts(l), ['a']);
+    });
+
+    test('pod dihapus, stream tidak ditutup server: berakhir sesudah masa '
+        'tenggang dengan penanda', () async {
+      put(fakePod(logs, 'p'));
+      logs.write('p', 'a');
+      final l = follow('p');
+      await shows(l, ['a']);
+      put(fakePod(logs, 'p'), event: 'DELETED');
+      await endsWithMarker(l);
     });
 
     test('dibuang saat membuka: tidak ada yang tertinggal', () async {

@@ -125,6 +125,49 @@ void main() {
       expect(worst, lessThan(const Duration(milliseconds: 250)));
     });
 
+    test('batas waktu berlaku juga di dalam satu baris, hasilnya tetap benar',
+        () {
+      final r = Random(3);
+      const abc = 'abcdxyz0189_,;:';
+      final noise = [
+        for (var i = 0; i < 15800; i++) abc[r.nextInt(abc.length)],
+      ].join();
+      for (final (e, hit) in [
+        (r'a.{400}q', 'a${'b' * 400}q'),
+        (r'[a-dxyz0-9_,;:].{500}q', 'c${'b' * 500}q'),
+      ]) {
+        // Anggaran nol: berhenti sedini mungkin, tak bergantung laju mesin.
+        final buf = LogBuffer(scanBudget: Duration.zero)
+          ..addAll([
+            line(noise),
+            line('$noise${hit.substring(0, 200)}'),
+            line('${noise.substring(0, 15000)}$hit'),
+          ]);
+        buf.view(filter: e, regex: true);
+        expect(buf.scanning, isTrue, reason: 'berhenti di tengah baris');
+        expect(buf.scanned, 0);
+        var rounds = 1;
+        while (buf.scanning) {
+          if (++rounds == 5) buf.add(line(hit)); // baris baru di tengah kerja
+          buf.view(filter: e, regex: true);
+        }
+        expect([for (final l in buf.view(filter: e, regex: true)) l.seq], [2, 3]);
+        expect(buf.scanned, 4);
+      }
+    });
+
+    test('baris yang sedang diperiksa terbuang: lanjut ke berikutnya', () {
+      final buf = LogBuffer(maxLines: 1, scanBudget: Duration.zero)
+        ..add(line('abx' * 5000));
+      buf.view(filter: r'[ab].{500}q', regex: true);
+      expect(buf.scanning, isTrue);
+      buf.add(line('a${'b' * 500}q'));
+      while (buf.scanning) {
+        buf.view(filter: r'[ab].{500}q', regex: true);
+      }
+      expect(buf.view(filter: r'[ab].{500}q', regex: true), hasLength(1));
+    });
+
     test('removeSource menghapus barisnya tanpa menghitungnya terbuang', () {
       final buf = LogBuffer()..addAll([line('1'), line('2', b), line('3')]);
       buf.view(filter: '');
@@ -173,6 +216,43 @@ void main() {
           expect(ours.matches(s), theirs.hasMatch(s), reason: '/$e/ pada "$s"');
         }
       }
+    });
+
+    test('dihentikan dan dilanjutkan di mana pun: hasilnya sama', () {
+      final r = Random(5);
+      const exprs = [
+        r'a.{3}b', r'\bab\b', r'^b.*a$', r'(a|bb)+-$', r'é.?b', r'[ab]{4}',
+      ];
+      for (var i = 0; i < 3000; i++) {
+        final e = exprs[i % exprs.length];
+        final s = [
+          for (var k = r.nextInt(14); k > 0; k--) 'aabb-é '[r.nextInt(7)],
+        ].join();
+        final f = LogFilter(e, regex: true);
+        bool? hit;
+        var calls = 0;
+        while ((hit = f.resume(s, () => r.nextBool())) == null) {
+          expect(++calls, lessThanOrEqualTo(s.length), reason: 'selalu maju');
+        }
+        expect(hit, RegExp(e, caseSensitive: false).hasMatch(s),
+            reason: '/$e/ pada "$s"');
+      }
+    });
+
+    test('teks biasa di baris panjang: lewat batas jendela, bisa dilanjutkan',
+        () {
+      for (final at in [0, 1000, 1020, 1023, 1024, 2047, 5000, 8990]) {
+        final s = '${'a' * at}JaRuM${'a' * (8995 - at)}';
+        final f = LogFilter('jarum');
+        var calls = 1;
+        bool? hit;
+        while ((hit = f.resume(s, () => true)) == null) {
+          calls++;
+        }
+        expect(hit, isTrue, reason: '$at');
+        expect(calls, at ~/ 1024 + 1);
+      }
+      expect(LogFilter('jarum').matches('jaru' * 4000), isFalse);
     });
 
     test('yang tidak didukung atau salah punya pesan', () {
@@ -259,6 +339,87 @@ void main() {
         p.add(utf8.encode('$ts $raw\n'));
         expect(got.removeLast().$2, want, reason: jsonEncode(raw));
       }
+    });
+
+    // Pembersih lama (RegExp), patokan hasil: yang baru harus sama persis.
+    String reference(String text) {
+      final escapes = RegExp(
+        '(?:\x1b\\[|\x9b)[0-?]*[ -/]*[@-~]'
+        '|(?:\x1b\\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)'
+        '|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\\\|\x9c)'
+        '|\x1b[ -/]*[0-~]',
+      );
+      return text
+          .replaceFirst(RegExp(r'\r+$'), '')
+          .replaceAll(escapes, '')
+          .replaceAll(RegExp('[\r\u2028\u2029]'), ' ')
+          .replaceAll(
+            RegExp('[\x00-\x08\x0a-\x1f\x7f-\x9f\u200e\u200f\u061c'
+                '\u202a-\u202e\u2066-\u2069]'),
+            '',
+          );
+    }
+
+    test('hasil pembersihan sama dengan patokan untuk masukan acak', () {
+      final r = Random(11);
+      const parts = [
+        '\x1b', '\x1b[', '\x1b]', '\x1bP', '\x1bX', '\x1b^', '\x1b_',
+        '\x1b\\', '\x9b', '\x9d', '\x9c', '\x90', '\x98', '\x9e', '\x9f',
+        '\x07', '\r', '\t', '\x00', '\x7f', '31', ';', '?', ' ', '/', '(',
+        'm', 'K', '~', '@', '[', ']', '\\', 'P', 'a', 'é', '€', '\u2028',
+        '\u202e', '\u200f', '0',
+      ];
+      for (var i = 0; i < 60000; i++) {
+        final s = [
+          for (var k = r.nextInt(14); k > 0; k--) parts[r.nextInt(parts.length)],
+        ].join();
+        expect(sanitizeLogText(s), reference(s), reason: jsonEncode(s));
+      }
+    });
+
+    test('U+061C ikut dibuang', () {
+      expect(sanitizeLogText('a\u061cb'), 'ab');
+    });
+
+    // Setiap jenis escape: 7-bit dan C1, tidak diakhiri, bersarang, campur.
+    const hostile = {
+      'CSI': '\x1b[', 'CSI C1': '\x9b', 'CSI parameter': '\x1b[1;2 ',
+      'CSI C1 parameter': '\x9b1 ', 'OSC': '\x1b]', 'OSC C1': '\x9d',
+      'OSC isi': '\x1b]ab', 'OSC C1 isi': '\x9dab', 'DCS': '\x1bP',
+      'DCS C1': '\x90', 'SOS': '\x1bX', 'SOS C1': '\x98', 'PM': '\x1b^',
+      'PM C1': '\x9e', 'APC': '\x1b_', 'APC C1': '\x9f',
+      'DCS berisi BEL': '\x1bP\x07', 'ESC': '\x1b', 'ESC antara': '\x1b   ',
+      'CR': '\r', 'CR di tengah': '\ra', 'CR lalu ESC': '\r\x1b]',
+      'campur': '\x9d\x1bP\x9b1\x1b]\x90\x1b^', 'ST': '\x1b\\',
+      'OSC C1 lalu DCS': '\x9d\x9d\x1bP',
+    };
+
+    test('waktu pembersihan sebanding dengan panjang baris', () {
+      // Panjang 8x: linear ~8x, kuadratik ~64x. Waktu tersingkat dari
+      // beberapa ulangan, supaya gangguan mesin tidak terhitung.
+      int best(String s) {
+        var m = 1 << 60;
+        for (var i = 0; i < 5; i++) {
+          final sw = Stopwatch()..start();
+          for (var k = 0; k < 4; k++) {
+            sanitizeLogText(s);
+          }
+          m = min(m, sw.elapsedMicroseconds);
+        }
+        return max(m, 1);
+      }
+
+      final bad = <String, int>{};
+      for (final MapEntry(key: name, value: unit) in hostile.entries) {
+        String of(int n) => (unit * (n ~/ unit.length + 1)).substring(0, n);
+        best(of(2048));
+        var ratio = 1 << 30;
+        for (var go = 0; go < 3 && ratio > 24; go++) {
+          ratio = min(ratio, best(of(16384)) ~/ best(of(2048)));
+        }
+        if (ratio > 24) bad[name] = ratio;
+      }
+      expect(bad, isEmpty);
     });
 
     test('biner: tidak melempar', () {

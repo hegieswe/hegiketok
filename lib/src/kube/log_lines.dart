@@ -108,45 +108,116 @@ class LogLineParser {
   static const _utf8 = Utf8Decoder(allowMalformed: true);
 }
 
-final _escapes = RegExp(
-  // CSI; OSC; DCS/SOS/PM/APC (dua terakhir hanya bila diakhiri); lainnya.
-  '(?:\x1b\\[|\x9b)[0-?]*[ -/]*[@-~]'
-  '|(?:\x1b\\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)'
-  '|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\\\|\x9c)'
-  '|\x1b[ -/]*[0-~]',
-);
-
 /// Buang escape ANSI, karakter kontrol (tab dipertahankan), dan pengatur arah
 /// teks. `\r` di tengah baris (bilah progres) dan pemisah baris Unicode
 /// menjadi spasi, supaya tidak ada isi yang tertimpa atau pindah baris.
+///
+/// Satu kali jalan dari kiri ke kanan: tiap karakter dilihat paling banyak
+/// beberapa kali, apa pun isinya. (RegExp mengulang pencarian penutup untuk
+/// setiap pembuka yang tidak pernah ditutup, jadi waktunya kuadratik.)
 String sanitizeLogText(String text) {
-  var s = text;
-  while (s.endsWith('\r')) {
-    s = s.substring(0, s.length - 1);
+  var end = text.length;
+  while (end > 0 && text.codeUnitAt(end - 1) == 13) {
+    end--;
   }
-  if (s.contains('\x1b') || s.contains('\x9b') || s.contains('\x9d')) {
-    s = s.replaceAll(_escapes, '');
+
+  int at(int i) => i < end ? text.codeUnitAt(i) : -1;
+
+  /// Sesudah semua karakter dari [i] yang di antara [lo] dan [hi].
+  int skip(int i, int lo, int hi) {
+    var k = i;
+    while (k < end && at(k) >= lo && at(k) <= hi) {
+      k++;
+    }
+    return k;
   }
+
+  // Letak penghenti berikutnya, disimpan karena pembuka yang beruntun
+  // menanyakan tempat yang sama: pencariannya hanya bergerak maju.
+  var osc = -1; // BEL, ESC, atau ST
+  var dcs = -1; // ESC atau ST
+
+  /// Akhir string kontrol yang isinya mulai di [i], atau -1 bila tidak
+  /// diakhiri dengan benar.
+  int closed(int i, {required bool bel}) {
+    var k = bel ? osc : dcs;
+    if (k < i) {
+      k = i;
+      while (k < end) {
+        final c = at(k);
+        if (c == 0x1b || c == 0x9c || (bel && c == 7)) break;
+        k++;
+      }
+      if (bel) {
+        osc = k;
+      } else {
+        dcs = k;
+      }
+    }
+    if (k >= end) return -1;
+    if (at(k) != 0x1b) return k + 1;
+    return at(k + 1) == 0x5c ? k + 2 : -1;
+  }
+
+  /// Akhir CSI yang parameternya mulai di [i], atau -1.
+  int csi(int i) {
+    final k = skip(skip(i, 0x30, 0x3f), 0x20, 0x2f);
+    final c = at(k);
+    return c >= 0x40 && c <= 0x7e ? k + 1 : -1;
+  }
+
+  /// Akhir escape yang mulai di [i], atau -1 bila bukan escape yang utuh.
+  int escape(int i) {
+    switch (at(i)) {
+      case 0x9b:
+        return csi(i + 1);
+      case 0x9d:
+        return closed(i + 1, bel: true);
+      case 0x1b:
+        final e = switch (at(i + 1)) {
+          0x5b => csi(i + 2),
+          0x5d => closed(i + 2, bel: true),
+          0x50 || 0x58 || 0x5e || 0x5f => closed(i + 2, bel: false),
+          _ => -1,
+        };
+        if (e >= 0) return e;
+        final k = skip(i + 1, 0x20, 0x2f);
+        final c = at(k);
+        return c >= 0x30 && c <= 0x7e ? k + 1 : -1;
+    }
+    return -1;
+  }
+
   StringBuffer? out;
   var kept = 0;
-  for (var i = 0; i < s.length; i++) {
-    final c = s.codeUnitAt(i);
+  var i = 0;
+  while (i < end) {
+    final c = text.codeUnitAt(i);
+    if (c == 9 || (c >= 0x20 && c < 0x7f)) {
+      i++;
+      continue;
+    }
     final space = c == 13 || c == 0x2028 || c == 0x2029;
     final drop =
-        (c < 0x20 && c != 9) ||
-        (c >= 0x7f && c <= 0x9f) ||
+        c < 0x20 ||
+        c <= 0x9f ||
+        c == 0x061c ||
         c == 0x200e ||
         c == 0x200f ||
         (c >= 0x202a && c <= 0x202e) ||
         (c >= 0x2066 && c <= 0x2069);
-    if (!space && !drop) continue;
+    if (!space && !drop) {
+      i++;
+      continue;
+    }
     out ??= StringBuffer();
-    out.write(s.substring(kept, i));
+    out.write(text.substring(kept, i));
     if (space) out.write(' ');
-    kept = i + 1;
+    final after = escape(i);
+    i = kept = after < 0 ? i + 1 : after;
   }
-  if (out == null) return s;
-  out.write(s.substring(kept));
+  if (out == null) return end == text.length ? text : text.substring(0, end);
+  out.write(text.substring(kept, end));
   return out.toString();
 }
 
