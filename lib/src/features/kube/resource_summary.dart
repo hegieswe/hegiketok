@@ -22,13 +22,17 @@ const _annotationChars = 120;
 const _secretChars = 4000;
 
 /// Pemberitahuan singkat di bawah layar.
-void kubeToast(BuildContext context, String message) {
+void kubeToast(
+  BuildContext context,
+  String message, {
+  Duration duration = const Duration(seconds: 2),
+}) {
   ScaffoldMessenger.maybeOf(context)
     ?..hideCurrentSnackBar()
     ..showSnackBar(
       SnackBar(
         content: Text(message),
-        duration: const Duration(seconds: 2),
+        duration: duration,
         behavior: SnackBarBehavior.floating,
       ),
     );

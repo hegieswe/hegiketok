@@ -27,6 +27,7 @@ import '../hosts/host_editor.dart';
 import '../hosts/host_sidebar.dart';
 import '../hosts/hosts_home.dart';
 import '../hosts/ssh_config_import.dart';
+import '../kube/cluster_dock.dart' show confirmEndDockItems;
 import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
 import '../kube/global_read_only.dart';
@@ -369,7 +370,12 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       final reconnect = await _confirmChanged(open.session.context, ctx);
       if (reconnect == null || !mounted || !_tabs.contains(open)) return;
       // Di tab yang sama: sesi, watch, dan terowongan lama ditutup dulu.
-      if (reconnect) unawaited(open.session.connectTo(ctx));
+      if (reconnect) {
+        if (!await _confirmCut(open) || !mounted || !_tabs.contains(open)) {
+          return;
+        }
+        unawaited(open.session.connectTo(ctx));
+      }
     }
     _select(_tabs.indexOf(open));
   }
@@ -391,10 +397,24 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     fromTab: fromTab,
   );
 
+  /// Menyambung ulang memutus shell yang masih terbuka di [tab]: boleh?
+  Future<bool> _confirmCut(ClusterTab tab) => confirmEndDockItems(
+    context,
+    tab.dock,
+    title: 'Sambungkan ulang "${tab.title}"?',
+    action: 'Sambungkan ulang',
+  );
+
   /// Dipanggil sesi saat pengguna menekan "Sambungkan ulang"/"Coba lagi":
-  /// isi terbaru konteksnya, atau null bila servernya berubah dan pengguna
-  /// tidak menyetujuinya.
+  /// isi terbaru konteksnya, atau null bila pengguna tidak mau memutus isi
+  /// dock-nya, atau servernya berubah dan pengguna tidak menyetujuinya.
   Future<KubeContext?> _refreshContext(KubeContext old) async {
+    final tab = _tabs
+        .whereType<ClusterTab>()
+        .where((t) => t.session.context.key == old.key)
+        .firstOrNull;
+    if (tab != null && !await _confirmCut(tab)) return null;
+    if (!mounted) return null;
     final next = await ref.read(kubeconfigProvider.notifier).refresh(old);
     if (!mounted) return null;
     if (sameEndpoint(old.cluster, next.cluster)) return next;
@@ -469,7 +489,30 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     if (mounted) kubeToast(context, message);
   }
 
+  /// Semua cara menutup tab lewat sini. Tab cluster yang dock-nya masih
+  /// menjalankan sesuatu bertanya dulu, satu kali untuk semuanya.
   void _close(int index) {
+    final tab = _tabs[index];
+    if (tab is ClusterTab && tab.dock.items.any((i) => i.needsCloseConfirm)) {
+      unawaited(_confirmClose(tab));
+    } else {
+      _closeNow(index);
+    }
+  }
+
+  Future<void> _confirmClose(ClusterTab tab) async {
+    final ok = await confirmEndDockItems(
+      context,
+      tab.dock,
+      title: 'Tutup tab "${tab.title}"?',
+      action: 'Tutup tab',
+    );
+    if (!ok || !mounted) return;
+    final index = _tabs.indexOf(tab);
+    if (index >= 0) _closeNow(index);
+  }
+
+  void _closeNow(int index) {
     final tab = _tabs[index];
     _unbindHost(tab); // host jadi offline bila ini tab terakhirnya
     _releaseScope(tab);

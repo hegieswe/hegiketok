@@ -24,6 +24,8 @@ class FakeItem extends ChangeNotifier implements DockItem {
   @override
   bool needsCloseConfirm;
   @override
+  String get closeWarning => 'akibat menutup $title';
+  @override
   Listenable get changes => this;
 
   @override

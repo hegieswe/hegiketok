@@ -75,6 +75,7 @@ class ResourceTable extends StatefulWidget {
     this.onHighlight,
     this.onSelect,
     this.onLog,
+    this.onShell,
     this.focusNode,
   });
 
@@ -104,6 +105,9 @@ class ResourceTable extends StatefulWidget {
 
   /// `l` pada baris terpilih; null = tipe ini tidak punya log.
   final ValueChanged<Map<String, dynamic>>? onLog;
+
+  /// `s` pada baris terpilih; null = tipe ini bukan pod.
+  final ValueChanged<Map<String, dynamic>>? onShell;
 
   /// Fokus keyboard tabel (satu untuk semua baris).
   final FocusNode? focusNode;
@@ -228,6 +232,7 @@ class _ResourceTableState extends State<ResourceTable> {
       LogicalKeyboardKey.arrowUp => -1,
       LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter => 0,
       LogicalKeyboardKey.keyL when widget.onLog != null => 0,
+      LogicalKeyboardKey.keyS when widget.onShell != null => 0,
       _ => null,
     };
     if (step == null) return KeyEventResult.ignored;
@@ -236,9 +241,11 @@ class _ResourceTableState extends State<ResourceTable> {
     final at = key == null ? -1 : rows.indexWhere((o) => objectKey(o) == key);
     if (step == 0) {
       if (at < 0 || e is! KeyDownEvent) return KeyEventResult.ignored;
-      final action = e.logicalKey == LogicalKeyboardKey.keyL
-          ? widget.onLog
-          : widget.onSelect;
+      final action = switch (e.logicalKey) {
+        LogicalKeyboardKey.keyL => widget.onLog,
+        LogicalKeyboardKey.keyS => widget.onShell,
+        _ => widget.onSelect,
+      };
       action?.call(rows[at]);
     } else if (rows.isNotEmpty) {
       final next = at < 0 ? 0 : (at + step).clamp(0, rows.length - 1);

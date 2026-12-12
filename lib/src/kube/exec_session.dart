@@ -152,6 +152,10 @@ class ExecSession implements TerminalSession {
   /// lebih dulu dari [inputLocked].
   ValueListenable<String?> get lockReason => _lockReason;
 
+  /// Terkunci untuk seterusnya (server atau jalurnya berganti): hanya shell
+  /// baru yang bisa dipakai lagi.
+  bool get lockedForGood => _lease?.expired ?? false;
+
   void Function(String data)? _onUserInput;
   @override
   set onUserInput(void Function(String data)? cb) => _onUserInput = cb;

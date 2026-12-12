@@ -21,8 +21,10 @@ import '../../theme/ui.dart';
 import 'cluster_dock.dart';
 import 'cluster_overview.dart';
 import 'cluster_settings_dialog.dart' show kubeServerLabel;
+import 'exec_launcher.dart';
 import 'log_launcher.dart';
 import 'namespace_picker.dart';
+import 'pod_permission.dart' show isPodType;
 import 'protection_banner.dart';
 import 'resource_detail.dart';
 import 'resource_table.dart';
@@ -121,6 +123,7 @@ class ClusterView extends StatefulWidget {
     this.hiddenPauseAfter = kHiddenPauseAfter,
     this.dock,
     this.logs,
+    this.shells,
   });
 
   final ClusterSession session;
@@ -135,9 +138,10 @@ class ClusterView extends StatefulWidget {
   /// Lama tersembunyi sebelum watch dijeda (dipersingkat di tes).
   final Duration hiddenPauseAfter;
 
-  /// Dock bawah dan pembuka log, milik tab; null = tidak ada.
+  /// Dock bawah dan pembuka isinya, milik tab; null = tidak ada.
   final DockController? dock;
   final LogLauncher? logs;
+  final ShellLauncher? shells;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -619,6 +623,13 @@ class _ClusterViewState extends State<ClusterView> {
             launcher: logs,
             type: d.entry.type,
             object: o,
+            deleted: d.deleted,
+          ),
+        if (widget.shells case final shells? when isPodType(d.entry.type))
+          ShellButton(
+            launcher: shells,
+            pod: o,
+            onOpen: () => unawaited(shells.open(context, o)),
             deleted: d.deleted,
           ),
       ],
@@ -1459,6 +1470,11 @@ class _ClusterViewState extends State<ClusterView> {
       onLog: switch (widget.logs) {
         final logs? when LogSession.supports(type) =>
           (o) => unawaited(logs.open(context, type, o)),
+        _ => null,
+      },
+      onShell: switch (widget.shells) {
+        final shells? when isPodType(type) =>
+          (o) => unawaited(shells.open(context, o)),
         _ => null,
       },
       focusNode: _tableFocus,
