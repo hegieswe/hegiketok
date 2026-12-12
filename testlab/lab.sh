@@ -20,7 +20,8 @@ HOSTS=(
   "lab-app-01|2205" "lab-suse-01|2206" "lab-systemd-01|2207"
   "lab-docker-01|2208" "lab-keyonly-01|2209" "lab-private-01|"
 )
-SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
+# -F: ~/.ssh/config pengguna tidak ikut menentukan tujuan atau opsinya.
+SSH_OPTS=(-F /dev/null -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 ensure_key() {
