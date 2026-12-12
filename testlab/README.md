@@ -126,8 +126,10 @@ kurang jelas, jadi jalankan `k8s-wait` dulu. Beberapa tes menunggu sampai 3
 menit agar pod yang sengaja gagal tidak sedang dimulai ulang.
 
 **Yang diubah di lab.** Hanya pod `hegi-probe-…` berlabel `hegiketok-test=probe`
-di `team-a`. Pod itu dihapus setelah tiap tes, juga bila tesnya gagal. Sisa dari
-proses yang terhenti dihapus oleh tes berikutnya setelah berumur 10 menit.
+di `team-a`. Pod itu dihapus setelah tiap tes, juga bila tesnya gagal. Bila
+prosesnya dihentikan paksa, pod uji di `lab_interactive_test.dart` berhenti
+sendiri setelah batas waktu tertentu, dan sisa pod uji dihapus oleh tes
+berikutnya setelah berumur 10 menit.
 
 **Pengaman.** Server selain lab ini ditolak sebelum ada koneksi. kubectl
 sungguhan selalu memakai kubeconfig lab dan HOME sementara; di terminal, ia baru
