@@ -216,7 +216,7 @@ class _ShellViewState extends State<ShellView> {
             children: [
               _bar(phase),
               if (phase != ShellPhase.ended && s.inputLocked.value)
-                _Band(
+                DockBand(
                   key: const Key('kube.shell.locked'),
                   icon: Icons.lock_outline_rounded,
                   color: AppTheme.warning,
@@ -354,7 +354,7 @@ class _ShellViewState extends State<ShellView> {
   Widget _ended(ExecEnd end) {
     final code = end.exitCode;
     final normal = end.reason == null;
-    return _Band(
+    return DockBand(
       key: const Key('kube.shell.ended'),
       top: true,
       icon: normal
@@ -392,8 +392,8 @@ class _ShellViewState extends State<ShellView> {
 }
 
 /// Pita keterangan di atas atau di bawah terminal, tidak pernah menutupinya.
-class _Band extends StatelessWidget {
-  const _Band({
+class DockBand extends StatelessWidget {
+  const DockBand({
     super.key,
     required this.icon,
     required this.color,
@@ -401,6 +401,7 @@ class _Band extends StatelessWidget {
     required this.text,
     this.action,
     this.top = false,
+    this.maxLines = 3,
   });
 
   final IconData icon;
@@ -411,6 +412,7 @@ class _Band extends StatelessWidget {
 
   /// Garisnya di atas (pita di bawah terminal).
   final bool top;
+  final int maxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -440,7 +442,7 @@ class _Band extends StatelessWidget {
                     TextSpan(text: text),
                   ],
                 ),
-                maxLines: 3,
+                maxLines: maxLines,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(color: AppTheme.textPrimary, fontSize: 12),
               ),

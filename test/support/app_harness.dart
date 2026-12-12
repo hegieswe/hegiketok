@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/app.dart';
 import 'package:nexus_term/src/data/host_providers.dart';
+import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
@@ -138,6 +139,13 @@ List<Override> safeKubeOverrides(
         kubeconfigLoaderProvider
             .overrideWithValue((_) async => const KubeconfigLoad()),
     ],
+    // Terminal kubectl menjalankan shell pengguna dengan HOME-nya.
+    if (!taken.contains(kubectlHostProvider))
+      kubectlHostProvider.overrideWithValue(KubectlHost(
+        createContext: (_, {namespace, required grant}) =>
+            kubeViolation('Pengujian mencoba membuka terminal kubectl '
+                'sungguhan.'),
+      )),
     if (!taken.contains(kubeconfigFilePickerProvider))
       kubeconfigFilePickerProvider.overrideWithValue(() async => null),
   ];

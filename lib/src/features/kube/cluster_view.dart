@@ -24,6 +24,7 @@ import 'cluster_overview.dart';
 import 'cluster_settings_dialog.dart' show kubeServerLabel;
 import 'exec_launcher.dart';
 import 'forward_launcher.dart';
+import 'kubectl_terminal.dart';
 import 'log_launcher.dart';
 import 'namespace_picker.dart';
 import 'pod_permission.dart' show isPodType;
@@ -127,6 +128,7 @@ class ClusterView extends StatefulWidget {
     this.logs,
     this.shells,
     this.forwards,
+    this.kubectl,
   });
 
   final ClusterSession session;
@@ -146,6 +148,7 @@ class ClusterView extends StatefulWidget {
   final LogLauncher? logs;
   final ShellLauncher? shells;
   final ForwardLauncher? forwards;
+  final KubectlLauncher? kubectl;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -751,6 +754,7 @@ class _ClusterViewState extends State<ClusterView> {
   Widget build(BuildContext context) {
     final level = widget.settings.protection;
     final prod = level == ProtectionLevel.production;
+    widget.kubectl?.selected = _ns; // juga dipakai palet
     final banner =
         ProtectionBanner.needed(
           level,
@@ -1203,6 +1207,7 @@ class _ClusterViewState extends State<ClusterView> {
         controller: _overviewData ??= OverviewController(_session),
         namespaces: ns,
         scope: _namespacePicker(),
+        action: _kubectlButton(),
         onOpen: (ref) => _navigate(ref, overviewNs: ns),
       );
     }
@@ -1271,6 +1276,11 @@ class _ClusterViewState extends State<ClusterView> {
     onChanged: _setNamespaces,
   );
 
+  Widget? _kubectlButton() => switch (widget.kubectl) {
+    final kubectl? => KubectlButton(launcher: kubectl),
+    _ => null,
+  };
+
   Widget _toolbar(NavEntry entry, ResourceStore store) {
     final type = entry.type;
     final heading = Row(
@@ -1317,9 +1327,10 @@ class _ClusterViewState extends State<ClusterView> {
               icon: Icons.public_rounded,
             ),
           );
-    final filter = SearchField(
+    final terminal = _kubectlButton();
+    SearchField filter(String hint) => SearchField(
       key: const Key('kube.filter'),
-      hint: 'Saring…   ( / )',
+      hint: hint,
       controller: _filter,
       focusNode: _filterFocus,
       onChanged: (v) => setState(() => _query = v),
@@ -1332,7 +1343,7 @@ class _ClusterViewState extends State<ClusterView> {
       child: LayoutBuilder(
         builder: (context, c) {
           // Sempit: dua baris (judul, lalu namespace + saringan).
-          if (c.maxWidth < 640) {
+          if (c.maxWidth < (terminal == null ? 640 : 740)) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1342,7 +1353,15 @@ class _ClusterViewState extends State<ClusterView> {
                   children: [
                     Flexible(child: scope),
                     const SizedBox(width: 8),
-                    Expanded(child: filter),
+                    if (terminal != null) ...[
+                      terminal,
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(
+                      child: filter(
+                        terminal == null ? 'Saring…   ( / )' : 'Saring…',
+                      ),
+                    ),
                   ],
                 ),
               ],
@@ -1357,7 +1376,14 @@ class _ClusterViewState extends State<ClusterView> {
                 // Lebar pemilih sudah dibatasi sendiri (maks 220).
                 scope,
                 const SizedBox(width: 10),
-                SizedBox(width: 240, child: filter),
+                if (terminal != null) ...[
+                  terminal,
+                  const SizedBox(width: 10),
+                ],
+                SizedBox(
+                  width: terminal == null || c.maxWidth >= 900 ? 240 : 170,
+                  child: filter('Saring…   ( / )'),
+                ),
               ],
             ),
           );
