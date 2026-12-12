@@ -16,8 +16,10 @@ import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart';
 import 'package:nexus_term/src/features/kube/forward_launcher.dart';
 import 'package:nexus_term/src/features/kube/forward_view.dart';
+import 'package:nexus_term/src/features/kube/log_dock_item.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
@@ -126,6 +128,58 @@ class _SlowManager extends KubeForwardManager {
     final f = await super.open(t, localPort: localPort, grant: grant);
     await gate.future;
     return f;
+  }
+}
+
+/// Program lain merebut port lokalnya sesudah diperiksa, sebelum dibuka.
+class _RobbedManager extends KubeForwardManager {
+  _RobbedManager({required super.session, required super.access});
+
+  ServerSocket? thief;
+
+  @override
+  Future<KubeForward> open(
+    ForwardTarget t, {
+    int? localPort,
+    required AccessGrant grant,
+  }) async {
+    thief = await ServerSocket.bind('127.0.0.1', localPort!);
+    return super.open(t, localPort: localPort, grant: grant);
+  }
+}
+
+class _Rig {
+  _Rig(
+    this.session,
+    KubeForwardManager Function(ClusterSession, KubeAccess) build,
+  ) {
+    manager = build(session, access);
+    launcher = ForwardLauncher(
+      session: session,
+      access: access,
+      dock: dock,
+      manager: manager,
+      openUrl: (_) async {},
+    );
+  }
+
+  final ClusterSession session;
+  late final access = KubeAccess(
+    level: () => ProtectionLevel.careful,
+    globalReadOnly: () => false,
+    routeIdentity: () => session.routeIdentity,
+  );
+  final dock = DockController();
+  late final KubeForwardManager manager;
+  late final ForwardLauncher launcher;
+
+  /// Seperti urutan di `ClusterTab.dispose`.
+  void dispose() {
+    manager.dispose();
+    launcher.dispose();
+    dock.dispose();
+    access.dispose();
+    session.dispose();
   }
 }
 
@@ -325,7 +379,258 @@ void main() {
     return (c, ch);
   }
 
+  /// Pertanyaan host key dari tab SSH lain, di atas apa pun yang tampil.
+  final cover = k('cover');
+  Future<void> raiseCover(WidgetTester tester) async {
+    unawaited(
+      showDialog<void>(
+        context: tester.element(find.byType(Scaffold).first),
+        barrierDismissible: false,
+        builder: (c) => AlertDialog(
+          key: const Key('cover'),
+          title: const Text('Host baru'),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(c),
+              child: const Text('Percayai'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await settle(tester);
+  }
+
+  Future<void> dropCover(WidgetTester tester) async {
+    await tester.tap(find.text('Percayai'));
+    await settle(tester);
+    expect(cover, findsNothing);
+  }
+
+  /// Launcher dengan manajer buatan sendiri, tanpa tab cluster.
+  Future<_Rig> rig(
+    WidgetTester tester,
+    KubeForwardManager Function(ClusterSession, KubeAccess) manager,
+  ) async {
+    final s = fakeSession(api, namespace: 'default');
+    await tester.runAsync(s.connect);
+    final r = _Rig(s, manager);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: const Scaffold(body: SizedBox(key: Key('x'))),
+      ),
+    );
+    return r;
+  }
+
+  Future<int> freePort(WidgetTester tester) async {
+    late int port;
+    await tester.runAsync(() async {
+      final s = await ServerSocket.bind('127.0.0.1', 0);
+      port = s.port;
+      await s.close();
+    });
+    return port;
+  }
+
+  Future<KubeForward> openDirectly(WidgetTester tester, ClusterTab tab) async {
+    late KubeForward f;
+    await tester.runAsync(() async {
+      final t = await tab.forwards.resolve(
+        FakeKubeApi.pods,
+        _pod('web-1-a'),
+        const ForwardPort(18473),
+      );
+      final grant = await tab.access.request(
+        KubeAction.portForward,
+        target: t.grantTarget,
+        confirm: (_) async => true,
+      );
+      f = await tab.forwards.open(t, grant: grant!);
+    });
+    return f;
+  }
+
   // --- Dialog ----------------------------------------------------------------
+
+  testWidgets('dialog lain menutupi selagi dibuka: forward tetap tampil di '
+      'dock dan dialognya pergi', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    await openForm(tester);
+    await tester.tap(submit);
+    await raiseCover(tester);
+    await pumpUntil(
+      tester,
+      () => forwards().isNotEmpty && !has(form),
+      reason: 'dialog port-forward pergi',
+    );
+    await pumpReal(tester, 3);
+    expect(cover, findsOneWidget);
+    expect(dock.hasFocus, isFalse, reason: 'ketikan milik dialog teratas');
+    expect(dock.active, isA<ForwardDockItem>());
+    expect(
+      k('kube.forward.row.${forwards().single.localPort}'),
+      findsOneWidget,
+    );
+    await dropCover(tester);
+    expect(find.text('Membuka…'), findsNothing);
+    await tester.tap(find.byTooltip(RegExp('^Tutup Port-forward')));
+    await settle(tester);
+    await tester.tap(endConfirm);
+    await settle(tester);
+    expect(forwards(), isEmpty);
+    await finish(tester);
+  });
+
+  for (final opened in [false, true]) {
+    testWidgets('tab ditutup selagi dialog lain menutupi, '
+        '${opened ? 'sesudah' : 'sebelum'} selesai dibuka: tidak ada yang '
+        'tertinggal', (tester) async {
+      await startApi(tester);
+      final r = await rig(
+        tester,
+        (s, a) => _SlowManager(session: s, access: a),
+      );
+      final manager = r.manager as _SlowManager;
+      unawaited(
+        r.launcher.open(
+          tester.element(k('x')),
+          FakeKubeApi.pods,
+          _pod('web-1-a'),
+        ),
+      );
+      await showForm(tester);
+      await tester.tap(submit);
+      await pumpUntil(tester, () => manager.forwards.isNotEmpty);
+      final port = manager.forwards.single.localPort;
+      await raiseCover(tester);
+      if (opened) {
+        manager.gate.complete();
+        await pumpReal(tester, 3);
+      }
+      r.dispose();
+      if (!opened) manager.gate.complete();
+      await pumpReal(tester, 5);
+      expect(form, findsNothing);
+      expect(cover, findsOneWidget);
+      expect(await refuses(tester, port), isTrue);
+      await dropCover(tester);
+      expect(k('x'), findsOneWidget);
+      await finish(tester);
+    });
+  }
+
+  testWidgets('dialog di atas dock: log, shell, dan port-forward yang baru '
+      'terbuka tidak merebut ketikannya', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    await detail(tester);
+    for (final (name, type) in [
+      ('kube.detail.log', LogDockItem),
+      ('kube.detail.shell', ShellDockItem),
+    ]) {
+      await tester.tap(k(name));
+      await raiseCover(tester);
+      await pumpUntil(
+        tester,
+        () => dock.active.runtimeType == type,
+        reason: name,
+      );
+      await pumpReal(tester, 3);
+      expect(dock.hasFocus, isFalse, reason: name);
+      await dropCover(tester);
+    }
+    await finish(tester);
+  });
+
+  testWidgets('A, B, lalu A lagi dengan cepat: satu dialog', (tester) async {
+    await startApi(tester);
+    put(_pod('web-1-b', uid: 'uid-2'));
+    final r = await rig(
+      tester,
+      (s, a) => KubeForwardManager(session: s, access: a),
+    );
+    final x = tester.element(k('x'));
+    for (final p in [
+      _pod('web-1-a'),
+      _pod('web-1-b', uid: 'uid-2'),
+      _pod('web-1-a'),
+    ]) {
+      unawaited(r.launcher.open(x, FakeKubeApi.pods, p));
+    }
+    await showForm(tester);
+    await pumpReal(tester, 10);
+    expect(form, findsOneWidget);
+    expect(shows('Pod web-1-a'), isTrue);
+    await press(tester, LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(form, findsNothing);
+    expect(
+      r.launcher.isOpening(FakeKubeApi.pods, _pod('web-1-a')),
+      isFalse,
+    );
+    await tester.pumpWidget(const SizedBox());
+    r.dispose();
+    await finish(tester);
+  });
+
+  testWidgets('nomor port yang sama dengan nama atau protokol lain: semuanya '
+      'tampil', (tester) async {
+    await startApi(tester);
+    put(
+      _pod(
+        'web-1-a',
+        ports: const [
+          {'name': 'statsd', 'containerPort': 8125, 'protocol': 'UDP'},
+          {'name': 'statsd', 'containerPort': 8125, 'protocol': 'SCTP'},
+          {'name': 'http', 'containerPort': 18473},
+          {'name': 'web', 'containerPort': 18473},
+        ],
+      ),
+    );
+    await pumpTab(tester);
+    await openForm(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('8125  statsd'), findsNWidgets(2));
+    expect(
+      find.descendant(of: form, matching: find.text('18473')),
+      findsNWidgets(2),
+    );
+    await finish(tester);
+  });
+
+  testWidgets('port lokal yang direbut sesudah diperiksa: galatnya di kolom '
+      'port lokal', (tester) async {
+    await startApi(tester);
+    final port = await freePort(tester);
+    final r = await rig(
+      tester,
+      (s, a) => _RobbedManager(session: s, access: a),
+    );
+    unawaited(
+      r.launcher.open(
+        tester.element(k('x')),
+        FakeKubeApi.pods,
+        _pod('web-1-a'),
+      ),
+    );
+    await showForm(tester);
+    await tester.enterText(local, '$port');
+    await tester.tap(submit);
+    await pumpUntil(tester, () => has(localError) || has(otherError));
+    await tester.pump();
+    expect(localError, findsOneWidget);
+    expect(otherError, findsNothing);
+    expect(tester.widget<TextField>(local).focusNode!.hasFocus, isTrue);
+    expect(tester.widget<TextField>(local).controller!.text, '$port');
+    await tester.runAsync((r.manager as _RobbedManager).thief!.close);
+    await tester.pumpWidget(const SizedBox());
+    r.dispose();
+    await finish(tester);
+  });
 
   testWidgets('f lalu Enter: port satu-satunya terpilih, tanpa konfirmasi; '
       'baris, hitungan koneksi, dan bilah tab ikut', (tester) async {
@@ -377,8 +682,8 @@ void main() {
     put(_pod('web-1-a', ports: [_http, _dns, _admin]));
     await pumpTab(tester);
     await openForm(tester);
-    expect(k('kube.forward.port.18473'), findsOneWidget);
-    expect(k('kube.forward.port.18474'), findsOneWidget);
+    expect(k('kube.forward.port.18473.http.TCP'), findsOneWidget);
+    expect(k('kube.forward.port.18474.admin.TCP'), findsOneWidget);
     expect(shows('UDP'), isTrue);
     expect(shows('hanya bisa untuk TCP'), isTrue);
 
@@ -759,8 +1064,11 @@ void main() {
       } else if (has(otherError)) {
         expect(manager.forwards, isEmpty);
       } else {
-        // Perubahannya baru terjadi sesudah terbuka.
-        expect(first, isNot(contains('ForwardLauncher._launch')));
+        // Perubahannya baru terjadi sesudah terbuka: pertama kali dibaca oleh
+        // tab dock-nya, yang dibuat seketika sesudah keputusan terakhir.
+        if (!'$first'.contains('ForwardDockItem')) {
+          expect(first, isNot(contains('ForwardLauncher._launch')));
+        }
         expect(first, isNot(contains('KubeForwardManager.open')));
         unasked++;
       }
@@ -1124,7 +1432,123 @@ void main() {
     await finish(tester);
   });
 
+  testWidgets('hanya baris yang berubah yang digambar ulang', (tester) async {
+    await startApi(tester);
+    put(_pod('web-1-b', uid: 'uid-2'));
+    await pumpTab(tester);
+    final a = await openForward(tester);
+    final b = await openForward(tester, name: 'web-1-b', n: 2);
+    await pumpReal(tester, 20);
+    final counts = {a: 0, b: 0};
+    debugOnRebuildDirtyWidget = (e, _) => e.visitAncestorElements((up) {
+      for (final f in counts.keys) {
+        if (up.widget.key == Key('kube.forward.row.${f.localPort}')) {
+          counts[f] = counts[f]! + 1;
+          return false;
+        }
+      }
+      return true;
+    });
+    // Baris baru tidak menggambar ulang yang sudah ada.
+    final c = await openDirectly(tester, tab);
+    await pumpReal(tester, 3);
+    expect(k('kube.forward.row.${c.localPort}'), findsOneWidget);
+    expect(counts, {a: 0, b: 0});
+    await flowing(tester, a);
+    await flowing(tester, a);
+    debugOnRebuildDirtyWidget = null;
+    expect(
+      find.descendant(
+        of: k('kube.forward.row.${a.localPort}'),
+        matching: find.textContaining('2 koneksi aktif · 2 total'),
+      ),
+      findsOneWidget,
+    );
+    expect(counts[b], 0);
+    expect(counts[a], greaterThan(0));
+    await finish(tester);
+  });
+
+  testWidgets('berhenti sendiri selagi daftar tidak dilihat: disebut di tab '
+      'dock sampai dilihat', (tester) async {
+    await startApi(tester);
+    await pumpTab(
+      tester,
+      more: [InitialWorkspaceTab(TerminalTab(DemoLocalSession()))],
+    );
+    final f = await openForward(tester);
+    final list = dock.active! as ForwardDockItem;
+    await tester.tap(k('kube.detail.shell'));
+    await pumpUntil(tester, () => dock.active is ShellDockItem);
+    put(_pod('web-1-a', uid: 'uid-baru'));
+    await dial(tester, f);
+    await pumpUntil(tester, () => f.state == ForwardState.stopped);
+    await pumpReal(tester, 2);
+    expect(list.title, 'Port-forward (1 berhenti)');
+    expect(find.text('Port-forward (1 berhenti)'), findsOneWidget);
+    expect(list.icon, Icons.error_outline_rounded);
+    dock.active = list;
+    await pumpReal(tester, 3);
+    expect(list.title, 'Port-forward');
+    expect(shows('sudah diganti pod baru'), isTrue);
+
+    // Daftarnya tab dock yang aktif, tetapi tab cluster-nya tersembunyi.
+    list.stop(f);
+    put(_pod('web-1-a', uid: 'uid-1'));
+    final g = await openDirectly(tester, tab);
+    await tester.tap(find.text('Local').last);
+    await pumpReal(tester, 3);
+    put(_pod('web-1-a', uid: 'uid-3'));
+    await dial(tester, g);
+    await pumpUntil(tester, () => g.state == ForwardState.stopped);
+    await pumpReal(tester, 2);
+    expect(list.title, 'Port-forward (1 berhenti)');
+    await tester.tap(find.text('lab').first);
+    await pumpReal(tester, 5);
+    expect(list.title, 'Port-forward');
+    await finish(tester);
+  });
+
   // --- Menutup ---------------------------------------------------------------
+
+  testWidgets('forward tanpa tab dock: tabnya dibuat, tanpa merebut tempat, '
+      'dan menutup tab cluster bertanya', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    await detail(tester);
+    await tester.tap(k('kube.detail.log'));
+    await pumpUntil(tester, () => dock.active is LogDockItem);
+    final f = await openDirectly(tester, tab);
+    await pumpReal(tester, 3);
+    expect(dock.items.whereType<ForwardDockItem>(), hasLength(1));
+    expect(dock.active, isA<LogDockItem>());
+    await pressChord(tester, LogicalKeyboardKey.keyW);
+    await settle(tester);
+    expect(find.text('•  Port-forward'), findsOneWidget);
+    await tester.tap(endConfirm);
+    await settle(tester);
+    expect(await refuses(tester, f.localPort), isTrue);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('tab cluster dibuang: forward yang dibuka langsung lewat '
+      'manajernya ikut berhenti, dan manajernya ditutup', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    final f = await openDirectly(tester, tab);
+    final manager = tab.forwards;
+    await tester.pumpWidget(const SizedBox());
+    expect(f.state, ForwardState.stopped);
+    expect(await refuses(tester, f.localPort), isTrue);
+    Object? error;
+    await tester.runAsync(
+      () => manager
+          .resolve(FakeKubeApi.pods, _pod('web-1-a'), const ForwardPort(18473))
+          .then<void>((_) {}, onError: (Object e) => error = e),
+    );
+    expect('$error', contains('sudah ditutup'));
+    await finish(tester);
+  });
 
   testWidgets('menutup daftar: tanya dulu, menyebut alamatnya, lalu semuanya '
       'berhenti; berpindah tab dock tidak', (tester) async {

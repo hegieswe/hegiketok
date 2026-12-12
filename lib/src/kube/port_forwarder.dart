@@ -97,6 +97,11 @@ class ForwardRefused implements Exception {
   String toString() => reason;
 }
 
+/// Port lokal yang diminta pengguna tidak bisa dipakai.
+class LocalPortRefused extends ForwardRefused {
+  const LocalPortRefused(super.reason);
+}
+
 // --- Port-forward -----------------------------------------------------------
 
 enum ForwardState {
@@ -1033,8 +1038,8 @@ class KubeForwardManager extends ChangeNotifier {
   ///
   /// Tanpa [localPort]: port yang sama dengan tujuannya bila bebas dan bukan
   /// di bawah 1024, selain itu port bebas mana pun. Dengan [localPort]: port
-  /// itu, atau gagal. Melempar [ForwardRefused] (izinnya belum terpakai bila
-  /// [localPort] sudah jelas tidak bisa) atau [AccessDenied].
+  /// itu, atau [LocalPortRefused] (izinnya belum terpakai bila sudah jelas
+  /// tidak bisa). Selain itu melempar [ForwardRefused] atau [AccessDenied].
   Future<KubeForward> open(
     ForwardTarget t, {
     int? localPort,
@@ -1053,7 +1058,7 @@ class KubeForwardManager extends ChangeNotifier {
     final problem = await _portProblem(port, typed: localPort != null);
     if (_disposed) throw _closed;
     if (problem != null) {
-      if (localPort != null) throw ForwardRefused(problem);
+      if (localPort != null) throw LocalPortRefused(problem);
       port = 0;
     }
     final lease = grant.lease(KubeAction.portForward);
@@ -1074,12 +1079,13 @@ class KubeForwardManager extends ChangeNotifier {
       lease.revoke();
       unawaited(server?.close());
       if (_disposed) throw _closed;
+      if (server == null && localPort != null) {
+        throw LocalPortRefused(_taken(localPort));
+      }
       throw ForwardRefused(
         server != null
             ? 'Tab ini sudah pindah ke server atau jalur lain. Pilih tujuannya '
                   'lagi.'
-            : localPort != null
-            ? _taken(localPort)
             : 'Tidak ada port lokal yang bisa dibuka di 127.0.0.1.',
       );
     }

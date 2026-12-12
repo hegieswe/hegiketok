@@ -51,15 +51,16 @@ class ShellLauncher extends ChangeNotifier {
 
   bool _disposed = false;
 
-  /// Pod yang sedang dibuka; permintaan terbaru menggantikan yang lama.
-  String? _opening;
+  /// Pod yang sedang dibuka dan tanda pembukaannya; permintaan terbaru
+  /// menggantikan yang lama.
+  (String, Object)? _opening;
 
   static String _id(Map<String, dynamic> pod) {
     final m = metaOf(pod);
     return '${m['namespace']}/${m['name']}/${m['uid']}';
   }
 
-  bool isOpening(Map<String, dynamic> pod) => _opening == _id(pod);
+  bool isOpening(Map<String, dynamic> pod) => _opening?.$1 == _id(pod);
 
   /// Alasan shell [pod] tidak bisa dibuka, sejauh yang diketahui.
   String? denied(Map<String, dynamic> pod) {
@@ -100,10 +101,11 @@ class ShellLauncher extends ChangeNotifier {
     ShellDockItem? again,
   ) async {
     final id = _id(pod);
-    if (_disposed || _opening == id) return;
-    _opening = id;
+    if (_disposed || _opening?.$1 == id) return;
+    final run = _opening = (id, Object());
     notifyListeners();
-    bool current() => !_disposed && _opening == id;
+    // Bukan sekadar objeknya: A, B, lalu A lagi adalah pembukaan yang baru.
+    bool current() => !_disposed && identical(_opening?.$2, run.$2);
     String? message;
     try {
       await _run(context, pod, again, current);
@@ -128,6 +130,11 @@ class ShellLauncher extends ChangeNotifier {
     ShellDockItem? again,
     bool Function() current,
   ) async {
+    void show(ShellDockItem i) {
+      dock.open(i);
+      claimDockFocus(context, i);
+    }
+
     void allowed() {
       if (access.check(KubeAction.shell) case Denied(:final reason)) {
         throw _Refused(reason);
@@ -167,7 +174,9 @@ class ShellLauncher extends ChangeNotifier {
         .whereType<ShellDockItem>()
         .where((i) => i.uid == uid && i.container == container)
         .firstOrNull;
-    if (again != null && again.phase != ShellPhase.ended) return _show(again);
+    if (again != null && again.phase != ShellPhase.ended) {
+      return show(again);
+    }
 
     var confirmed = false, cancelled = false;
     final grant = await access.request(
@@ -216,18 +225,13 @@ class ShellLauncher extends ChangeNotifier {
       );
     } else if (dock.items.contains(again)) {
       again.restart(client: client, grant: grant, confirmed: confirmed);
-      _show(again);
+      show(again);
     }
   }
 
   static const _offline =
       'Cluster ini sedang tidak tersambung. Tunggu sampai tersambung, lalu '
       'buka shell lagi.';
-
-  void _show(ShellDockItem i) {
-    dock.open(i);
-    i.focusNode.requestFocus();
-  }
 
   /// Isi pod sekarang; [known] menentukan pod yang mana.
   Future<Map<String, dynamic>> _read(Map<String, dynamic> known) async {

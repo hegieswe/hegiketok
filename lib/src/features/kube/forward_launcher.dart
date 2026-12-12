@@ -34,6 +34,7 @@ class ForwardLauncher extends ChangeNotifier {
     required this.openUrl,
   }) {
     _permission.addListener(notifyListeners);
+    manager.addListener(_keepListed);
   }
 
   final ClusterSession session;
@@ -53,8 +54,15 @@ class ForwardLauncher extends ChangeNotifier {
 
   bool _disposed = false;
 
-  /// Objek yang sedang dibuka, sampai dialognya tertutup.
-  String? _opening;
+  /// Objek yang sedang dibuka, sampai dialognya tertutup, dan tanda
+  /// pembukaannya.
+  (String, Object)? _opening;
+
+  /// Selesai saat tab cluster-nya ditutup.
+  final _gone = Completer<void>();
+
+  /// Pendengar yang sedang dibuka [_launch] dan belum diputuskan nasibnya.
+  int _unsettled = 0;
 
   static String _id(KubeResourceType type, Map<String, dynamic> o) {
     final m = metaOf(o);
@@ -63,7 +71,7 @@ class ForwardLauncher extends ChangeNotifier {
   }
 
   bool isOpening(KubeResourceType type, Map<String, dynamic> object) =>
-      _opening == _id(type, object);
+      _opening?.$1 == _id(type, object);
 
   /// Alasan port-forward ke [object] tidak bisa dibuka, sejauh yang diketahui.
   String? denied(KubeResourceType type, Map<String, dynamic> object) {
@@ -111,10 +119,11 @@ class ForwardLauncher extends ChangeNotifier {
     KubeForward? again,
   ) async {
     final id = _id(type, object);
-    if (_disposed || _opening == id || !ForwardTarget.supports(type)) return;
-    _opening = id;
+    if (_disposed || _opening?.$1 == id || !ForwardTarget.supports(type)) return;
+    final run = _opening = (id, Object());
     notifyListeners();
-    bool current() => !_disposed && _opening == id;
+    // Bukan sekadar objeknya: A, B, lalu A lagi adalah pembukaan yang baru.
+    bool current() => !_disposed && identical(_opening?.$2, run.$2);
     String? message;
     try {
       message = await _run(context, type, object, again, current);
@@ -182,6 +191,7 @@ class ForwardLauncher extends ChangeNotifier {
       notice: notice,
       port: again?.target.port.number,
       localPort: again?.localPort,
+      closed: _gone.future,
       open: (c, port, local, alive) => _launch(
         c,
         type: type,
@@ -190,11 +200,13 @@ class ForwardLauncher extends ChangeNotifier {
         port: port,
         localPort: local,
         alive: () => alive() && current(),
+        again: again,
       ),
     );
     if (opened == null || !current()) return null;
-    if (again != null) unawaited(manager.stop(again)); // digantikan
-    _show(opened);
+    if (_item case final item? when context.mounted) {
+      claimDockFocus(context, item);
+    }
     return opened.target.warning;
   }
 
@@ -205,6 +217,9 @@ class ForwardLauncher extends ChangeNotifier {
 
   /// Periksa, tanyakan bila perlu, lalu buka. null = dibatalkan; tidak ada
   /// yang tertinggal terbuka. Melempar [ForwardProblem].
+  ///
+  /// Yang dikembalikan sudah tampil di dock, menggantikan [again]: nasibnya
+  /// tidak bergantung pada dialog yang memintanya.
   Future<KubeForward?> _launch(
     BuildContext context, {
     required KubeResourceType type,
@@ -213,6 +228,7 @@ class ForwardLauncher extends ChangeNotifier {
     required DeclaredPort port,
     required int? localPort,
     required bool Function() alive,
+    KubeForward? again,
   }) async {
     void allowed() {
       if (access.check(KubeAction.portForward) case Denied(:final reason)) {
@@ -275,19 +291,31 @@ class ForwardLauncher extends ChangeNotifier {
         allowed();
         throw _moved;
       }
-      final f = await manager.open(target, localPort: localPort, grant: grant);
-      if (!alive()) {
-        unawaited(manager.stop(f));
-        return null;
+      _unsettled++;
+      try {
+        final f = await manager.open(target, localPort: localPort, grant: grant);
+        if (!alive()) {
+          unawaited(manager.stop(f));
+          return null;
+        }
+        if (!asked && access.check(KubeAction.portForward) is! Allowed) {
+          unawaited(manager.stop(f));
+          throw const ForwardProblem(
+            'Pengaturan cluster ini berubah selagi port-forward dibuka, jadi '
+            'dibatalkan. Tekan Buka lagi untuk memutuskannya sekali lagi.',
+          );
+        }
+        if (again != null) unawaited(manager.stop(again)); // digantikan
+        final item = _item ?? _newItem();
+        item.select(f);
+        dock.open(item);
+        return f;
+      } finally {
+        _unsettled--;
+        _keepListed();
       }
-      if (!asked && access.check(KubeAction.portForward) is! Allowed) {
-        unawaited(manager.stop(f));
-        throw const ForwardProblem(
-          'Pengaturan cluster ini berubah selagi port-forward dibuka, jadi '
-          'dibatalkan. Tekan Buka lagi untuk memutuskannya sekali lagi.',
-        );
-      }
-      return f;
+    } on LocalPortRefused catch (e) {
+      throw ForwardProblem(e.reason, ForwardField.local);
     } on ForwardRefused catch (e) {
       throw ForwardProblem(e.reason);
     } on AccessDenied catch (e) {
@@ -295,24 +323,31 @@ class ForwardLauncher extends ChangeNotifier {
     }
   }
 
-  void _show(KubeForward f) {
-    final item =
-        dock.items.whereType<ForwardDockItem>().firstOrNull ??
-        ForwardDockItem(
-          manager: manager,
-          access: access,
-          cluster: () => session.context.name,
-          openUrl: openUrl,
-          onReopen: (c, f) => unawaited(reopen(c, f)),
-        );
-    item.select(f);
-    dock.open(item);
-    item.focusNode.requestFocus();
+  ForwardDockItem? get _item =>
+      dock.items.whereType<ForwardDockItem>().firstOrNull;
+
+  ForwardDockItem _newItem() => ForwardDockItem(
+    manager: manager,
+    access: access,
+    cluster: () => session.context.name,
+    openUrl: openUrl,
+    onReopen: (c, f) => unawaited(reopen(c, f)),
+  );
+
+  /// Port-forward yang terbuka selalu ada di dock, siapa pun yang membukanya:
+  /// di situlah ia terlihat, bisa dihentikan, dan ditanyakan saat ditutup.
+  void _keepListed() {
+    if (_disposed || _unsettled > 0 || _item != null) return;
+    if (manager.forwards.any((f) => f.state != ForwardState.stopped)) {
+      dock.add(_newItem());
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _gone.complete();
+    manager.removeListener(_keepListed);
     _permission.dispose();
     super.dispose();
   }

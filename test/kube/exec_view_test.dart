@@ -377,6 +377,34 @@ void main() {
     );
   });
 
+  testWidgets('A, B, lalu A lagi dengan cepat: satu pemilih container', (
+    tester,
+  ) async {
+    await startApi(tester);
+    final a = _pod('web-1-a', containers: const ['app', 'sidecar']);
+    final b = _pod(
+      'web-1-b',
+      uid: 'uid-2',
+      containers: const ['app', 'sidecar'],
+    );
+    put(a);
+    put(b);
+    await pumpTab(tester);
+    final context = tester.element(find.byType(Scaffold).first);
+    for (final p in [a, b, a]) {
+      unawaited(tab.shells.open(context, p));
+    }
+    await pumpUntil(tester, () => dialog.evaluate().isNotEmpty);
+    await pumpReal(tester, 10);
+    expect(dialog, findsOneWidget);
+    expect(find.text('Pod web-1-a'), findsOneWidget);
+    await press(tester, LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(dialog, findsNothing);
+    expect(tab.shells.isOpening(a), isFalse);
+    await finish(tester);
+  });
+
   testWidgets('tidak ada container yang berjalan: nonaktif dengan alasan', (
     tester,
   ) async {

@@ -113,6 +113,15 @@ class DockController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Tambahkan [i] tanpa memindahkan pengguna dari item yang sedang dilihat.
+  void add(DockItem i) {
+    if (_disposed) return i.dispose();
+    if (_items.contains(i)) return;
+    _items.add(i);
+    _active ??= i;
+    notifyListeners();
+  }
+
   /// Tutup dan buang [i] TANPA bertanya; tombol tutup di layar memakai
   /// [confirmCloseDockItem].
   void close(DockItem i) {
@@ -141,6 +150,14 @@ class DockController extends ChangeNotifier {
     super.dispose();
     focusNode.dispose();
   }
+}
+
+/// Beri fokus ke isi [item], kecuali tab cluster-nya tersembunyi atau ada
+/// dialog di atasnya: ketikannya milik dialog itu, mis. pertanyaan host key
+/// dari tab SSH yang sedang menyambung. [context]: di dalam tab cluster.
+void claimDockFocus(BuildContext context, DockItem item) {
+  if (!context.mounted || !Visibility.of(context)) return;
+  if (ModalRoute.isCurrentOf(context) ?? true) item.focusNode.requestFocus();
 }
 
 /// Tutup [item], sesudah konfirmasi bila [DockItem.needsCloseConfirm].

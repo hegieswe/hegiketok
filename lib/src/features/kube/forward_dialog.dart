@@ -32,13 +32,15 @@ typedef ForwardOpener = Future<KubeForward?> Function(
   bool Function() alive,
 );
 
-/// [port] dan [localPort]: isian awal. null = batal.
+/// [port] dan [localPort]: isian awal. [closed]: dialognya harus pergi. null =
+/// batal.
 Future<KubeForward?> showForwardDialog(
   BuildContext context, {
   required String cluster,
   required KubeResourceType type,
   required Map<String, dynamic> object,
   required ForwardOpener open,
+  required Future<void> closed,
   String? notice,
   int? port,
   int? localPort,
@@ -49,6 +51,7 @@ Future<KubeForward?> showForwardDialog(
     type: type,
     object: object,
     open: open,
+    closed: closed,
     notice: notice,
     port: port,
     localPort: localPort,
@@ -61,6 +64,7 @@ class _ForwardDialog extends StatefulWidget {
     required this.type,
     required this.object,
     required this.open,
+    required this.closed,
     this.notice,
     this.port,
     this.localPort,
@@ -70,6 +74,7 @@ class _ForwardDialog extends StatefulWidget {
   final KubeResourceType type;
   final Map<String, dynamic> object;
   final ForwardOpener open;
+  final Future<void> closed;
   final String? notice;
   final int? port;
   final int? localPort;
@@ -123,6 +128,11 @@ class _ForwardDialogState extends State<_ForwardDialog> {
       }
     }
     _local.text = '${widget.localPort ?? ''}';
+    unawaited(
+      widget.closed.then((_) {
+        if (mounted) _close();
+      }),
+    );
   }
 
   @override
@@ -172,8 +182,12 @@ class _ForwardDialogState extends State<_ForwardDialog> {
   }
 
   void _close([KubeForward? f]) {
+    final route = ModalRoute.of(context);
     // Klik kedua selagi dialog memudar tidak boleh menutup layar di bawahnya.
-    if (ModalRoute.of(context)?.isCurrent ?? false) Navigator.pop(context, f);
+    if (route == null || !route.isActive) return;
+    if (route.isCurrent) return Navigator.pop(context, f);
+    // Tertutup dialog lain (mis. host key dari tab SSH): hanya yang ini pergi.
+    Navigator.removeRoute(context, route, f);
   }
 
   Future<void> _submit() async {
@@ -390,6 +404,10 @@ class _ForwardDialogState extends State<_ForwardDialog> {
     color: on && enabled ? AppTheme.accent : AppTheme.textMuted,
   );
 
+  /// Nomor yang sama boleh dinyatakan dengan nama atau protokol lain.
+  static String _id(DeclaredPort p) =>
+      '${p.number}.${p.name ?? ''}.${p.protocol}';
+
   Widget _portRow(int i) {
     final p = _usable[i];
     final on = _selected == i;
@@ -412,7 +430,7 @@ class _ForwardDialogState extends State<_ForwardDialog> {
     child: ListenableBuilder(
       listenable: node,
       builder: (context, _) => Material(
-        key: Key('kube.forward.port.${p.number}'),
+        key: Key('kube.forward.port.${_id(p)}'),
         color: on ? AppTheme.accentSoft : Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppTheme.rSm),
@@ -457,7 +475,7 @@ class _ForwardDialogState extends State<_ForwardDialog> {
   );
 
   Widget _unusableRow(DeclaredPort p) => Padding(
-    key: Key('kube.forward.unusable.${p.number}'),
+    key: Key('kube.forward.unusable.${_id(p)}'),
     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,

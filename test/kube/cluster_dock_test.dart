@@ -203,6 +203,21 @@ void main() {
     dock.dispose();
   });
 
+  testWidgets('Enter dua kali di konfirmasi tutup: layar di bawahnya tidak '
+      'ikut tertutup', (tester) async {
+    await show(tester);
+    dock.open(FakeItem('shell', needsCloseConfirm: true));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Tutup shell'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter); // "Batal" terfokus
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('tabel'), findsOneWidget);
+    expect(dock.items, hasLength(1));
+  });
+
   testWidgets('item yang hilang selagi dialog terbuka tidak dibuang dua kali', (
     tester,
   ) async {

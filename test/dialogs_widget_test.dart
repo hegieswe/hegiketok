@@ -13,17 +13,19 @@ import 'package:nexus_term/src/features/updates/update_ui.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:nexus_term/src/ssh/ssh_errors.dart';
+import 'package:nexus_term/src/util/open_external.dart';
 
 import 'support/fakes.dart';
 
 Future<void> _pump(WidgetTester tester, Widget child,
-    {FakeHostRepository? repo}) async {
+    {FakeHostRepository? repo, List<String>? opened}) async {
   tester.view.physicalSize = const ui.Size(1200, 1400);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(ProviderScope(
     overrides: [
       if (repo != null) hostRepositoryProvider.overrideWithValue(repo),
+      externalOpenerProvider.overrideWithValue((t) async => opened!.add(t)),
     ],
     child: MaterialApp(home: Scaffold(body: child)),
   ));
@@ -181,6 +183,7 @@ void main() {
 
     testWidgets('tanpa paket macOS: arahkan ke halaman rilis, tanpa unduh',
         (tester) async {
+      final opened = <String>[];
       await _pump(
         tester,
         _opener((c) => showUpdateDialog(
@@ -188,6 +191,7 @@ void main() {
             const UpdateInfo(
                 version: '1.2.0',
                 url: 'https://github.com/o/r/releases/tag/v1.2.0'))),
+        opened: opened,
       );
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
@@ -195,6 +199,10 @@ void main() {
           findsOneWidget);
       expect(find.text('Unduh & buka'), findsNothing);
       expect(find.text('Halaman rilis'), findsOneWidget);
+
+      await tester.tap(find.text('Halaman rilis'));
+      await tester.pump();
+      expect(opened, ['https://github.com/o/r/releases/tag/v1.2.0']);
 
       await tester.tap(find.text('Tutup'));
       await tester.pumpAndSettle();
