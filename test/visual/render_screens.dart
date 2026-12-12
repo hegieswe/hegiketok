@@ -1231,6 +1231,7 @@ void main() {
       scene('kube terminal kubectl${prod ? ' produksi' : ''}$size',
           (tester, theme) async {
         final lab = KubectlLab();
+        addTearDown(lab.delete);
         final name = prod ? 'acme-prod' : 'dev-cluster';
         final base = 'kube-kubectl${prod ? '-prod' : ''}$size';
         final api = await labApi(tester);
@@ -1550,6 +1551,7 @@ void main() {
       bool prod = false,
     }) async {
       final lab = KubectlLab()..installFake();
+      addTearDown(lab.delete);
       const base = '/api/v1/namespaces/default/pods/web-1-a';
       late FakeKubeApi api;
       late ClusterTab tab;

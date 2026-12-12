@@ -14,6 +14,7 @@ import 'package:nexus_term/src/ssh/ssh_connector.dart';
 import 'package:nexus_term/src/ssh/tmux_control.dart';
 import 'package:nexus_term/src/ssh/tmux_control_client.dart';
 
+import 'support/temp_dir.dart';
 import 'support/test_server.dart';
 
 const _host = '127.0.0.1';
@@ -81,9 +82,10 @@ Future<void> main() async {
 
   tearDownAll(() async {
     if (skip != null) return;
-    if (!disposed) client.dispose();
-    await _sh('tmux kill-session -t $_session 2>/dev/null; true');
-    if (await tmp.exists()) await tmp.delete(recursive: true);
+    await thenDelete(tmp, () async {
+      if (!disposed) client.dispose();
+      await _sh('tmux kill-session -t $_session 2>/dev/null; true');
+    });
   });
 
   test('attach: jendela & panel terbaca, isi layar lama langsung tampil',

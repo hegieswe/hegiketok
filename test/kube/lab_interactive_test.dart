@@ -106,8 +106,9 @@ Future<List<int>> _get(int port, String path) async {
     await s.forEach(got.add).timeout(const Duration(seconds: 90));
   } on SocketException {
     // Diputus app.
+  } finally {
+    s.destroy();
   }
-  s.destroy();
   return got.takeBytes();
 }
 
@@ -404,7 +405,7 @@ Future<void> main() async {
   Future<void> createPod({String image = 'busybox:1.36', String? run}) async {
     await labKubectl([
       'run', pod, '-n', labProbeNamespace, '--labels=$labProbeLabel', //
-      '--image=$image', '--restart=Never',
+      '--image=$image', '--restart=Never', labProbeDeadline,
       if (run != null) ...['--command', '--', 'sh', '-c', run],
     ]);
     await labKubectl([

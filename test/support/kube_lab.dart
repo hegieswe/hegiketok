@@ -528,6 +528,11 @@ const labProbeNamespace = 'team-a';
 const labProbePrefix = 'hegi-probe-';
 const labProbeLabel = 'hegiketok-test=probe';
 
+/// Untuk `kubectl run`: pod uji berhenti sendiri bila tesnya dihentikan
+/// paksa. Jauh lebih lama daripada batas waktu tes mana pun.
+const labProbeDeadline =
+    '--overrides={"spec":{"activeDeadlineSeconds":1800}}';
+
 /// Nama pod uji yang unik; memuat waktu pembuatannya (lihat
 /// [staleLabProbes]).
 String newLabProbeName([DateTime? now]) =>

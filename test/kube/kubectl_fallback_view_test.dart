@@ -68,6 +68,12 @@ void main() {
 
   setUpAll(useRealHttpForFakeApi);
   setUp(() => lab = KubectlLab()..installFake());
+  // Tes yang gagal tidak sampai ke [finish].
+  tearDown(() {
+    if (!lab.root.existsSync()) return;
+    lab.killFakes();
+    lab.delete();
+  });
 
   Future<void> start(
     WidgetTester tester, {

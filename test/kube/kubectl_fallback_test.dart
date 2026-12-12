@@ -134,6 +134,12 @@ void main() {
     );
   });
 
+  // Terakhir, juga bila yang di bawah ini gagal lebih dulu.
+  tearDown(() {
+    if (!lab.root.existsSync()) return;
+    lab.killFakes();
+    lab.delete();
+  });
   tearDown(() async {
     for (final s in shells) {
       s.dispose();

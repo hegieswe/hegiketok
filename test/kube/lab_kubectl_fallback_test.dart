@@ -31,6 +31,7 @@ import 'package:nexus_term/src/kube/protection.dart';
 
 import '../support/kube_lab.dart';
 import '../support/real_pty.dart';
+import '../support/temp_dir.dart';
 
 /// Klien yang dijawab seperti oleh API server tanpa WebSocket.
 class _OldServerClient extends KubeClient {
@@ -176,6 +177,7 @@ Future<void> main() async {
   );
 
   setUp(() async {
+    pod = newLabProbeName();
     root = Directory.systemTemp.createTempSync('hegi-lab-fallback');
     for (final d in ['home', 'tmp']) {
       Directory('${root.path}/$d').createSync();
@@ -210,7 +212,6 @@ Future<void> main() async {
       access: access,
       kubectl: fallback,
     );
-    pod = newLabProbeName();
   });
 
   bool alive(int pid) {
@@ -219,6 +220,9 @@ Future<void> main() async {
     return stat.isNotEmpty && !stat.startsWith('Z');
   }
 
+  // Terakhir, juga bila yang di bawah ini gagal lebih dulu.
+  tearDown(() => deleteTemp(root));
+  tearDown(() => deleteLabProbes(pod));
   tearDown(() async {
     for (final s in shells) {
       s.dispose();
@@ -235,14 +239,12 @@ Future<void> main() async {
     shells.clear();
     ptys.clear();
     processes.clear();
-    await deleteLabProbes(pod);
-    root.deleteSync(recursive: true);
   });
 
   Future<void> createPod({String image = 'busybox:1.36', String? run}) async {
     await labKubectl([
       'run', pod, '-n', labProbeNamespace, '--labels=$labProbeLabel', //
-      '--image=$image', '--restart=Never',
+      '--image=$image', '--restart=Never', labProbeDeadline,
       if (run != null) ...['--command', '--', 'sh', '-c', run],
     ]);
     await labKubectl([
