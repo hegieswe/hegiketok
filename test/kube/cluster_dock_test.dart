@@ -112,6 +112,32 @@ void main() {
     expect((a.disposed, b.disposed), (1, 1));
   });
 
+  testWidgets('tab aktif selalu tampak utuh, juga yang baru dibuka di jendela '
+      'sempit', (tester) async {
+    await show(tester, w: 480, h: 420);
+    final items = [for (var i = 0; i < 6; i++) FakeItem('terminal nomor $i')];
+    void whole(FakeItem item) {
+      final end = tester.getRect(find.byKey(const Key('kube.dock.leave'))).left;
+      final close = tester.getRect(find.byTooltip('Tutup ${item.title}'));
+      expect(close.right, lessThanOrEqualTo(end), reason: item.title);
+      expect(tester.getRect(find.text(item.title)).left, greaterThan(0));
+    }
+
+    items.forEach(dock.open);
+    await tester.pumpAndSettle();
+    whole(items.last);
+    dock.active = items.first;
+    await tester.pumpAndSettle();
+    whole(items.first);
+    // Judul tab aktif yang memanjang tidak mendorongnya keluar lagi.
+    dock.active = items.last;
+    await tester.pumpAndSettle();
+    items.last.title = 'Tidak dijamin nomor 5';
+    await tester.pumpAndSettle();
+    whole(items.last);
+    dock.dispose();
+  });
+
   testWidgets('judul dan bahaya mengikuti item; bahaya tidak hanya warna', (
     tester,
   ) async {

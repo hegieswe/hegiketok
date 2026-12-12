@@ -191,8 +191,10 @@ class ClusterTab implements WorkspaceTab {
   void dispose() {
     // Lebih dulu dari dock, gerbang akses, dan sesi.
     activeForwards.dispose();
-    forwards.dispose();
+    // Sebelum pengelolanya: di tab yang belum pernah ditampilkan, peluncur ini
+    // baru dibuat di sini dan mendengarkan pengelola itu.
     forwarding.dispose();
+    forwards.dispose();
     logs.dispose();
     shells.dispose();
     kubectl.dispose();

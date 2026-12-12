@@ -21,7 +21,7 @@ Map<String, dynamic> _release({
 }) =>
     {
       'tag_name': tag,
-      'html_url': 'https://github.com/o/r/releases/tag/$tag',
+      'html_url': 'https://github.com/$kUpdateRepo/releases/tag/$tag',
       'body': body,
       'assets': assets,
     };
@@ -67,7 +67,9 @@ void main() {
       expect(r, isA<UpdateAvailable>());
       final info = (r as UpdateAvailable).info;
       expect(info.version, '1.2.0');
-      expect(info.url, 'https://github.com/o/r/releases/tag/v1.2.0');
+      expect(info.url,
+          'https://github.com/$kUpdateRepo/releases/tag/v1.2.0');
+      expect('${releasePageUri(info.url)}', info.url);
       expect(info.notes, 'Catatan rilis');
       expect(info.asset!.name, 'HegiKetok-macos.zip');
       expect(info.asset!.size, 4096);
@@ -94,13 +96,45 @@ void main() {
           isA<UpdateFailed>());
     });
 
-    test('catatan kosong → null; html_url asing dibuang', () {
-      final json = _release(body: '   ')
-        ..['html_url'] = 'https://evil.example/phish';
+    test('catatan kosong → null; html_url bukan teks → kosong', () {
+      final json = _release(body: '   ')..['html_url'] = 7;
       final info =
           (parseLatestRelease(json, current: '1.0.0') as UpdateAvailable).info;
       expect(info.notes, isNull);
       expect(info.url, isEmpty);
+    });
+
+    test('releasePageUri: hanya https di github.com, di repo proyek ini', () {
+      const ok = 'https://github.com/$kUpdateRepo';
+      for (final url in [
+        ok,
+        '$ok/releases/tag/v1.2.0',
+        ok.toUpperCase().replaceFirst('HTTPS://GITHUB.COM', 'https://github.com'),
+      ]) {
+        expect(releasePageUri(url), isNotNull, reason: url);
+      }
+      for (final url in [
+        '',
+        'bukan alamat',
+        'http://github.com/$kUpdateRepo/releases',
+        'file:///Applications/Calculator.app',
+        'https://evil.example/$kUpdateRepo/releases',
+        'https://github.com.evil.example/$kUpdateRepo/releases',
+        'https://github.com@evil.example/$kUpdateRepo/releases',
+        'https://x@github.com/$kUpdateRepo/releases',
+        'https://github.com:8443/$kUpdateRepo/releases',
+        'https://gist.github.com/$kUpdateRepo/releases',
+        'https://github.com/',
+        'https://github.com/hegieswe',
+        'https://github.com/o/r/releases/tag/v1.2.0',
+        'https://github.com/${kUpdateRepo}x/releases',
+        '$ok/../lain/releases',
+        '$ok/%2e%2e/lain/releases',
+        '$ok/..%2flain',
+        '$ok/..\\lain',
+      ]) {
+        expect(releasePageUri(url), isNull, reason: url);
+      }
     });
   });
 

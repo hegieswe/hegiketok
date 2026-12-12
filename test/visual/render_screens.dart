@@ -622,6 +622,26 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  for (final min in [false, true]) {
+    final size = min ? '-min' : '';
+    scene('kube cluster produksi nama panjang$size', (tester, theme) async {
+      final name = 'arn:aws:eks:ap-southeast-3:000000000000:cluster/'
+              'acme-pembayaran-produksi-jakarta'
+          .padRight(80, '1');
+      final api = await labApi(tester);
+      await pumpCluster(tester, theme, api,
+          name: name,
+          namespace: 'default',
+          width: min ? 800 : 1280,
+          height: min ? 520 : 800,
+          prefs: {
+            _kubeKey('/tes/config', name): '{"protection":"production"}',
+          });
+      await shoot(tester, 'kube-cluster-prod-long$size-$theme');
+      await closeCluster(tester, api);
+    });
+  }
+
   scene('kube detail', (tester, theme) async {
     final api = await labApi(tester);
     seedDetail(api);

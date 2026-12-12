@@ -854,6 +854,8 @@ void main() {
     expect(cut, findsNothing);
     await cutPaste(tester, ch);
     expect(shows('Enter ditahan'), isTrue);
+    expect(shows('walau tidak terlihat'), isTrue);
+    expect(shows('tempelan yang memuat baris baru'), isTrue);
     expect(shows('Ctrl+C'), isTrue);
     var n = ch.input.length;
     await press(tester, LogicalKeyboardKey.enter);

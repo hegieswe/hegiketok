@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../kube/protection.dart';
@@ -131,52 +133,71 @@ class ProtectionBanner extends StatelessWidget {
             children: [
               Icon(icon, size: 15, color: accent),
               const SizedBox(width: 8),
-              Flexible(
-                flex: narrow ? 1 : 0,
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: prod ? fg : accent,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.3,
+              // Judul didahulukan; penjelasan mendapat sisanya. Nama yang
+              // sangat panjang dipotong di ujung, tidak mendorong tombol.
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, room) => Row(
+                    children: [
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: math.max(0, room.maxWidth - 10),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: prod ? fg : accent,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.3,
+                                ),
+                              ),
+                            ),
+                            if (suggested || serverChanged) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                serverChanged
+                                    ? '(server berubah)'
+                                    : c.maxWidth < 1000
+                                    ? '(disarankan)'
+                                    : '(disarankan dari nama konteks)',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: fg.withValues(alpha: 0.85),
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      if (!narrow)
+                        Expanded(
+                          child: Text(
+                            body,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: prod ? fg : AppTheme.textMuted,
+                              fontSize: 12,
+                              fontWeight: prod
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ),
-              if (suggested || serverChanged) ...[
-                const SizedBox(width: 6),
-                Text(
-                  serverChanged
-                      ? '(server berubah)'
-                      : narrow
-                      ? '(disarankan)'
-                      : '(disarankan dari nama konteks)',
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: fg.withValues(alpha: 0.85),
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-              const SizedBox(width: 10),
-              if (narrow)
-                const Spacer()
-              else
-                Expanded(
-                  child: Text(
-                    body,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: prod ? fg : AppTheme.textMuted,
-                      fontSize: 12,
-                      fontWeight: prod ? FontWeight.w600 : FontWeight.w400,
-                    ),
-                  ),
-                ),
               if (onOpenSettings != null &&
                   (serverChanged || level != ProtectionLevel.careful))
                 KubeInlineButton(
@@ -186,7 +207,10 @@ class ProtectionBanner extends StatelessWidget {
                 ),
             ],
           );
-          return Tooltip(message: body, child: row);
+          return Tooltip(
+            message: [title, if (body.isNotEmpty) body].join('\n'),
+            child: row,
+          );
         },
       ),
     );

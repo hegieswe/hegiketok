@@ -166,7 +166,7 @@ void main() {
             c,
             const UpdateInfo(
                 version: '1.2.0',
-                url: 'https://github.com/o/r/releases/tag/v1.2.0',
+                url: 'https://github.com/$kUpdateRepo/releases/tag/v1.2.0',
                 notes: '- Perbaikan A\n- Fitur B',
                 asset: asset))),
       );
@@ -190,7 +190,7 @@ void main() {
             c,
             const UpdateInfo(
                 version: '1.2.0',
-                url: 'https://github.com/o/r/releases/tag/v1.2.0'))),
+                url: 'https://github.com/$kUpdateRepo/releases/tag/v1.2.0'))),
         opened: opened,
       );
       await tester.tap(find.text('open'));
@@ -202,11 +202,33 @@ void main() {
 
       await tester.tap(find.text('Halaman rilis'));
       await tester.pump();
-      expect(opened, ['https://github.com/o/r/releases/tag/v1.2.0']);
+      expect(opened, ['https://github.com/$kUpdateRepo/releases/tag/v1.2.0']);
 
       await tester.tap(find.text('Tutup'));
       await tester.pumpAndSettle();
       expect(find.text('Pembaruan tersedia'), findsNothing);
     });
+
+    for (final url in [
+      'https://evil.example/releases',
+      'https://github.com/lain/lain/releases/tag/v1.2.0',
+    ]) {
+      testWidgets('halaman rilis di luar proyek tidak dibuka dan dikatakan: '
+          '$url', (tester) async {
+        final opened = <String>[];
+        await _pump(
+          tester,
+          _opener((c) =>
+              showUpdateDialog(c, UpdateInfo(version: '1.2.0', url: url))),
+          opened: opened,
+        );
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('update.page.refused')), findsOneWidget);
+        expect(find.text('Halaman rilis'), findsNothing);
+        expect(find.textContaining('Buka halaman rilis'), findsNothing);
+        expect(opened, isEmpty);
+      });
+    }
   });
 }
