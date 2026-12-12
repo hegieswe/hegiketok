@@ -390,6 +390,9 @@ class FakeKubeApi {
   /// true: `Sec-WebSocket-Accept` yang dikirim salah.
   bool wrongAccept = false;
 
+  /// Header balasan 101 ini dikirim dua kali.
+  String? repeatedHeader;
+
   /// Byte yang ditempel tepat setelah header 101, dalam satu tulisan.
   List<int> afterUpgrade = const [];
 
@@ -897,16 +900,19 @@ class FakeKubeApi {
         ...v.split(',').map((s) => s.trim()),
     ];
     final chosen = chooseProtocol(offered);
+    final headers = {
+      'Upgrade': 'websocket',
+      'Connection': 'Upgrade',
+      'Sec-WebSocket-Accept': fakeWebSocketAccept(wrongAccept ? 'lain' : key),
+      'Sec-WebSocket-Protocol': ?chosen,
+    };
     final sock = await res.detachSocket(writeHeaders: false);
     sock.add(
       (BytesBuilder()
             ..add(
               latin1.encode(
                 'HTTP/1.1 101 Switching Protocols\r\n'
-                'Upgrade: websocket\r\nConnection: Upgrade\r\n'
-                'Sec-WebSocket-Accept: '
-                '${fakeWebSocketAccept(wrongAccept ? 'lain' : key)}\r\n'
-                '${chosen == null ? '' : 'Sec-WebSocket-Protocol: $chosen\r\n'}'
+                '${[for (final MapEntry(:key, :value) in headers.entries) '$key: $value\r\n' * (key == repeatedHeader ? 2 : 1)].join()}'
                 '\r\n',
               ),
             )

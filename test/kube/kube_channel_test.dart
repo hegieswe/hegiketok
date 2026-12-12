@@ -30,6 +30,20 @@ Future<void> _until(bool Function() cond, String what) async {
   }
 }
 
+/// Tunggu [bytes] berhenti naik, di bawah beberapa MB (penyangga soket).
+Future<void> _plateau(int Function() bytes) async {
+  const quiet = Duration(milliseconds: 400);
+  final sw = Stopwatch()..start();
+  var last = -1;
+  while (bytes() != last) {
+    if (sw.elapsed > const Duration(seconds: 10)) fail('terus naik: $last');
+    last = bytes();
+    expect(last, lessThan(8 * 1024 * 1024));
+    await Future<void>.delayed(quiet);
+  }
+  expect(last, greaterThan(0));
+}
+
 Matcher _rejected({
   KubeFailureKind? kind,
   bool unsupported = false,
@@ -52,15 +66,20 @@ void main() {
   late FakeKubeApi api;
   final clients = <KubeClient>[];
   var level = ProtectionLevel.careful;
+  var route = 'a';
+  var now = Duration.zero;
   late KubeAccess access;
 
   setUp(() async {
     api = await FakeKubeApi.start();
     level = ProtectionLevel.careful;
+    route = 'a';
+    now = Duration.zero;
     access = KubeAccess(
       level: () => level,
       globalReadOnly: () => false,
-      routeIdentity: () => 'a',
+      routeIdentity: () => route,
+      clock: () => now,
     );
   });
   tearDown(() async {
@@ -128,13 +147,17 @@ void main() {
     AccessGrant? with_,
     String namespace = 'shop',
     String pod = 'api-0',
-    String target = 'shop/service/api',
+    String kind = 'service',
+    String name = 'api',
   }) async => c.openPortForward(
     namespace: namespace,
     pod: pod,
     port: 8080,
-    target: target,
-    grant: with_ ?? await grant(KubeAction.portForward, target: target),
+    targetKind: kind,
+    targetName: name,
+    grant:
+        with_ ??
+        await grant(KubeAction.portForward, target: 'shop/$kind/$name'),
   );
 
   /// Kanal exec yang terbuka, kedua sisinya.
@@ -210,6 +233,26 @@ void main() {
       await expectLater(exec(client()), _rejected(kind: KubeFailureKind.other));
       await _until(() => api.openConnections == 0, 'soket tertutup');
     });
+
+    for (final h in ['Sec-WebSocket-Protocol', 'Sec-WebSocket-Accept']) {
+      test(
+        '$h ganda ditolak, soket ditutup, bukan gangguan jaringan',
+        () async {
+          api.repeatedHeader = h;
+          final outcomes = <KubeFailure?>[];
+          final c = client()..onOutcome = outcomes.add;
+          await expectLater(
+            exec(c),
+            _rejected(
+              kind: KubeFailureKind.other,
+              message: contains('tidak sesuai protokol'),
+            ),
+          );
+          await _until(() => api.openConnections == 0, 'soket tertutup');
+          expect(outcomes, [null]);
+        },
+      );
+    }
 
     test('bingkai yang datang bersama header 101 tidak hilang', () async {
       api.afterUpgrade = FakeChannel.frame(2, [1, 65, 66]);
@@ -333,11 +376,34 @@ void main() {
         _denied,
       );
       await expectLater(forward(c, namespace: 'lain'), _denied);
-      await expectLater(forward(c, target: 'shop'), _denied);
-      await expectLater(forward(c, target: 'shop/pod/api-9'), _denied);
+      await expectLater(forward(c, kind: 'pod', name: 'api-9'), _denied);
+      // Ejaan lain dari pod tidak melewati pemeriksaan nama pod.
+      await expectLater(
+        forward(
+          c,
+          kind: 'Pod',
+          name: 'api-9',
+          with_: await grant(KubeAction.portForward, target: 'shop/pod/api-9'),
+        ),
+        _denied,
+      );
+      for (final kind in ['pods', 'po', 'job', 'pod ', '']) {
+        await expectLater(
+          forward(c, kind: kind, name: 'api-9'),
+          throwsArgumentError,
+        );
+      }
       expect(api.requestCount(''), 0);
-      await forward(c, target: 'shop/pod/api-0');
-      expect(api.channels, hasLength(1));
+      await forward(c, kind: 'pod', name: 'api-0');
+      for (final kind in [
+        'deployment',
+        'statefulset',
+        'daemonset',
+        'replicaset',
+      ]) {
+        await forward(c, kind: kind);
+      }
+      expect(api.channels, hasLength(5));
     });
 
     test('izin habis pakai, dan ditolak bila tingkat berubah', () async {
@@ -349,22 +415,61 @@ void main() {
       level = ProtectionLevel.readOnly;
       await expectLater(exec(c, with_: late_), _denied);
       expect(api.requestCount(''), 1);
-      await _until(
-        () => api.openConnections == 1,
-        'koneksi tanpa permintaan ikut ditutup',
-      );
     });
 
-    test('izin diperiksa setelah kredensial didapat', () async {
-      final gate = Completer<void>();
-      final creds = _rotating(before: () => gate.future);
-      final f = exec(client(user: _execUser, credentials: creds.provider));
-      f.ignore();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      level = ProtectionLevel.readOnly;
-      gate.complete();
-      await expectLater(f, _denied);
-      expect(api.requestCount(''), 0);
+    group('login yang lama', () {
+      late Completer<void> gate;
+      late AccessGrant g;
+      late Future<KubeChannel> opening;
+
+      setUp(() async {
+        gate = Completer<void>();
+        final creds = _rotating(before: () => gate.future);
+        g = await grant(KubeAction.shell);
+        opening = exec(
+          client(user: _execUser, credentials: creds.provider),
+          with_: g,
+        )..ignore();
+        await _until(() => creds.runs() == 1, 'plugin berjalan');
+      });
+
+      test('lebih dari 30 detik tetap membuka, izinnya habis pakai', () async {
+        // Terpakai sejak awal: tidak bisa dipakai lagi selagi menunggu.
+        expect(() => g.consume(KubeAction.shell), _denied);
+        expect(() => g.lease(KubeAction.shell), _denied);
+        now = const Duration(seconds: 100);
+        gate.complete();
+        expect((await opening).closed, isFalse);
+        await expectLater(exec(clients.last, with_: g), _denied);
+        expect(api.requestCount(''), 1);
+      });
+
+      for (final (name, change) in <(String, void Function())>[
+        ('mode hanya-baca', () => level = ProtectionLevel.readOnly),
+        ('ganti jalur', () => route = 'b'),
+      ]) {
+        test('$name selagi menunggu: tidak ada yang terkirim', () async {
+          change();
+          gate.complete();
+          await expectLater(opening, _denied);
+          expect(api.requestCount(''), 0);
+          await _until(() => api.openConnections == 0, 'koneksi ditutup');
+        });
+      }
+    });
+
+    test('izin kedaluwarsa ditolak sebelum plugin login jalan', () async {
+      final creds = _rotating();
+      final g = await grant(KubeAction.shell);
+      now = const Duration(seconds: 31);
+      await expectLater(
+        exec(
+          client(user: _execUser, credentials: creds.provider),
+          with_: g,
+        ),
+        _denied,
+      );
+      expect(creds.runs(), 0);
     });
 
     test('satu izin sewa membuka satu kanal', () async {
@@ -501,6 +606,76 @@ void main() {
         dial: (_, _) async => throw const SocketException('refused'),
       );
       await expectLater(exec(c), _rejected(kind: KubeFailureKind.unreachable));
+    });
+
+    test(
+      'kubelet yang diam atau 5xx: cluster tidak dilaporkan bermasalah',
+      () async {
+        api.stallUpgrades = true;
+        final outcomes = <KubeFailure?>[];
+        final c = client(requestTimeout: const Duration(milliseconds: 150))
+          ..onOutcome = outcomes.add;
+        for (final f in [() => exec(c), () => forward(c)]) {
+          await expectLater(
+            f(),
+            _rejected(
+              kind: KubeFailureKind.unreachable,
+              message: allOf(contains('Node tempat pod'), contains('api-0')),
+            ),
+          );
+        }
+        expect(outcomes, isEmpty);
+        api.override(_execPath, 'dial tcp: i/o timeout', status: 504);
+        await expectLater(exec(c), _rejected(kind: KubeFailureKind.server));
+        expect(outcomes, [null]);
+      },
+    );
+
+    test('dial dan login yang gagal tetap dilaporkan', () async {
+      final outcomes = <KubeFailure?>[];
+      final c = client(
+        dial: (_, _) async => throw const SocketException('refused'),
+      )..onOutcome = outcomes.add;
+      await expectLater(exec(c), _rejected(kind: KubeFailureKind.unreachable));
+      api.requiredToken = 'lain';
+      final d = client()..onOutcome = outcomes.add;
+      await expectLater(exec(d), _rejected(kind: KubeFailureKind.auth));
+      expect(outcomes.map((f) => f?.kind), [
+        KubeFailureKind.unreachable,
+        KubeFailureKind.auth,
+      ]);
+    });
+
+    test('perintah yang dipantulkan server tidak tampil', () async {
+      const url = 'https://n:10250/exec/shop/api-0/app';
+      for (final echo in [
+        'Post "$url?command=sh&command=$_secret": dial tcp: timeout',
+        'bad /exec?container=app&amp;command=$_secret',
+        'bad %3Fcommand%3Dsh%26command%3D$_secret',
+        'bad command=sh -c $_secret',
+      ]) {
+        for (final code in [400, 418, 502]) {
+          for (final body in [
+            echo,
+            {'kind': 'Status', 'message': echo},
+          ]) {
+            api.override(_execPath, body, status: code);
+            await expectLater(
+              exec(client()),
+              _rejected(
+                unsupported: code == 400 && body is String,
+                message: isNot(contains(_secret)),
+              ),
+            );
+          }
+        }
+      }
+      // Pesan tanpa URL tetap utuh.
+      api.override(_execPath, 'error dialing backend: timeout', status: 502);
+      await expectLater(
+        exec(client()),
+        _rejected(message: contains('error dialing backend: timeout')),
+      );
     });
 
     test('upgrade yang tidak dijawab gagal saat batas waktu', () async {
@@ -673,11 +848,7 @@ void main() {
           sent++;
         }
       }();
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      expect(sent, lessThan(total ~/ 2));
-      final stuck = sent;
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      expect(sent, stuck);
+      await _plateau(() => sent * chunk);
       expect(got, 0);
       sub.resume();
       await pump;
@@ -699,8 +870,7 @@ void main() {
             sent++;
           }
         }();
-        await Future<void>.delayed(const Duration(milliseconds: 500));
-        expect(sent, lessThan(total ~/ 2));
+        await _plateau(() => sent * chunk);
         expect(peak, lessThanOrEqualTo(2 * (chunk + 1)));
         s.resumeReading();
         await pump;

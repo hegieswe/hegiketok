@@ -26,6 +26,20 @@ Future<void> _until(bool Function() cond, String what) async {
   }
 }
 
+/// Tunggu [bytes] berhenti naik, di bawah beberapa MB (penyangga soket).
+Future<void> _plateau(int Function() bytes) async {
+  const quiet = Duration(milliseconds: 400);
+  final sw = Stopwatch()..start();
+  var last = -1;
+  while (bytes() != last) {
+    if (sw.elapsed > const Duration(seconds: 10)) fail('terus naik: $last');
+    last = bytes();
+    expect(last, lessThan(8 * 1024 * 1024));
+    await Future<void>.delayed(quiet);
+  }
+  expect(last, greaterThan(0));
+}
+
 Matcher _failure(KubeFailureKind kind, [Object message = anything]) =>
     isA<KubeFailure>()
         .having((f) => f.kind, 'kind', kind)
@@ -179,6 +193,45 @@ void main() {
     expect(outcomes, [null]);
   });
 
+  test('kubelet yang diam: galat menunjuk node, cluster tidak dilaporkan '
+      'bermasalah', () async {
+    api.latency = const Duration(seconds: 2);
+    final outcomes = <KubeFailure?>[];
+    final c = client(timeout: const Duration(milliseconds: 80))
+      ..onOutcome = outcomes.add;
+    await expectLater(
+      c.openLog('shop', 'api-0', const LogQuery()),
+      emitsError(
+        _failure(KubeFailureKind.unreachable, contains('Node tempat pod')),
+      ),
+    );
+    expect(outcomes, isEmpty);
+    api
+      ..latency = Duration.zero
+      ..override(_path, 'dial tcp: i/o timeout', status: 500);
+    await expectLater(
+      c.openLog('shop', 'api-0', const LogQuery()),
+      emitsError(_failure(KubeFailureKind.server)),
+    );
+    expect(outcomes, [null]);
+  });
+
+  test('API server tidak bisa dihubungi: tetap dilaporkan', () async {
+    final outcomes = <KubeFailure?>[];
+    final c = client()..onOutcome = outcomes.add;
+    await api.close();
+    await expectLater(
+      c.openLog('shop', 'api-0', const LogQuery()),
+      emitsError(
+        _failure(
+          KubeFailureKind.unreachable,
+          isNot(contains('Node tempat pod')),
+        ),
+      ),
+    );
+    expect(outcomes.single!.kind, KubeFailureKind.unreachable);
+  });
+
   test('membatalkan langganan menutup soket', () async {
     final sub = client()
         .openLog('shop', 'api-0', const LogQuery(follow: true))
@@ -243,8 +296,7 @@ void main() {
         sent++;
       }
     }();
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    expect(sent, lessThan(400));
+    await _plateau(() => sent * 64 * 1024);
     sub.resume();
     await pump;
     await _until(() => got == 800 * 64 * 1024, 'semua data');

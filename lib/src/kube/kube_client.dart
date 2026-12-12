@@ -314,6 +314,23 @@ class KubeClient {
     return f;
   }
 
+  /// Seperti [_fail], untuk membuka log, exec, atau port-forward pod [pod].
+  /// API server meneruskan ketiganya ke kubelet, jadi setelah permintaannya
+  /// terkirim ([sent]) diam atau putus bisa berarti node-nya yang mati: itu
+  /// bukan kabar tentang cluster, dan tidak dilaporkan ke [onOutcome].
+  KubeFailure _failStream(Object e, String pod, {required bool sent}) {
+    final f = describeKubeError(e, context: context);
+    if (!sent || f.kind != KubeFailureKind.unreachable) return _fail(f);
+    if (e is! TimeoutException) return f;
+    return KubeFailure(
+      KubeFailureKind.unreachable,
+      'Node tempat pod "$pod" berjalan tidak menjawab dalam batas waktu.',
+      hint:
+          'Kubelet di node itu mungkin mati atau terputus dari API server. '
+          'Periksa keadaan node-nya, lalu coba lagi.',
+    );
+  }
+
   void _answered() {
     if (!_closed) onOutcome?.call(null);
   }
@@ -848,6 +865,7 @@ class KubeClient {
     Future<void> open() async {
       if (_closed) return finish(_closedFailure);
       _streams.add(stop);
+      var sent = false;
       final HttpClientResponse res;
       try {
         final (r, d) = await _send(
@@ -857,11 +875,12 @@ class KubeClient {
           accept: 'application/json, */*',
           timeout: requestTimeout,
           abort: abort,
+          beforeSend: () => sent = true,
         );
         d.cancel();
         res = r;
       } catch (e) {
-        if (!abort.fired) finish(_fail(e));
+        if (!abort.fired) finish(_failStream(e, pod, sent: sent));
         return;
       }
       if (abort.fired) {
@@ -895,8 +914,10 @@ class KubeClient {
   /// 1 stdout, 2 stderr (tanpa [tty]), 3 status akhir (JSON `Status`), 4
   /// ukuran terminal; di `v5` kanal 255 berisi nomor kanal yang ditutup.
   ///
-  /// [grant] harus izin `shell` untuk [execTarget] yang sama, dan dipakai
-  /// tepat sebelum permintaan dikirim. Melempar [AccessDenied], atau
+  /// [grant] harus izin `shell` untuk [execTarget] yang sama. Izin itu habis
+  /// terpakai begitu metode ini dipanggil, apa pun hasilnya, jadi login yang
+  /// lama tidak membuatnya kedaluwarsa; tepat sebelum permintaan dikirim
+  /// diperiksa lagi bahwa aksesnya masih boleh. Melempar [AccessDenied], atau
   /// [ChannelRejected] untuk kegagalan lain.
   Future<KubeChannel> openExec({
     required String namespace,
@@ -912,7 +933,9 @@ class KubeClient {
       throw _wrongTarget;
     }
     return _openChannel(
-      '${_podPath(namespace, pod)}/exec',
+      namespace,
+      pod,
+      'exec',
       query: {
         'container': container,
         'command': command,
@@ -931,25 +954,27 @@ class KubeClient {
   /// Teruskan satu koneksi TCP ke [port] di [pod]. Kanal: 0 data, 1 galat;
   /// pesan pertama tiap kanal hanya berisi nomor port (2 byte).
   ///
-  /// [target] adalah [forwardTarget] yang disetujui pengguna; [pod] boleh
-  /// berbeda bila targetnya service atau workload. Galat seperti [openExec].
+  /// [targetKind] dan [targetName] adalah [forwardTarget] yang disetujui
+  /// pengguna. Untuk service dan workload, pemanggil yang memilih [pod] dan
+  /// wajib memastikan pod itu miliknya. Izin dan galat seperti [openExec].
   Future<KubeChannel> openPortForward({
     required String namespace,
     required String pod,
     required int port,
-    required String target,
+    required String targetKind,
+    required String targetName,
     required AccessGrant grant,
   }) async {
     RangeError.checkValueInInterval(port, 1, 65535, 'port');
-    final parts = target.split('/');
+    final target = forwardTarget(namespace, targetKind, targetName);
     if (target != grant.target ||
-        parts.length != 3 ||
-        parts[0] != kubeSegment(namespace) ||
-        (parts[1] == 'pod' && parts[2] != kubeSegment(pod))) {
+        (targetKind.toLowerCase() == 'pod' && targetName != pod)) {
       throw _wrongTarget;
     }
     return _openChannel(
-      '${_podPath(namespace, pod)}/portforward',
+      namespace,
+      pod,
+      'portforward',
       query: {'ports': '$port'},
       protocols: const ['v4.channel.k8s.io'],
       grant: grant,
@@ -965,15 +990,18 @@ class KubeClient {
       '/api/v1/namespaces/${kubeSegment(namespace)}/pods/${kubeSegment(pod)}';
 
   Future<KubeChannel> _openChannel(
-    String path, {
+    String namespace,
+    String pod,
+    String subresource, {
     required Map<String, Object> query,
     required List<String> protocols,
     required AccessGrant grant,
     required KubeAction action,
   }) async {
     if (_closed) throw ChannelRejected(_closedFailure);
-    // Ditolak sebelum plugin login sempat dijalankan.
-    if (grant.action != action) throw _wrongTarget;
+    final path = '${_podPath(namespace, pod)}/$subresource';
+    grant.consume(action);
+    var sent = false;
     final abort = _Abort();
     final stop = abort.fire;
     _streams.add(stop);
@@ -981,7 +1009,11 @@ class KubeClient {
       // Menunggu login (paling lama [credentialTimeout]) tidak menahan
       // penutupan klien.
       return await abort.guard(
-        _upgrade(path, query, protocols, grant, action, abort),
+        _upgrade(path, query, protocols, abort, () {
+          // Login bisa lama: keadaannya mungkin sudah berubah.
+          grant.recheck();
+          sent = true;
+        }),
       );
     } on AccessDenied {
       rethrow;
@@ -999,7 +1031,7 @@ class KubeClient {
           websocketUnsupported: true,
         );
       }
-      throw ChannelRejected(_fail(e));
+      throw ChannelRejected(_failStream(e, pod, sent: sent));
     } finally {
       _streams.remove(stop);
     }
@@ -1009,9 +1041,8 @@ class KubeClient {
     String path,
     Map<String, Object> query,
     List<String> protocols,
-    AccessGrant grant,
-    KubeAction action,
     _Abort abort,
+    void Function() beforeSend,
   ) async {
     final key = newWebSocketKey();
     final (res, d) = await _send(
@@ -1030,19 +1061,34 @@ class KubeClient {
         'Sec-WebSocket-Key': key,
         'Sec-WebSocket-Protocol': protocols.join(', '),
       },
-      // Login ulang setelah 401 masih bagian dari pemakaian izin yang sama.
-      beforeSend: (attempt) =>
-          attempt == 0 ? grant.consume(action) : grant.recheck(),
+      beforeSend: beforeSend,
     );
     d.cancel();
+    // Sejak dilepas, soket ini tidak lagi ikut tertutup bersama HttpClient.
     final socket = await res.detachSocket();
-    final protocol = res.headers.value('sec-websocket-protocol');
-    final valid =
-        res.headers.value(HttpHeaders.upgradeHeader)?.toLowerCase() ==
-            'websocket' &&
-        res.headers.value('sec-websocket-accept') == webSocketAccept(key) &&
-        protocols.contains(protocol);
-    if (!valid || abort.fired) {
+    try {
+      // `value` melempar bila header-nya ganda.
+      final protocol = res.headers.value('sec-websocket-protocol');
+      if (abort.fired ||
+          protocol == null ||
+          !protocols.contains(protocol) ||
+          res.headers.value(HttpHeaders.upgradeHeader)?.toLowerCase() !=
+              'websocket' ||
+          res.headers.value('sec-websocket-accept') != webSocketAccept(key)) {
+        throw const FormatException();
+      }
+      late final KubeChannel channel;
+      void stop() => channel.terminate(_closedFailure);
+      channel = KubeChannel(
+        socket,
+        protocol: protocol,
+        pingInterval: channelPingInterval,
+        where: 'API server ${context.cluster.server.host}',
+        onClosed: () => _streams.remove(stop),
+      );
+      _streams.add(stop);
+      return channel;
+    } catch (_) {
       socket.destroy();
       // Bukan "tidak didukung": perintahnya mungkin sudah berjalan.
       throw KubeFailure(
@@ -1052,17 +1098,6 @@ class KubeClient {
         hint: 'Mungkin ada proxy yang mengubah lalu lintas WebSocket.',
       );
     }
-    late final KubeChannel channel;
-    void stop() => channel.terminate(_closedFailure);
-    channel = KubeChannel(
-      socket,
-      protocol: protocol!,
-      pingInterval: channelPingInterval,
-      where: 'API server ${context.cluster.server.host}',
-      onClosed: () => _streams.remove(stop),
-    );
-    _streams.add(stop);
-    return channel;
   }
 
   /// Lihat [ChannelRejected.websocketUnsupported]. Sengaja sempit: 400 juga
@@ -1173,8 +1208,8 @@ class KubeClient {
   /// socket-nya). HttpClient tidak punya batas waktu baca sendiri.
   ///
   /// Dengan [upgrade] (header tambahan), yang berhasil hanya 101.
-  /// [beforeSend] dipanggil dengan nomor percobaan tepat sebelum header
-  /// dikirim; bila melempar, tidak ada yang terkirim.
+  /// [beforeSend] dipanggil tepat sebelum header tiap percobaan dikirim;
+  /// bila melempar, tidak ada yang terkirim.
   Future<(HttpClientResponse, _Deadline)> _send(
     String method,
     String path, {
@@ -1187,7 +1222,7 @@ class KubeClient {
     _Abort? abort,
     void Function(_Deadline d)? onDeadline,
     Map<String, String>? upgrade,
-    void Function(int attempt)? beforeSend,
+    void Function()? beforeSend,
   }) async {
     final uri = _uri(path, query);
     for (var attempt = 0; ; attempt++) {
@@ -1212,7 +1247,7 @@ class KubeClient {
             body,
             contentType,
             upgrade,
-            beforeSend == null ? null : () => beforeSend(attempt),
+            beforeSend,
           ),
         );
       } catch (_) {

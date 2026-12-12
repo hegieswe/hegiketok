@@ -56,11 +56,25 @@ String kubeSegment(String name) {
 String execTarget(String namespace, String pod, String container) =>
     '${kubeSegment(namespace)}/${kubeSegment(pod)}/${kubeSegment(container)}';
 
-/// Target izin port-forward: pod, service, atau workload. [kind] tidak
-/// membedakan huruf besar.
-String forwardTarget(String namespace, String kind, String name) =>
-    '${kubeSegment(namespace)}/${kubeSegment(kind.toLowerCase())}/'
-    '${kubeSegment(name)}';
+const _forwardKinds = {
+  'pod',
+  'service',
+  'deployment',
+  'statefulset',
+  'daemonset',
+  'replicaset',
+};
+
+/// Target izin port-forward. [kind] harus pod, service, deployment,
+/// statefulset, daemonset, atau replicaset (huruf besar tidak dibedakan);
+/// selain itu [ArgumentError].
+String forwardTarget(String namespace, String kind, String name) {
+  final k = kind.toLowerCase();
+  if (!_forwardKinds.contains(k)) {
+    throw ArgumentError('Jenis target port-forward tidak dikenal.');
+  }
+  return '${kubeSegment(namespace)}/$k/${kubeSegment(name)}';
+}
 
 /// `Sec-WebSocket-Key` baru.
 String newWebSocketKey() {
@@ -145,7 +159,11 @@ class KubeChannel {
 
   /// Pesan dari server: (nomor kanal, isi). Hanya bisa didengarkan sekali;
   /// membatalkan langganannya menutup kanal. Menjedanya menghentikan
-  /// pembacaan soket, sehingga server ikut tertahan. Tidak pernah berisi
+  /// pembacaan soket, sehingga server ikut tertahan.
+  ///
+  /// Dengarkan segera setelah kanal dibuka: pembacaan dan ping baru mulai di
+  /// sini. Sebelumnya, kanal yang ditutup server atau putus tidak ketahuan
+  /// ([closed] dan [done] tidak berubah). Tidak pernah berisi
   /// galat: setelah selesai, lihat [failure].
   Stream<(int channel, Uint8List data)> get frames => _frames.stream;
 

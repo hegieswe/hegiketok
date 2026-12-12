@@ -116,8 +116,22 @@ class KubeApiException implements Exception {
     return t != null && t.startsWith('<');
   }
 
-  /// Pesan dari server: pesan `Status`, atau teks polos (bukan HTML).
+  /// Pesan dari server: pesan `Status`, atau teks polos (bukan HTML). Untuk
+  /// exec dipotong mulai dari query URL yang dipantulkan: isinya perintah
+  /// pengguna, yang bisa memuat rahasia.
   String? get serverMessage {
+    final m = _rawMessage;
+    if (m == null || request?.subresource != 'exec') return m;
+    final i = m.indexOf(_echoedQuery);
+    return i < 0 ? m : '${m.substring(0, i)}…';
+  }
+
+  static final _echoedQuery = RegExp(
+    r'(\?|%3f)\S*(=|%3d)|command(=|%3d)',
+    caseSensitive: false,
+  );
+
+  String? get _rawMessage {
     final m = status?['message'];
     if (m is String) return m;
     if (isHtml) return null;
