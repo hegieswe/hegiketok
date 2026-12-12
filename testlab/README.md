@@ -98,12 +98,59 @@ Ada juga custom resource `Backup` (`lab.hegiketok.dev`).
 
 ```bash
 ./testlab/lab.sh k8s-wait
-flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
+flutter test test/kube/lab_*_test.dart
 ```
 
-Tes dilewati (skipped) bila cluster mati. Bila isinya belum siap, tes gagal
-dengan pesan "lab masih menyiapkan: …". Bila cluster menjawab tetapi klien
-HegiKetok gagal memakainya, tes juga gagal, bukan dilewati. Server selain lab
-ini ditolak sebelum ada koneksi. Satu-satunya yang dibuat tes adalah pod
-`hegi-probe-…` (label `hegiketok-test=probe`) di `team-a`, yang dihapus lagi
-setelah tes.
+| Berkas di `test/kube/` | Yang diuji |
+| --- | --- |
+| `lab_integration_test.dart` | Klien API: daftar, watch, izin, jalur bastion |
+| `lab_ui_integration_test.dart` | Tab cluster: ringkasan, tabel, detail, akun terbatas |
+| `lab_interactive_test.dart` | Log, shell, port-forward, dan terminal kubectl (zsh dan kubectl sungguhan), langsung dan lewat bastion; tombol yang nonaktif untuk akun terbatas |
+| `lab_kubectl_fallback_test.dart` | Shell dan port-forward lewat kubectl sungguhan. Server yang menolak WebSocket ditirukan di sisi app |
+
+Satu berkas saja, atau satu kelompok tes:
+
+```bash
+flutter test test/kube/lab_interactive_test.dart
+flutter test test/kube/lab_interactive_test.dart --name 'port-forward'
+```
+
+**Lab mati.** Tes dilewati (skipped) dan alasannya menyebut perintah yang perlu
+dijalankan. Bila hanya bastion yang mati, hanya tes lewat bastion yang
+dilewati. Bila cluster menjawab tetapi klien HegiKetok gagal memakainya, tes
+gagal, bukan dilewati.
+
+**Lab belum siap.** Dua berkas pertama gagal dengan pesan "lab masih
+menyiapkan: …". Dua berkas lain tidak memeriksanya dan gagal dengan pesan yang
+kurang jelas, jadi jalankan `k8s-wait` dulu. Beberapa tes menunggu sampai 3
+menit agar pod yang sengaja gagal tidak sedang dimulai ulang.
+
+**Yang diubah di lab.** Hanya pod `hegi-probe-…` berlabel `hegiketok-test=probe`
+di `team-a`. Pod itu dihapus setelah tiap tes, juga bila tesnya gagal. Sisa dari
+proses yang terhenti dihapus oleh tes berikutnya setelah berumur 10 menit.
+
+**Pengaman.** Server selain lab ini ditolak sebelum ada koneksi. kubectl
+sungguhan selalu memakai kubeconfig lab dan HOME sementara; di terminal, ia baru
+diketik setelah shell itu menunjukkan keduanya. Tes dengan terminal sungguhan
+hanya berjalan di macOS dan butuh `clang` (Xcode Command Line Tools).
+
+### Tes pilihan
+
+Dua kelompok tes dilewati kecuali diminta. Keduanya tidak memakai lab.
+
+- **kubectl sungguhan.** Lima tes di `kubectl_context_test.dart` memeriksa
+  bagaimana kubectl menggabungkan beberapa kubeconfig. Yang dijalankan adalah
+  `kubectl config` dan satu `kubectl get` yang harus gagal karena konteksnya
+  tidak ada, semuanya dengan kubeconfig buatan tes dan HOME sementara. Jalankan
+  setelah mengubah `lib/src/kube/kubectl_context.dart` atau memperbarui kubectl:
+
+  ```bash
+  HEGI_REAL_KUBECTL="$(command -v kubectl)" \
+    flutter test test/kube/kubectl_context_test.dart
+  ```
+
+- **Shell yang tidak terpasang.** `shell_launch_test.dart` memakai zsh, bash, dan
+  fish yang ada di komputer ini. Untuk fish dan bash 5, isi `HEGI_SHELL_IMAGE`
+  dengan image Docker buatan sendiri yang memuat zsh, bash, fish, `script`, dan
+  kubectl, dan arahkan `TMPDIR` ke folder yang boleh di-mount Docker.
+  Containernya berjalan tanpa jaringan. Image itu tidak disediakan di sini.
