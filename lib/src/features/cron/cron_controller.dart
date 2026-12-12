@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/ssh_credentials.dart';
@@ -5,19 +7,22 @@ import '../../ssh/connection_progress.dart';
 import '../../ssh/ssh_connector.dart';
 import 'cron_models.dart';
 import 'cron_service.dart';
+import 'crontab_edit.dart';
 import '../../ssh/ssh_errors.dart';
 
 /// Mengelola crontab satu server (via SSH): list + tambah/edit/hapus/toggle.
 class CronController extends ChangeNotifier {
-  CronController(this.credentials);
+  CronController(this.credentials, {this._exec});
 
   final SshCredentials credentials;
+
+  /// Jalan ke server; terisi setelah tersambung (atau dari tes).
+  CronExec? _exec;
 
   final ConnectionProgress progress = ConnectionProgress();
 
   SshConnection? _conn;
   CronSnapshot? snapshot;
-  List<String> _lines = [];
   bool loading = true;
   bool refreshing = false;
   String? connectError;
@@ -30,7 +35,9 @@ class CronController extends ChangeNotifier {
     notifyListeners();
     try {
       progress.reset();
-      _conn = await connectSsh(credentials, progress: progress);
+      final conn = await connectSsh(credentials, progress: progress);
+      _conn = conn;
+      _exec = cronExecOver(conn.client);
       await refresh();
     } catch (e) {
       connectError = _friendly(e);
@@ -40,14 +47,13 @@ class CronController extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    final conn = _conn;
-    if (conn == null) return;
+    final exec = _exec;
+    if (exec == null) return;
     refreshing = true;
     notifyListeners();
     try {
-      final snap = await fetchCron(conn.client);
+      final snap = await fetchCron(exec);
       snapshot = snap;
-      _lines = List.of(snap.lines);
     } catch (e) {
       connectError = _friendly(e);
     } finally {
@@ -58,42 +64,42 @@ class CronController extends ChangeNotifier {
   }
 
   Future<String?> addJob(String schedule, String command) =>
-      _write([..._lines, '$schedule $command']);
+      _write((raw) => crontabWithJob(raw, schedule, command));
 
   Future<String?> updateJob(CronJob job, String schedule, String command) {
-    final lines = List.of(_lines);
-    if (job.lineIndex < 0 || job.lineIndex >= lines.length) {
-      return Future.value('Baris tidak ditemukan — muat ulang dulu.');
+    // Byte yang bukan UTF-8 tampil sebagai U+FFFD; menyimpannya akan merusak
+    // perintah aslinya.
+    if (command != job.command && command.contains('�')) {
+      return Future.value('Perintah ini memuat karakter yang bukan UTF-8, jadi '
+          'tidak bisa diubah di sini tanpa merusaknya. Ubah lewat crontab -e.');
     }
-    lines[job.lineIndex] =
-        job.enabled ? '$schedule $command' : '# $schedule $command';
-    return _write(lines);
+    return _write((raw) => crontabWithEdit(raw, job, schedule, command));
   }
 
-  Future<String?> deleteJob(CronJob job) {
-    final lines = List.of(_lines);
-    if (job.lineIndex < 0 || job.lineIndex >= lines.length) {
-      return Future.value('Baris tidak ditemukan — muat ulang dulu.');
-    }
-    lines.removeAt(job.lineIndex);
-    return _write(lines);
-  }
+  Future<String?> deleteJob(CronJob job) =>
+      _write((raw) => crontabWithoutJob(raw, job));
 
-  Future<String?> toggleJob(CronJob job) {
-    final lines = List.of(_lines);
-    if (job.lineIndex < 0 || job.lineIndex >= lines.length) {
-      return Future.value('Baris tidak ditemukan — muat ulang dulu.');
-    }
-    lines[job.lineIndex] = job.enabled
-        ? '# ${job.schedule} ${job.command}'
-        : '${job.schedule} ${job.command}';
-    return _write(lines);
-  }
+  Future<String?> toggleJob(CronJob job) =>
+      _write((raw) => crontabToggled(raw, job));
 
-  Future<String?> _write(List<String> lines) async {
-    final conn = _conn;
-    if (conn == null) return 'Tidak terhubung.';
-    final err = await writeCron(conn.client, lines);
+  Future<String?> _write(Uint8List? Function(Uint8List raw) edit) async {
+    final exec = _exec;
+    if (exec == null) return 'Tidak terhubung.';
+    final known = snapshot;
+    // Isi yang tidak terbaca tidak pernah dianggap kosong lalu ditimpa.
+    if (known == null || known.error != null) {
+      return 'Crontab belum terbaca. Muat ulang dulu.';
+    }
+    final next = edit(known.raw);
+    if (next == null) {
+      return 'Baris ini sudah berubah. Muat ulang, periksa daftarnya, lalu ulangi.';
+    }
+    final String err;
+    try {
+      err = await writeCron(exec, previous: known.raw, next: next);
+    } catch (e) {
+      return _friendly(e);
+    }
     await refresh();
     return err.isEmpty ? null : err;
   }

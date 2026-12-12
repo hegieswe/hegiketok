@@ -1,6 +1,8 @@
 // Panel server (Docker, Services, Info, Cron, Users, SFTP) berisi DATA CONTOH
 // — tanpa koneksi. Controller aslinya dipakai apa adanya; hanya datanya yang
 // diisi langsung, sehingga tampilan yang dirender sama dengan app sungguhan.
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/cron/cron_controller.dart';
@@ -161,7 +163,7 @@ PreviewTab demoServicesTab() {
 
 PreviewTab demoCronTab() {
   final c = CronController(_creds())
-    ..snapshot = parseCron(_cronSample)
+    ..snapshot = parseCron(utf8.encode(_cronSample))
     ..loading = false;
   c.progress.finish();
   return PreviewTab(

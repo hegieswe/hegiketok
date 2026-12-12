@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/features/cron/cron_models.dart';
 import 'package:nexus_term/src/features/cron/cron_service.dart';
 
 void main() {
@@ -13,7 +16,7 @@ PATH=/usr/bin:/bin
 # 30 4 * * * /usr/bin/disabled.sh
 @reboot /opt/startup.sh
 ''';
-      final snap = parseCron(out);
+      final snap = parseCron(utf8.encode(out));
       expect(snap.error, isNull);
       expect(snap.lines, hasLength(7)); // env + komentar dipertahankan
       expect(snap.jobs, hasLength(4));
@@ -30,16 +33,60 @@ PATH=/usr/bin:/bin
       expect(snap.jobs.any((j) => j.schedule == '@reboot'), isTrue);
     });
 
-    test('tidak ada crontab → kosong tanpa error', () {
-      final snap = parseCron('no crontab for nexus\n');
-      expect(snap.jobs, isEmpty);
-      expect(snap.lines, isEmpty);
+    test('pesan kesalahan di dalam isinya hanyalah isi', () {
+      const out = '# skip user if no crontab for them\n'
+          '0 1 * * * /usr/bin/backup 2>&1 | grep -v "permission denied"\n'
+          '0 2 * * * x || echo "command not found, not allowed"\n';
+      final snap = parseCron(utf8.encode(out));
       expect(snap.error, isNull);
+      expect(snap.jobs.where((j) => j.enabled), hasLength(2));
+      expect(utf8.decode(snap.raw), out);
+    });
+  });
+
+  group('readCronResult', () {
+    CronSnapshot read(int status, String err, [String out = '']) =>
+        readCronResult(status: status, stdout: utf8.encode(out), stderr: err);
+
+    test('tidak ada crontab → kosong tanpa error', () {
+      for (final err in [
+        'no crontab for nexus\n',
+        'crontab: no crontab for nexus\n',
+        "crontab: can't open 'nexus': No such file or directory\n",
+      ]) {
+        final snap = read(1, err);
+        expect(snap.jobs, isEmpty, reason: err);
+        expect(snap.raw, isEmpty, reason: err);
+        expect(snap.error, isNull, reason: err);
+      }
     });
 
-    test('akses ditolak → error', () {
-      final snap = parseCron('crontab: you are not allowed to use this program\n');
-      expect(snap.error, isNotNull);
+    test('status 0: pesan di stderr tidak dibaca', () {
+      final snap = read(0, 'no crontab for x\n', '0 1 * * * a\n');
+      expect(snap.error, isNull);
+      expect(snap.jobs, hasLength(1));
+    });
+
+    test('akses ditolak, cron tidak ada', () {
+      expect(read(1, 'You (x) are not allowed to use this program').error,
+          contains('ditolak'));
+      expect(read(1, 'crontab: must be suid to work properly').error,
+          contains('ditolak'));
+      expect(read(127, 'sh: crontab: not found').error,
+          contains('tidak tersedia'));
+    });
+
+    test('kegagalan yang tidak dikenal adalah kesalahan, bukan kosong', () {
+      for (final err in [
+        '',
+        'user x has no fcrontab',
+        "crontab: can't change directory to '/var/spool/cron/crontabs': "
+            'No such file or directory',
+        "crontab: can't open '/var/spool/cron/x': No such file or directory",
+      ]) {
+        expect(read(1, err).error, isNotNull, reason: err);
+      }
+      expect(read(1, 'no crontab for x', '0 1 * * * a\n').error, isNotNull);
     });
   });
 
