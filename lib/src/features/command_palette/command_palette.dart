@@ -137,6 +137,14 @@ class _Entry {
   final PaletteCommand? command;
   final _Cluster? cluster;
 
+  /// Tetap sama saat daftarnya disusun ulang. Server termasuk: konteks yang
+  /// kini menunjuk ke server lain bukan lagi pilihan yang sama.
+  Object get id => host != null
+      ? ('host', host!.id)
+      : cluster != null
+      ? ('cluster', cluster!.ctx.key, cluster!.ctx.cluster.server)
+      : command!;
+
   String get section => host != null
       ? 'HOST'
       : command != null
@@ -168,7 +176,18 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   final _scroll = ScrollController();
 
   String _q = '';
-  int _selected = 0;
+
+  /// [_Entry.id] baris yang dipilih; null = baris pertama, yang lalu dicatat
+  /// di sini. Bukan posisinya: daftar cluster bisa datang atau berubah selagi
+  /// palet terbuka, dan Enter harus menjalankan yang tadi disorot. Bila
+  /// barisnya hilang, tidak ada yang terpilih sampai pengguna memilih lagi.
+  Object? _pick;
+
+  /// Posisi [_pick] pada build terakhir; -1 = tidak ada yang terpilih.
+  int _selected = -1;
+
+  /// [_pick] pada build terakhir.
+  Object? _shownPick;
 
   @override
   void initState() {
@@ -195,7 +214,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     setState(() {
       _loadClusters = true;
       _q = q;
-      _selected = 0;
+      _pick = null;
     });
     if (ref.read(kubeconfigProvider).hasError) unawaited(_retry());
   }
@@ -243,9 +262,10 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     ];
   }
 
-  /// Cluster ditaruh PALING BAWAH: mereka bisa datang belakangan, dan baris
-  /// yang sudah tampil (juga pilihan saat itu) tidak boleh bergeser di bawah
-  /// kursor atau tombol Enter.
+  /// Cluster ditaruh di bawah host dan aksi: mereka bisa datang belakangan,
+  /// dan baris-baris itu tidak boleh bergeser di bawah kursor. Hanya perintah
+  /// milik cluster ([PaletteCommand.forCluster]) yang ada di bawahnya dan bisa
+  /// terdorong turun; pilihannya ikut barisnya (lihat [_pick]).
   List<_Entry> _entries(List<SshHost> hosts, List<_Cluster> clusters) {
     final q = _q.trim();
     Iterable<_Entry> commands({required bool forCluster}) => [
@@ -290,12 +310,20 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
     }
   }
 
-  /// Geser pilihan (melingkar) lalu gulir agar baris terpilih terlihat.
-  void _move(int delta, int count) {
-    if (count == 0) return;
-    setState(() => _selected = (_selected + delta) % count);
+  /// Geser pilihan (melingkar); tanpa pilihan, mulai dari ujung daftar.
+  void _move(int delta, List<_Entry> entries) {
+    if (entries.isEmpty) return;
+    final next = _selected < 0
+        ? (delta > 0 ? 0 : entries.length - 1)
+        : (_selected + delta) % entries.length;
+    setState(() => _pick = entries[next].id);
+    _reveal();
+  }
+
+  /// Gulir agar baris terpilih terlihat, setelah build berikutnya.
+  void _reveal() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      if (!mounted || !_scroll.hasClients || _selected < 0) return;
       // Baris dibangun malas, jadi posisinya dihitung, bukan dicari.
       final top = _selected == 0
           ? 0.0
@@ -341,7 +369,13 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
         : ref.watch(kubeconfigProvider);
     final entries = _entries(hosts, _clusters(kube?.value));
     final count = entries.length;
-    final selected = count == 0 ? -1 : _selected.clamp(0, count - 1);
+    if (count > 0) _pick ??= entries.first.id;
+    final selected = entries.indexWhere((e) => e.id == _pick);
+    // Barisnya terdorong oleh perubahan daftar: jangan sampai yang dijalankan
+    // Enter tidak terlihat. (Pilihan pengguna sendiri sudah terlihat.)
+    if (selected != _selected && _pick == _shownPick) _reveal();
+    _selected = selected;
+    _shownPick = _pick;
     final scale = math.max(1.0, MediaQuery.textScalerOf(context).scale(1));
     _extents = [for (var i = 0; i < count; i++) _extentOf(entries, i, scale)];
     final listHeight = _extents.fold(_listPadding * 2, (a, b) => a + b);
@@ -370,19 +404,19 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
             child: CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-                    _move(1, count),
+                    _move(1, entries),
                 const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-                    _move(-1, count),
+                    _move(-1, entries),
                 const SingleActivator(
                   LogicalKeyboardKey.keyN,
                   control: true,
                 ): () =>
-                    _move(1, count),
+                    _move(1, entries),
                 const SingleActivator(
                   LogicalKeyboardKey.keyP,
                   control: true,
                 ): () =>
-                    _move(-1, count),
+                    _move(-1, entries),
               },
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -460,9 +494,12 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
               ),
               onChanged: (v) => setState(() {
                 _q = v;
-                _selected = 0;
+                _pick = null;
                 if (_scroll.hasClients) _scroll.jumpTo(0);
               }),
+              // Bawaan melepas fokus; Enter yang tidak menjalankan apa-apa tidak
+              // boleh mematikan tombol panah.
+              onEditingComplete: () {},
               onSubmitted: (_) => onSubmit(),
             ),
           ),
@@ -594,7 +631,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
         // onHover (bukan onEnter): pilihan hanya ikut bila mouse BENAR-BENAR
         // digerakkan, tidak saat daftar bergulir di bawah kursor yang diam.
         onHover: (_) {
-          if (_selected != index) setState(() => _selected = index);
+          if (_selected != index) setState(() => _pick = entry.id);
         },
         cursor: disabled
             ? SystemMouseCursors.forbidden
@@ -658,12 +695,16 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
                           ),
                         )
                       else if (subtitle != null)
-                        Text(
-                          subtitle,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: AppTheme.textMuted,
-                            fontSize: 11.5,
+                        Tooltip(
+                          // Alasan nonaktif harus bisa dibaca utuh.
+                          message: command?.disabledReason ?? '',
+                          child: Text(
+                            subtitle,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: AppTheme.textMuted,
+                              fontSize: 11.5,
+                            ),
                           ),
                         ),
                       if (cluster?.stale ?? false)

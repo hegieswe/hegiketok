@@ -1220,6 +1220,15 @@ void main() {
           await shoot(tester, '$base-$what-$theme');
         }
 
+        // Juga di dock terendah: pita tidak boleh menutupi terminalnya.
+        Future<void> snapLow(String what) async {
+          await snap(what);
+          final before = tab.dock.height;
+          tab.dock.height = 160;
+          await snap('$what-low');
+          tab.dock.height = before;
+        }
+
         await pumpApp(tester,
             theme: theme,
             settle: false,
@@ -1264,7 +1273,7 @@ void main() {
                 tester.element(find.byType(WorkspaceScreen)))
             .read(globalReadOnlyProvider.notifier);
         await tester.runAsync(() => readOnly.set(true));
-        await snap('locked');
+        await snapLow('locked');
         if (!prod) {
           await pressChord(tester, LogicalKeyboardKey.keyK);
           await pumpReal(tester, 20);
@@ -1279,7 +1288,11 @@ void main() {
           ..out('\r\n')
           ..report('changed')
           ..out('~ % ');
-        await snap('changed');
+        await snapLow('changed');
+        await tester.runAsync(() => readOnly.set(true));
+        await snapLow('locked-changed');
+        await tester.runAsync(() => readOnly.set(false));
+        await pumpReal(tester, 3);
         lab.kubectl.deleteSync();
         lab.beforePty = () => throw StateError('contoh');
         await tester.tap(find.byKey(const Key('kube.kubectl.new')));
@@ -1290,7 +1303,7 @@ void main() {
         await pumpUntil(
             tester, () => find.text('Buka lagi').evaluate().isNotEmpty,
             reason: 'gagal');
-        await snap('failed');
+        await snapLow('failed');
         lab.beforePty = null;
         await tester.tap(find.byKey(const Key('kube.kubectl.new')));
         if (prod) {
@@ -1299,7 +1312,10 @@ void main() {
         }
         await pumpUntil(tester, () => lab.ptys.length == 2, reason: 'shell 2');
         lab.ptys.last.prompt('~ % ');
-        await snap('missing');
+        await snapLow('missing');
+        await tester.runAsync(() => readOnly.set(true));
+        await snapLow('locked-missing');
+        await tester.runAsync(() => readOnly.set(false));
         // Server lain di kubeconfig: terminal lama tidak berlaku lagi.
         await tester.runAsync(() async {
           lab.writeConfig({
@@ -1307,7 +1323,7 @@ void main() {
           }, namespace: 'team-a');
           unawaited(tab.session.connectTo(await lab.context(name)));
         });
-        await snap('stale');
+        await snapLow('stale');
         await tester.pumpWidget(const SizedBox());
         await pumpUntil(
             tester,

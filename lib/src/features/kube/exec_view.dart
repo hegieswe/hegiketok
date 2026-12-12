@@ -402,6 +402,8 @@ class DockBand extends StatelessWidget {
     this.action,
     this.top = false,
     this.maxLines = 3,
+    this.maxHeight = double.infinity,
+    this.others = const [],
   });
 
   final IconData icon;
@@ -414,12 +416,41 @@ class DockBand extends StatelessWidget {
   final bool top;
   final int maxLines;
 
+  /// Teksnya dipotong supaya pita muat di sini, paling sedikit satu baris;
+  /// utuhnya ada di tooltip.
+  final double maxHeight;
+
+  /// Keterangan lain yang sedang tidak punya pita sendiri: "+1 lagi", isinya
+  /// di tooltip.
+  final List<String> others;
+
+  static const _padding = 5.0;
+
+  int _lines(BuildContext context, TextStyle style) {
+    if (maxHeight.isInfinite) return maxLines;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: ' ',
+        style: DefaultTextStyle.of(context).style.merge(style),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    final line = painter.preferredLineHeight;
+    painter.dispose();
+    return ((maxHeight - _padding * 2 - 1) / line).floor().clamp(1, maxLines);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final style = TextStyle(color: AppTheme.textPrimary, fontSize: 12);
     final line = BorderSide(color: color.withValues(alpha: 0.35));
     return Container(
       constraints: const BoxConstraints(minHeight: 34),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      padding: const EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: _padding,
+      ),
       decoration: BoxDecoration(
         color: Color.alphaBlend(color.withValues(alpha: 0.10), AppTheme.surface),
         border: top ? Border(top: line) : Border(bottom: line),
@@ -442,12 +473,23 @@ class DockBand extends StatelessWidget {
                     TextSpan(text: text),
                   ],
                 ),
-                maxLines: maxLines,
+                maxLines: _lines(context, style),
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: AppTheme.textPrimary, fontSize: 12),
+                style: style,
               ),
             ),
           ),
+          if (others.isNotEmpty) ...[
+            const SizedBox(width: 10),
+            Tooltip(
+              message: others.join('\n\n'),
+              child: Text(
+                '+${others.length} lagi',
+                key: const Key('kube.band.more'),
+                style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
+              ),
+            ),
+          ],
           if (action != null) ...[const SizedBox(width: 10), action!],
         ],
       ),
