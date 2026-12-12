@@ -5,9 +5,16 @@ import '../models/ssh_credentials.dart';
 /// Host key server ditolak (oleh pengguna, atau karena tak ada yang bisa
 /// menyetujuinya). [changed] true bila key berbeda dari yang pernah dipercaya.
 class HostKeyRejectedException implements Exception {
-  const HostKeyRejectedException(this.hostPort, {this.changed = false});
+  const HostKeyRejectedException(
+    this.hostPort, {
+    this.changed = false,
+    this.unattended = false,
+  });
   final String hostPort;
   final bool changed;
+
+  /// Ditolak tanpa bertanya, karena koneksinya dimulai otomatis.
+  final bool unattended;
   @override
   String toString() => 'Host key $hostPort ditolak';
 }
@@ -71,6 +78,19 @@ class SshFailure {
 /// ketik langsung terlihat.
 SshFailure describeSshError(Object error, {SshCredentials? credentials}) {
   if (error is HostKeyRejectedException) {
+    if (error.unattended) {
+      return SshFailure(
+        SshFailureKind.hostKey,
+        error.changed
+            ? 'Host key ${error.hostPort} BERUBAH; sambung ulang otomatis '
+                'dihentikan.'
+            : 'Host key ${error.hostPort} belum pernah disetujui; sambung '
+                'ulang otomatis dihentikan.',
+        hint: '${error.changed ? 'Bisa jadi server dipasang ulang, atau ada '
+                'pihak lain di tengah. ' : ''}'
+            'Tekan "Sambungkan ulang" untuk memeriksa sidik jarinya.',
+      );
+    }
     return error.changed
         ? SshFailure(
             SshFailureKind.hostKey,

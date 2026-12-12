@@ -22,6 +22,7 @@ import 'package:flutter/foundation.dart';
 
 import '../session/link_state.dart';
 import '../ssh/connection_progress.dart';
+import '../ssh/ssh_attempt.dart';
 import '../ssh/ssh_connector.dart';
 import '../ssh/ssh_errors.dart';
 import 'cluster_settings.dart';
@@ -34,7 +35,10 @@ import 'resource_store.dart';
 import 'shell_env.dart';
 
 /// Membuka koneksi SSH ke host tersimpan [hostId] (dipakai sebagai bastion).
-typedef OpenSsh = Future<SshConnection> Function(String hostId);
+/// [attempt] wajib diteruskan ke `connectSsh`: batas waktu, pembatalan, dan
+/// larangan dialog untuk percobaan otomatis.
+typedef OpenSsh =
+    Future<SshConnection> Function(String hostId, SshAttempt attempt);
 
 /// (host, port) dari isian "alamat API server lewat bastion": `host:port`,
 /// `host` (port [defaultPort]), `[ipv6]:port`, IPv6 polos, atau URL
@@ -150,6 +154,8 @@ class ClusterSession extends ChangeNotifier {
     Future<void> Function(SshConnection conn)? pingTunnel,
     this.tunnelPingInterval = const Duration(seconds: 30),
     this.tunnelPingTimeout = const Duration(seconds: 40),
+    this.unattendedSshLimit = kUnattendedSshLimit,
+    this.sshPhaseLimit = kSshPhaseLimit,
   }) : _context = context,
        _settings = settings,
        _environment = environment ?? loginShellEnvironment,
@@ -201,6 +207,11 @@ class ClusterSession extends ChangeNotifier {
   final Duration tunnelPingInterval;
   final Duration tunnelPingTimeout;
 
+  /// Batas seluruh percobaan SSH otomatis, dan batas tiap tahap jaringan pada
+  /// percobaan yang dimulai pengguna (lihat [SshAttempt]).
+  final Duration unattendedSshLimit;
+  final Duration sshPhaseLimit;
+
   /// Progres koneksi (langkah-langkah untuk `HandshakeStepper`).
   final ConnectionProgress progress = ConnectionProgress();
 
@@ -210,6 +221,7 @@ class ClusterSession extends ChangeNotifier {
   /// Sumber daya percobaan connect yang sedang berjalan (belum berlaku).
   KubeClient? _pendingClient;
   SshConnection? _pendingSsh;
+  SshAttempt? _sshAttempt;
   KubeDiscovery? _discovery;
   KubeVersion? _version;
   List<String> _namespaces = const [];
@@ -243,6 +255,10 @@ class ClusterSession extends ChangeNotifier {
 
   KubeFailure? get failure => _failure;
   bool get connecting => _connecting != null;
+
+  /// Sedang mencoba menyambung sendiri; pengguna boleh menggantikannya lewat
+  /// [reconnect].
+  bool get autoConnecting => _connecting != null && _auto;
   bool get connected => progress.finished && _failure == null && !_disposed;
   bool get disposed => _disposed;
 
@@ -498,9 +514,19 @@ class ClusterSession extends ChangeNotifier {
         tunnel = await run(stepTunnel(hostLabel?.call(hostId) ?? hostId), () async {
           final target = _bastionTarget();
           final SshConnection conn;
+          final ssh = _sshAttempt = _auto
+              ? SshAttempt.unattended(total: unattendedSshLimit)
+              : SshAttempt.interactive(phase: sshPhaseLimit);
           try {
-            conn = await openSsh(hostId);
+            conn = await ssh.guard(
+              () => openSsh(hostId, ssh),
+              late: (c) => c.close(),
+              network: false,
+            );
+            ssh.finish();
           } catch (e) {
+            ssh.finish();
+            check();
             if (e is KubeFailure) rethrow;
             final f = describeSshError(e);
             throw _StepFailed(
@@ -695,6 +721,8 @@ class ClusterSession extends ChangeNotifier {
   }
 
   void _closePending() {
+    _sshAttempt?.cancel();
+    _sshAttempt = null;
     _pendingClient?.close();
     _pendingClient = null;
     _pendingSsh?.close();

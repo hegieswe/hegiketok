@@ -115,10 +115,14 @@ class _StepRow extends StatelessWidget {
 
 /// Pembungkus terpusat: layar "menyambungkan…" berbranding + stepper.
 class HandshakeLoading extends StatelessWidget {
-  const HandshakeLoading({super.key, required this.progress, this.title});
+  const HandshakeLoading(
+      {super.key, required this.progress, this.title, this.action});
 
   final ConnectionProgress progress;
   final String? title;
+
+  /// Tombol di bawah langkah-langkahnya (opsional).
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -162,6 +166,7 @@ class HandshakeLoading extends StatelessWidget {
             ),
             const SizedBox(height: 18),
             HandshakeStepper(progress: progress),
+            if (action != null) ...[const SizedBox(height: 18), action!],
           ],
         ),
       ),

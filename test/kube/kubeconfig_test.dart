@@ -420,6 +420,41 @@ contexts:
       expect(r.problems.map((p) => p.message).join(), contains('"c"'));
     });
 
+    test('berkas rusak di antaranya menghentikan pencarian: pengguna bernama '
+        'sama dari berkas sesudahnya tidak dipakai', () async {
+      const broken = 'users:\n- name: admin\n  user: {token: A\n';
+      final b = write('b', cluster('b', 'https://b:6443') + ctx('b', 'b', 'admin'));
+      final c = write('c', user('admin', 'tok-c'));
+      for (final content in [broken, 'bukan kubeconfig']) {
+        final a = write('a', content);
+        for (final order in [[a, b, c], [b, a, c]]) {
+          final r = await load(order);
+          expect(r.contexts, isEmpty, reason: '$order');
+          final p = r.problems.singleWhere((p) => p.path == b).message;
+          expect(p, allOf(contains('"admin"'), contains(a)));
+          expect(p, isNot(contains('token')));
+        }
+        // Sesudah entri yang dicari ketemu, berkas rusak tidak berpengaruh.
+        expect((await load([b, c, a])).contexts.single.user.token, 'tok-c');
+      }
+    });
+
+    test('berkas tak terbaca menghentikan pencarian; yang tidak ada atau '
+        'kosong tidak', () async {
+      final b = write('b', cluster('b', 'https://b:6443') + ctx('b', 'b', 'admin'));
+      final c = write('c', user('admin', 'tok-c'));
+      final folder = (Directory('${dir.path}/a')..createSync()).path;
+      final r = await load([folder, b, c]);
+      expect(r.contexts, isEmpty);
+      expect(r.problems.singleWhere((p) => p.path == b).message, contains(folder));
+
+      final empty = write('kosong', '# belum ada isi\n');
+      for (final harmless in ['${dir.path}/tidak-ada', empty]) {
+        final ok = await load([harmless, b, c]);
+        expect(ok.contexts.single.user.token, 'tok-c', reason: harmless);
+      }
+    });
+
     test('berkas tambahan dari pengaturan tidak ikut, dua arah', () async {
       final a = write('a', ctx('c', 'k', 'u') + user('u', 'tok-a'));
       final extra = write('x', cluster('k', 'https://x:6443') + ctx('d', 'k', 'u'));

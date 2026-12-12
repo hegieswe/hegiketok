@@ -5,6 +5,7 @@ import 'package:dartssh2/dartssh2.dart';
 import '../models/ssh_credentials.dart';
 import 'connection_progress.dart';
 import 'known_hosts.dart';
+import 'ssh_attempt.dart';
 import 'ssh_errors.dart';
 
 /// Hasil koneksi SSH: klien yang terautentikasi ke host target plus seluruh
@@ -39,14 +40,20 @@ class SshConnection {
 ///
 /// Setiap tahap (TCP/tunnel + autentikasi tiap hop) dilaporkan ke [progress]
 /// sehingga UI bisa menampilkan "handshake stepper".
+///
+/// [attempt] (opsional) membatasi waktu dan memungkinkan pembatalan; tanpanya
+/// hanya TCP hop pertama yang dibatasi.
 Future<SshConnection> connectSsh(
   SshCredentials credentials, {
   ConnectionProgress? progress,
   KnownHostsStore? knownHosts,
   HostKeyVerifier? verifyHostKey,
+  SshAttempt? attempt,
 }) async {
   final store = knownHosts ?? defaultKnownHosts;
-  final verifier = verifyHostKey ?? globalHostKeyVerifier;
+  final unattended = attempt?.unattended ?? false;
+  final verifier =
+      unattended ? null : (verifyHostKey ?? globalHostKeyVerifier);
   final chain = <SSHClient>[];
   try {
     final hops = <SshCredentials>[...credentials.jumpHosts, credentials];
@@ -68,15 +75,17 @@ Future<SshConnection> connectSsh(
       );
       final SSHSocket socket;
       try {
-        if (previous == null) {
-          socket = await SSHSocket.connect(
-            hop.host,
-            hop.port,
-            timeout: const Duration(seconds: 10),
-          );
-        } else {
-          socket = await previous.forwardLocal(hop.host, hop.port);
-        }
+        final via = previous;
+        Future<SSHSocket> open() => via == null
+            ? SSHSocket.connect(
+                hop.host,
+                hop.port,
+                timeout: const Duration(seconds: 10),
+              )
+            : via.forwardLocal(hop.host, hop.port);
+        socket = attempt == null
+            ? await open()
+            : await attempt.guard(open, late: (s) => s.destroy());
       } catch (e) {
         if (transport != null) progress!.fail(transport, _short(e));
         rethrow;
@@ -122,14 +131,16 @@ Future<SshConnection> connectSsh(
               rejectedHostKey = status;
               return false;
             }
-            final accepted = await verifier(HostKeyPrompt(
-              host: hop.host,
-              port: hop.port,
-              type: type,
-              fingerprint: fingerprint,
-              status: status,
-              previousFingerprint: known?.fingerprint,
-            ));
+            Future<bool> ask() => verifier(HostKeyPrompt(
+                  host: hop.host,
+                  port: hop.port,
+                  type: type,
+                  fingerprint: fingerprint,
+                  status: status,
+                  previousFingerprint: known?.fingerprint,
+                ));
+            final accepted =
+                attempt == null ? await ask() : await attempt.asking(ask);
             if (accepted) {
               await store.trust(KnownHost(
                 hostPort: hostPort,
@@ -143,17 +154,23 @@ Future<SshConnection> connectSsh(
           },
         );
         pending = client;
-        await client.authenticated;
+        attempt == null
+            ? await client.authenticated
+            : await attempt.guard(() => client.authenticated);
         chain.add(client);
         previous = client;
       } catch (e) {
         // Klien yang gagal login belum masuk rantai → tutup di sini.
         pending?.close();
+        // `close()` hanya menutup sisi kirim; lawan yang diam tidak pernah
+        // menutup sisinya.
+        if (attempt != null) socket.destroy();
         final Object error = rejectedHostKey == null
             ? e
             : HostKeyRejectedException(
                 '${hop.host}:${hop.port}',
                 changed: rejectedHostKey == HostKeyStatus.changed,
+                unattended: unattended,
               );
         if (auth != null) {
           progress!
@@ -167,11 +184,13 @@ Future<SshConnection> connectSsh(
       }
     }
 
+    attempt?.check();
     progress?.finish();
     return SshConnection(chain.last, chain);
   } catch (e) {
     for (final c in chain.reversed) {
       c.close();
+      if (attempt != null) c.socket.destroy();
     }
     rethrow;
   }

@@ -769,6 +769,18 @@ class _ClusterViewState extends State<ClusterView> {
         title: s.lost == null
             ? 'Menyambungkan ke ${s.context.name}…'
             : 'Menyambungkan ulang ke ${s.context.name}…',
+        action: s.autoConnecting
+            ? OutlinedButton.icon(
+                key: const Key('kube.reconnectNow'),
+                onPressed: _reconnect,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.textPrimary,
+                  side: BorderSide(color: AppTheme.border),
+                ),
+                icon: const Icon(Icons.refresh_rounded, size: 15),
+                label: const Text('Sambungkan ulang'),
+              )
+            : null,
       );
     }
     if (_nav.isEmpty && _discovery != null) {

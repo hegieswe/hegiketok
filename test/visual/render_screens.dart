@@ -942,7 +942,8 @@ void main() {
       refreshContext: (_) async => throw KubeFailure(KubeFailureKind.other,
           'Konteks "acme-onprem" tidak ada lagi di kubeconfig config.',
           hint: 'Buka cluster lain dari daftar, atau pulihkan konteks itu.'),
-      openSsh: (_) async {
+      openSsh: (_, attempt) async {
+        if (attempt.unattended) await Completer<void>().future; // bastion diam
         final socket = SilentSocket();
         sockets.add(socket);
         final client = SSHClient(socket, username: 'tes');
@@ -977,6 +978,11 @@ void main() {
     await pumpUntil(tester, () => session.lost != null, reason: 'putus');
     await pumpReal(tester, 3);
     await shoot(tester, 'kube-reconnect-lost-$theme');
+
+    await tester.pump(const Duration(seconds: 3));
+    await pumpUntil(tester, () => session.autoConnecting, reason: 'otomatis');
+    await pumpReal(tester, 3);
+    await shoot(tester, 'kube-reconnect-auto-$theme');
     await closeCluster(tester, api);
   });
 
@@ -1016,7 +1022,7 @@ void main() {
     final session = ClusterSession(
       ctx,
       ClusterSettings(contextKey: ctx.key),
-      openSsh: (_) => throw StateError('tanpa SSH'),
+      openSsh: (_, _) => throw StateError('tanpa SSH'),
       environment: () async => const {},
     );
     await pumpApp(tester,

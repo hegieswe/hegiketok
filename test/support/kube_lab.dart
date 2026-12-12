@@ -376,7 +376,7 @@ ClusterSession labSession([String path = labAdminConfig]) {
     ClusterSession(
       ctx,
       ClusterSettings(contextKey: ctx.key),
-      openSsh: (_) => throw StateError('tes ini tidak memakai SSH'),
+      openSsh: (_, _) => throw StateError('tes ini tidak memakai SSH'),
       environment: () async => const {},
       dialer: (_, _) => _onlyTo(ctx, directDialer()),
     ),
@@ -410,7 +410,7 @@ ClusterSession labBastionSession({String? tlsServerName}) {
       environment: () async => const {},
       dialer: (_, _) =>
           (host, port) => throw StateError('harus lewat bastion'),
-      openSsh: (_) => connectSsh(
+      openSsh: (_, attempt) => connectSsh(
         SshCredentials(
           host: labSshHost,
           port: labSshPort,
@@ -420,6 +420,7 @@ ClusterSession labBastionSession({String? tlsServerName}) {
         knownHosts: KnownHostsStore(directory: known),
         verifyHostKey: (p) async =>
             p.host == labSshHost && p.port == labSshPort,
+        attempt: attempt,
       ),
     ),
   );
