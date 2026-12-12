@@ -87,12 +87,16 @@ void main() {
 
   /// Ketik [lines] di shell interaktif; keluaran stdout dan stderr-nya.
   /// [states] terisi keadaan yang dilihat app, berurutan. Lewat [pty] (selalu
-  /// untuk fish dan di container), tiap baris menunggu shell-nya diam.
+  /// untuk fish dan di container), tiap baris menunggu shell-nya diam. Dengan
+  /// [args], shell yang sama tanpa penjaga, sebagai pembanding. [before]
+  /// dipanggil selagi prompt terbuka, sebelum baris itu diketik.
   final states = <ShellState>[];
   Future<String> type(
     ShellLaunch l,
     List<String> lines, {
     bool pty = false,
+    List<String>? args,
+    void Function(String line)? before,
   }) async {
     states.clear();
     void onState() => states.add(l.state.value);
@@ -101,7 +105,7 @@ void main() {
     final tty = pty || name == 'fish' || _image != null;
     final exe = _image == null ? l.executable : _find(name)!;
     final command =
-        'stty cols 400; exec ${[exe, ...l.args].map(_sh).join(' ')}';
+        'stty cols 400; exec ${[exe, ...args ?? l.args].map(_sh).join(' ')}';
     final argv = _image != null
         ? [
             'docker', 'run', '--rm', '-i', '--network', 'none', //
@@ -111,7 +115,7 @@ void main() {
           ]
         : tty
         ? ['/usr/bin/script', '-q', '/dev/null', '/bin/sh', '-c', command]
-        : [exe, ...l.args];
+        : [exe, ...args ?? l.args];
     final p = await Process.start(
       argv.first,
       argv.sublist(1),
@@ -156,6 +160,7 @@ void main() {
           }
           if (ended) return;
           quiet.reset();
+          before?.call(line);
           p.stdin.write('$line\r');
           await p.stdin.flush();
         }
@@ -354,7 +359,31 @@ void main() {
           expect(out, contains('rc Anda mengubah konteks'));
           expect(states, steady(1));
           expect(File(overlay).readAsStringSync(), text);
+          expect(FileStat.statSync(overlay).mode & 0x1ff, 0x180, reason: bad);
         }
+      });
+
+      test('C1: berkas konteks diganti tautan: tujuannya tidak ditulis', () async {
+        final other = File('$home/milik-pengguna')..writeAsStringSync('asli');
+        rc(rcFile, "rm '../over \"lay'\nln -s '${other.path.split('/').last}' x\n"
+            "ln -s 'rumah saya/milik-pengguna' '../over \"lay'\n");
+        await type(await launch(exe!), ['true']);
+        expect(states, steady(1));
+        expect(other.readAsStringSync(), 'asli');
+        expect(File(overlay).readAsStringSync(), text);
+      });
+
+      test('alias lain yang memilih cluster diberitahukan', () async {
+        rc(
+          rcFile,
+          alias('kprod', 'kubectl --context prod') + alias('kg', 'kubectl get'),
+        );
+        final out = await type(await launch(exe!), ['true']);
+        expect(
+          out.replaceAll('\r', ''),
+          contains(RegExp(r'bukan yang di judul terminal ini: kprod$', multiLine: true)),
+        );
+        expect(states, steady(1));
       });
 
       test('I1: setelah exec atau di shell lain tidak pernah dijamin', () async {
@@ -447,6 +476,23 @@ void main() {
         ]);
         expect(states.last, ShellState.changed);
         expect(out, contains('berubah dan tidak bisa dipastikan'));
+      });
+
+      test('I3: berubah selagi prompt terbuka: changed sebelum keluaran', () async {
+        final out = await type(
+          await launch(exe!),
+          ['true', 'echo KELU""ARAN'],
+          pty: true,
+          before: (line) {
+            if (line.startsWith('echo')) {
+              File(overlay).writeAsStringSync('current-context: prod\n');
+            }
+          },
+        );
+        expect(out, contains('KELUARAN'));
+        expect(out.indexOf(';changed;'), isNonNegative);
+        expect(out.indexOf(';changed;'), lessThan(out.indexOf('KELUARAN')));
+        expect(states.last, ShellState.changed);
       });
 
       test('M4: variabel helm dari rc dibuang, dari perintah: changed', () async {
@@ -637,18 +683,122 @@ PROMPT_COMMAND="hook;"
         expect(states.first, ShellState.guaranteed);
     });
 
-    test('hook yang dipasang belakangan: tidak pernah diam-diam', () async {
-      final out = await type(await launch('/bin/bash'), [
+    test('hook yang diketik di belakang penjaga: tidak pernah dijamin', () async {
+      await type(await launch('/bin/bash'), [
         r'PROMPT_COMMAND="${PROMPT_COMMAND}; export KUBECONFIG=/telat"',
         show,
-      ]);
-      // bash 3.2: dikembalikan sebelum perintah. PS0 (4.4+): diberitahukan.
+        'true',
+      ], pty: true);
+      // Tidak dikembalikan: perintah berikutnya memakai berkas yang lain. Di
+      // bash 3.2 keadaannya sudah "berjalan" sejak hook itu, lalu "berubah".
+      expect(states.last, ShellState.changed);
       expect(
-        states.last == ShellState.changed || out.contains(shown(ours)),
-        isTrue,
-        reason: out,
+        states.where((s) => s == ShellState.guaranteed).length,
+        lessThanOrEqualTo(2),
       );
     });
+
+    // Pola umum "preexec" untuk bash: trap DEBUG yang baru bersiap di akhir
+    // PROMPT_COMMAND, dan lepas pada perintah pertama sesudahnya.
+    const hooks = r'''
+_lepas() {
+  if [[ -n "${_siap-}" ]]; then _siap=; echo "PRE<$1|$2|$3>"; fi
+}
+_pasang() { _siap=1; }
+_awal() { echo "AWAL=$?"; }
+''';
+    const arm = r'''trap '_lepas "$BASH_COMMAND" "$?" "$_"' DEBUG''';
+    for (final (name, setup) in [
+      ('trap di rc', "$arm\nPROMPT_COMMAND=\$'_awal\\n_pasang'\n"),
+      (
+        'dipasang dari PROMPT_COMMAND',
+        "_muat() { $arm; PROMPT_COMMAND=\$'_awal\\n_pasang'; _pasang; }\n"
+            "PROMPT_COMMAND=\$'trap - DEBUG\\n_muat'\n",
+      ),
+      (
+        'trap lama diganti dari PROMPT_COMMAND',
+        "trap 'echo LAMA' DEBUG\n"
+            "_muat() { PROMPT_COMMAND=\$'_awal\\n_pasang'; _pasang; }\n"
+            "PROMPT_COMMAND=\$'_t=\"\$(trap -p DEBUG)\"\\n${arm.replaceAll("'", r"\'")}\\n_muat'\n",
+      ),
+      ('daftar (bash 5.1+)', '$arm\nPROMPT_COMMAND=(_awal _pasang)\n'),
+      ('set -T', "$arm\nset -T\nPROMPT_COMMAND=\$'_awal\\n_pasang'\n"),
+    ]) {
+      test(
+        'preexec pengguna seperti di bash biasa: $name',
+        skip: name.startsWith('daftar') && _image == null ? 'bash 5' : null,
+        () async {
+          rc('.bashrc', '$hooks$setup');
+          const lines = [
+            'echo satu',
+            '',
+            '(exit 7)',
+            'false',
+            'echo dua | cat',
+            'mkdir -p abc',
+            r'cd $_ && pwd',
+            r'echo "T=[$(trap -p INT)${_t-}]"',
+          ];
+          final l = await launch('/bin/bash');
+          List<String> seen(String out) => [
+            for (final m in RegExp(
+              r'(PRE<[^>]*>|AWAL=\d+|T=\[.*\]|^/.*abc)\r?$',
+              multiLine: true,
+            ).allMatches(out))
+              if (!m[0]!.contains(r'$(')) m[1]!,
+          ];
+          final plain = seen(
+            await type(l, lines, pty: true, args: ['--rcfile', '$home/.bashrc', '-i']),
+          );
+          Directory('$home/abc').deleteSync();
+          final out = await type(l, lines, pty: true);
+          expect(
+            plain.where((s) => s.startsWith('PRE<echo satu')),
+            hasLength(1),
+          );
+          expect(seen(out), plain);
+          expect(out, isNot(contains(RegExp('PRE<[^>]*hegiketok'))));
+          expect(states.take(4), steady(1));
+          expect(states, isNot(contains(ShellState.changed)));
+        },
+      );
+    }
+
+    test('hook ditambahkan belakangan, dan trap yang diketik', () async {
+      rc('.bashrc', '$hooks${arm}\n');
+      final l = await launch('/bin/bash');
+      final out = await type(l, [
+        r'PROMPT_COMMAND="${PROMPT_COMMAND-}; _pasang"',
+        'true',
+        'echo tiga',
+        "trap 'echo DIKETIK' DEBUG",
+        'true',
+        'trap - DEBUG',
+        'echo empat',
+        'PROMPT_COMMAND=_awal',
+        'true',
+      ], pty: true);
+      expect('PRE<echo tiga|'.allMatches(out), hasLength(1));
+      expect(out, contains('DIKETIK'));
+      expect(out.substring(out.lastIndexOf('empat')), isNot(contains('DIKETIK')));
+      expect(out, contains('AWAL=0'));
+      expect(states.last, isNot(ShellState.changed));
+    });
+
+    for (final opts in ['set -eu', 'set -e -o pipefail', 'set -E -T -u']) {
+      test('$opts di rc: shell tetap hidup', () async {
+        rc('.bashrc', '$opts\n');
+        final out = await type(await launch('/bin/bash'), [
+          'true',
+          '! true', // status 1 tanpa menutup shell `set -e`
+          'echo HI""DUP',
+          show,
+        ], pty: true);
+        expect(out, contains('HIDUP'));
+        expect(out, contains(shown(ours)));
+        expect(states, steady(4));
+      });
+    }
 
     test('trap DEBUG, PS0, dan \$_ pengguna tetap bekerja', () async {
       final plain = await type(await launch('/bin/bash'), [
@@ -716,6 +866,65 @@ if then
     });
   });
 
+  group('fish', skip: _find('fish') == null ? 'fish tidak terpasang' : null, () {
+    const names = [
+      'KUBERNETES_MASTER', 'KUBECTL_COMMAND', 'HELM_KUBECONTEXT', //
+      'HELM_KUBEAPISERVER', 'HELM_KUBETOKEN', 'HELM_KUBEASUSER',
+      'HELM_KUBEASGROUPS', 'HELM_KUBECAFILE', 'HELM_KUBETLS_SERVER_NAME',
+      'HELM_KUBEINSECURE_SKIP_TLS_VERIFY', 'HELM_NAMESPACE',
+    ];
+    // Yang diterima proses anak, bukan yang dilihat fish.
+    const child =
+        r'printenv | string match -r "^(?:HELM|KUBE).*=univ.*" | string replace -r "^" "ANAK "; '
+        'echo SELE""SAI';
+
+    test('M6: variabel universal tidak sampai ke kubectl dan helm', () async {
+      rc('.config/fish/config.fish', [
+        for (final n in names) 'set -Ux $n univ-$n',
+        '',
+      ].join('\n'));
+      final out = await type(await launch('/bin/fish'), [
+        child,
+        'set -U | string match -r "^HELM_NAMESPACE univ.*"; set -U | count',
+      ]);
+      expect(out, contains('SELESAI'));
+      expect(out, isNot(contains(RegExp('ANAK [HK]'))));
+      expect(
+        RegExp(r'HELM_NAMESPACE univ-HELM_NAMESPACE').hasMatch(out),
+        isTrue,
+        reason: 'milik pengguna tidak dihapus: $out',
+      );
+      expect(states, steady(2));
+    });
+
+    test('M6: universal dari sesi lain sesudah prompt pertama', () async {
+      final out = await type(await launch('/bin/fish'), [
+        [for (final n in names) "fish -c 'set -Ux $n univ-$n'"].join('; '),
+        child,
+        child,
+      ]);
+      expect('SELESAI\r'.allMatches(out), hasLength(2));
+      expect(out, isNot(contains(RegExp('ANAK [HK]'))));
+      expect(states, steady(3));
+    });
+
+    test('M6: penutupnya dihapus atau tidak diekspor: changed', () async {
+      for (final cmd in [
+        'set -e -g HELM_NAMESPACE',
+        "set -gu HELM_NAMESPACE ''",
+      ]) {
+        rc('.config/fish/config.fish', 'set -Ux HELM_NAMESPACE univ\n');
+        final out = await type(await launch('/bin/fish'), [cmd, child]);
+        expect(out, contains('ANAK HELM_NAMESPACE=univ'), reason: cmd);
+        expect(states, [
+          ShellState.guaranteed,
+          ShellState.running,
+          ShellState.changed,
+        ], reason: cmd);
+      }
+    });
+  });
+
   // Kerangka sungguhan, hanya di container (lihat kepala berkas ini).
   group('kerangka', skip: _image == null ? 'hanya di container' : null, () {
     test('bash 5: PROMPT_COMMAND berupa daftar', () async {
@@ -732,7 +941,9 @@ PROMPT_COMMAND=(a b)
       expect(out, contains('A=7'));
       expect(out, contains(shown(ours)));
       expect(states.take(6), steady(2));
-      expect(out, contains('[0]="_hegiketok_first" [1]="a" [2]="b"'));
+      expect(out, contains(
+        '[1]="a" [2]="b" [3]="export KUBECONFIG=/telat" [4]="if _hegiketok_last',
+      ));
     });
 
     test('oh-my-zsh dengan plugin kubectl', () async {
