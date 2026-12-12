@@ -92,7 +92,7 @@ Opened per host over the same SSH connection:
 - **Server info** dashboard with CPU, memory, and disk alerts.
 - **Docker** containers, **systemd services**, **cron** jobs, and **users**.
 
-### Kubernetes (browsing, read-only for now)
+### Kubernetes
 
 Open a cluster from your kubeconfig in its own tab, next to your SSH sessions.
 See [Kubernetes clusters](#kubernetes-clusters) for access levels and limits.
@@ -112,6 +112,16 @@ See [Kubernetes clusters](#kubernetes-clusters) for access levels and limits.
   Deployment → ReplicaSet → Pod), events, and YAML.
 - **Secret values stay hidden** until you reveal them one by one, and are
   always masked in the YAML view.
+- **Logs** of one pod or of every pod in a workload together, followed live,
+  with filtering (plain text or a regular expression) and search.
+- **Shell** in a container.
+- **Port forwarding** to a pod, a Service, or a workload.
+- **kubectl terminal**: your own shell, with `kubectl` already pointing at the
+  cluster and namespace of the tab.
+- All of these also work through an SSH bastion.
+- **No changes to cluster objects yet**: there is no edit, scale, restart, or
+  delete button. Commands you type in a shell or a kubectl terminal can of
+  course change things.
 
 ### Data and updates
 
@@ -151,10 +161,14 @@ cluster until you open it. Until you have used Kubernetes once, the palette
 does not read your kubeconfig; it only offers *Tampilkan cluster Kubernetes…*
 (show Kubernetes clusters).
 
-**What works today is browsing.** Logs, a shell in a container, port
-forwarding, and any change to the cluster (edit, scale, restart, delete) are
-not available yet. `kubectl` is not required. The old `auth-provider` logins
-are not supported; use an `exec` plugin instead.
+**What works today:** browsing, logs, a shell in a container, port forwarding,
+and a kubectl terminal. **Not available yet:** buttons that change the cluster
+(edit, scale, restart, delete, debug containers), planned next, and after that
+usage history, a relation map, and Helm.
+
+`kubectl` is only needed for the kubectl terminal, and for shells and port
+forwards on servers that do not accept WebSocket connections. The old
+`auth-provider` logins are not supported; use an `exec` plugin instead.
 
 ### Kubeconfig files
 
@@ -179,6 +193,63 @@ the file it is written in.
   *Coba lagi* (try again), *Sambungkan ulang*, or refresh. It cannot ask for
   input, so log in from a terminal first if it needs a password or a code.
 
+### Logs, shell, and port forwarding
+
+These open in a dock at the bottom of the cluster tab and end when the tab is
+closed. Select a row and press `l` for logs, `s` for a shell, or `f` for a port
+forward, or use the buttons in the detail panel. `⌘J` moves between the table
+and the dock.
+
+- **Logs** are shown, not stored. The view keeps the last 5,000 lines (at most
+  32 MB) and follows up to 50 containers at once. For older logs, use your log
+  system. Filters do not support lookaround or backreferences.
+- **Shell**: leave with `exit`. If you only close the tab, the shell and
+  whatever runs in it can stay alive in the container, as with
+  `kubectl exec`. An image without `sh` cannot be opened.
+- **Port forwards** listen on `127.0.0.1` only, so programs on your computer
+  can use them but other computers cannot. Each carries up to 64 connections
+  at a time, TCP only. If a connection breaks midway, the program using it sees
+  a normal end; the reason is shown in the dock. Large transfers through an SSH
+  bastion can be slow (about 1.6 MB per second in our lab).
+- **Older servers**: when the API server, or a proxy in front of it, refuses
+  WebSocket, HegiKetok uses your installed `kubectl` for the shell or the port
+  forward and labels it *lewat kubectl* (via kubectl).
+
+### kubectl terminal
+
+The **Terminal** button opens your login shell (zsh, bash, or fish) on your
+own computer. Your shell startup files still run, and HegiKetok then sets
+`KUBECONFIG` again, so a line such as `export KUBECONFIG=…` in `.zshrc` does not
+send you to another cluster. Your kubeconfig is not changed and no credentials
+are copied.
+
+The line above the terminal tells you what you can rely on:
+
+| Shown | Meaning |
+| --- | --- |
+| *kubectl mengarah ke cluster/namespace* (guaranteed, *dijamin*) | HegiKetok has just checked this prompt. `kubectl` and `helm` commands typed here go to that cluster and namespace |
+| *Tujuan kubectl belum dipastikan* | The shell is still starting, so nothing is promised yet |
+| *Program berjalan* | A command is running. The check is repeated at the next prompt |
+| *Tidak dijamin lagi* | The guarantee is gone for good in this terminal. Open a new one |
+| *Konfigurasi lama* | The tab or the kubeconfig now points elsewhere. Typing is locked; open a new terminal |
+
+The guarantee is lost when you change the kubeconfig, context, or namespace in
+the terminal (`export KUBECONFIG=…`, `kubectl config use-context`), or redefine
+`kubectl`. Some shell setups, such as a `DEBUG` trap in zsh, never get it; the
+terminal then says so or explains why.
+
+It does **not** cover:
+
+- commands that name their own target (`--context`, `--kubeconfig`), your own
+  aliases such as `kprod`, scripts that set `KUBECONFIG`, and a `kubectl` in
+  your `PATH` that is itself a script;
+- another shell, `tmux`, or `ssh` started inside the terminal;
+- a kubeconfig or login that changes while the prompt is open. That is noticed
+  only when the next command starts;
+- one known gap in the bash 3.2 that comes with macOS: if you type `(zsh)`, in
+  parentheses, while another command is still running, the nested shell is not
+  noticed and the line can still say the target is guaranteed.
+
 ### Known limits
 
 - **Server certificates valid for more than 825 days do not work on macOS.**
@@ -197,11 +268,15 @@ the file it is written in.
 Each cluster has an access level, set in its settings. The interface shows
 these names in Indonesian:
 
-| Level | Meaning |
-| --- | --- |
-| Read-only (*Hanya-baca*) | Nothing that changes the cluster is allowed, and no shell |
-| Careful (*Hati-hati*), the default | Changes will ask for confirmation |
-| Production (*Produksi*) | The tab is marked in red, and changes will require typing the name of the object |
+| Level | Logs | Port forward | Shell and kubectl terminal | Changes (planned) |
+| --- | --- | --- | --- | --- |
+| Read-only (*Hanya-baca*) | yes | yes | no | no |
+| Careful (*Hati-hati*), the default | yes | yes | yes | after confirmation |
+| Production (*Produksi*) | yes | after one confirmation | after one confirmation, marked in red | after typing the name |
+
+A button that is not allowed stays visible and says why. If a cluster becomes
+read-only while a shell or kubectl terminal is open, typing into it is locked at
+once; what already runs there goes on. Logs and port forwards stay open.
 
 A cluster whose name or server contains `prod`, `prd`, `production`, or `live`
 as a separate word is suggested as Production until you decide. If a context
@@ -209,10 +284,9 @@ later points to a different server, HegiKetok asks you to review its level
 again. A **global read-only** switch in the title bar applies Read-only to all
 clusters at once.
 
-Because there are no changing actions yet, the levels currently affect what is
-shown, not what you can do. They are in place so that later actions follow the
-level you have already chosen. They are a guard against mistakes, not a
-replacement for Kubernetes permissions (RBAC).
+The levels limit what you can open in HegiKetok. They do not check the commands
+you type in a shell or a kubectl terminal. They are a guard against mistakes,
+not a replacement for Kubernetes permissions (RBAC).
 
 ## Platform support
 
@@ -272,19 +346,19 @@ credentials for a local test container only.
 
 ### Kubernetes lab
 
-The Kubernetes integration tests run against a small local cluster. It needs
-Docker, [k3d](https://k3d.io), and `kubectl`:
+`flutter test` needs no cluster: the Kubernetes tests use a fake API server,
+and the ones that need the lab are reported as skipped. To run those too, start
+a small local cluster. It needs Docker, [k3d](https://k3d.io), and `kubectl`:
 
 ```bash
 ./testlab/lab.sh up          # SSH lab; provides the bastion
 ./testlab/lab.sh k8s-up      # create the cluster and its sample data
 ./testlab/lab.sh k8s-wait    # wait until the sample data is ready (a few minutes)
-flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
+flutter test test/kube/lab_*_test.dart
 ./testlab/lab.sh k8s-down    # remove the cluster
 ```
 
-When the lab is not running, these tests are reported as skipped. If it is
-still starting, they fail and say what is missing; run `k8s-wait` first. They
+Run `k8s-wait` first: while the lab is still starting, these tests fail. They
 only accept the lab's own kubeconfig in `testlab/kube/` and refuse any server
 that is not the local lab, so they never touch your other clusters. To try the
 lab in the app, add `testlab/kube/config` as an extra kubeconfig file. See
@@ -312,6 +386,10 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
   shells. This also means it cannot be distributed through the Mac App Store.
 - Kubeconfig files are only read. Tokens and certificates from them, and
   Secret values from a cluster, are kept in memory and never saved by the app.
+- Log contents, what you type and see in a shell, and forwarded traffic are
+  never written to disk by the app. For the kubectl terminal it writes small
+  temporary files without credentials and removes them afterwards. `kubectl`
+  itself keeps its usual cache in your home folder.
 - Network traffic is limited to the servers and clusters you connect to and
   the update check. The automatic check sends one public request to `api.github.com` at
   most once a day, carries no user data, and can be turned off in Settings.
@@ -332,14 +410,14 @@ lib/
     ├── session/            # terminal session and workspace tab interfaces
     ├── data/               # host/snippet repositories, credentials, encrypted vault
     ├── ssh/                # connector, known hosts, key tools, tmux protocol
-    ├── kube/               # kubeconfig, Kubernetes API client, live resource lists
+    ├── kube/               # kubeconfig, Kubernetes API client, logs, exec, port forwards
     └── features/
         ├── workspace/      # tabs, splits, title bar, keyboard shortcuts
         ├── hosts/          # host list, editor, key tools, ssh config import
         ├── terminal/       # local shell and terminal view
         ├── ssh/            # SSH sessions, port forwarding, tmux control mode
         ├── sftp/           # dual-pane file manager
-        ├── kube/           # cluster list, overview, tables, object details
+        ├── kube/           # cluster list, tables, object details, dock (logs, shell, forwards)
         ├── server_info/ docker/ services/ cron/ users/
         ├── snippets/ command_palette/
         ├── settings/       # themes, backup, known hosts
@@ -362,7 +440,8 @@ The interface is currently in Indonesian.
 
 ## Roadmap
 
-- Kubernetes: logs, container shell, and port forwarding, then guarded changes
+- Kubernetes: guarded changes (YAML edit, scale, restart, delete), then metrics,
+  a relation map, and Helm
 - Run one command across a group of hosts
 - Session recording to a file
 - Dynamic (SOCKS) and remote port forwarding
