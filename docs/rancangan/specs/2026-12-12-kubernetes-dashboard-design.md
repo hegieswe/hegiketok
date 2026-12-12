@@ -198,7 +198,7 @@ didapat dengan klien native.
      port-forward, di server dan jalur (bastion) yang sama. Shell dan
      port-forward ke Pod hanya untuk pod ber-uid yang disetujui.
 3. **Mode hanya-baca global** — satu sakelar di bilah atas yang menonaktifkan
-   semua aksi pengubah di semua cluster.
+   semua aksi pengubah, shell, dan terminal kubectl di semua cluster.
 4. **Diff dan dry-run sebelum menyimpan.** Setiap edit YAML / perubahan
    menampilkan diff terhadap versi yang sedang dilihat, lalu dikirim sebagai
    dry-run server dulu; galat validasi tampil sebelum ada perubahan nyata.
