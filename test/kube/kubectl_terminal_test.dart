@@ -235,6 +235,29 @@ void main() {
     await finish(tester);
   });
 
+  testWidgets('bash lama: Enter yang mendahului prompt menahan jaminannya, '
+      'satu Enter di prompt kosong memulihkannya', (tester) async {
+    await start(tester);
+    final p = await open(tester);
+    p.report('oldprompt');
+    await pumpReal(tester, 5);
+    expect(status(tester), '$promise lab/default');
+    final t = item().shell!.terminal;
+    t.textInput('sleep 1\r');
+    p.report('run');
+    t.textInput('(zsh)\r');
+    p.report('oldprompt');
+    await pumpReal(tester, 5);
+    expect(status(tester), contains('tekan Enter di prompt kosong'));
+    expect(shows(promise), isFalse);
+    expect(item().needsCloseConfirm, isTrue);
+    t.textInput('\r');
+    p.report('oldprompt');
+    await pumpReal(tester, 5);
+    expect(status(tester), '$promise lab/default');
+    await finish(tester);
+  });
+
   testWidgets('namespace yang dipilih di tab', (tester) async {
     await start(tester);
     expect(tab.kubectl.namespace, 'default');

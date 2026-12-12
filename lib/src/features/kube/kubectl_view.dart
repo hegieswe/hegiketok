@@ -234,6 +234,11 @@ class _KubectlViewState extends State<KubectlView> {
           AppTheme.textMuted,
           'Program berjalan · dibuka untuk $target',
         ),
+        ShellState.unconfirmed => (
+          AppTheme.textFaint,
+          'Tujuan belum dipastikan, tekan Enter di prompt kosong · dibuka '
+              'untuk $target',
+        ),
         ShellState.changed => (
           AppTheme.danger,
           'Tidak dijamin lagi · dibuka untuk $target',
