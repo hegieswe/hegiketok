@@ -457,7 +457,7 @@ _hegiketok_arrange() {
 _hegiketok_begin() {
   local n; local -a bad
   if ! _hegiketok_intact; then
-    ( builtin umask 077; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
+    ( builtin umask 077; command rm -f @@OVERLAY@@; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
     _hegiketok_intact || _hegiketok_refuse
     _hegiketok_note @@NRESTORED@@
   fi
@@ -541,18 +541,25 @@ String _zshFile(String name) =>
 /// `.bash_logout` tidak dijalankan.
 ///
 /// Perintah yang mulai berjalan diketahui dari PS0 (bash 4.4+) atau trap
-/// DEBUG yang membungkus milik pengguna. Di `$( )`, bash 3.2 memakai alias
-/// pengguna saat dijalankan: perintah di sana selalu diawali `\`.
+/// DEBUG. Trap DEBUG pengguna selalu dibungkus supaya tidak melihat perintah
+/// kita: banyak kerangka "preexec" bersiap di akhir PROMPT_COMMAND dan
+/// menganggap perintah berikutnya diketik pengguna. Selama PROMPT_COMMAND
+/// berjalan, `trap` adalah fungsi kita, supaya trap yang dipasang di sana
+/// juga dibungkus sebelum perintah kita berikutnya.
+///
+/// Di `$( )`, bash 3.2 memakai alias pengguna saat dijalankan: perintah di
+/// sana selalu diawali `\`.
 const _bash = r'''
 # Dibuat HegiKetok, dihapus saat terminal ditutup.
 _hegiketok_state=start _hegiketok_rc=0 _hegiketok_hooked=0 _hegiketok_seq=0
 _hegiketok_text= _hegiketok_word= _hegiketok_path= _hegiketok_script= _hegiketok_at=0 _hegiketok_trap=
 _hegiketok_version=$(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))
-_hegiketok_tail=_hegiketok_last
-if (( _hegiketok_version < 404 )); then
-  # trap DEBUG tidak terlihat dari dalam fungsi, jadi dipasang di sini.
-  _hegiketok_tail='_hegiketok_last; _hegiketok_trap="$(\builtin trap -p DEBUG)"; _hegiketok_wrap && \builtin trap -- "$_hegiketok_trap" DEBUG; _hegiketok_at=1'
-fi
+_hegiketok_s=0 _hegiketok_a= _hegiketok_user= _hegiketok_dirty=0 _hegiketok_own=0
+# Di tingkat teratas, bukan di fungsi: di dalam fungsi trap DEBUG tidak
+# terlihat dan dikembalikan lagi saat fungsinya selesai. Hook pengguna di
+# antaranya melihat $? dan $_ dari perintah yang diketik.
+_hegiketok_head='_hegiketok_s=$? _hegiketok_a=$_; if _hegiketok_first "$(\builtin trap -p DEBUG)"; then \builtin trap -- "$_hegiketok_trap" DEBUG; fi; _hegiketok_status "$_hegiketok_a"'
+_hegiketok_tail='if _hegiketok_last; then \builtin trap -- "$_hegiketok_trap" DEBUG; fi; _hegiketok_at=1'
 
 # Sifat KUBECONFIG dan KUBERC, mis. "x x".
 _hegiketok_flags() {
@@ -689,15 +696,15 @@ _hegiketok_arrange() {
     local -a keep
     keep=()
     for p in "${PROMPT_COMMAND[@]}"; do
-      case "$p" in _hegiketok_first|_hegiketok_last|'') ;; *) keep+=("$p") ;; esac
+      [[ -z "$p" || "$p" == "$_hegiketok_head" || "$p" == "$_hegiketok_tail" ]] || keep+=("$p")
     done
-    PROMPT_COMMAND=(_hegiketok_first "${keep[@]}" _hegiketok_last)
+    PROMPT_COMMAND=("$_hegiketok_head" "${keep[@]}" "$_hegiketok_tail")
   else
     p="${PROMPT_COMMAND-}"
-    if [[ "$p" != "_hegiketok_first$nl"*"$nl$_hegiketok_tail" ]]; then
+    if [[ "$p" != "$_hegiketok_head$nl"*"$nl$_hegiketok_tail" ]]; then
       p="${p//"$_hegiketok_tail"/:}"
-      p="${p//_hegiketok_first/:}"
-      PROMPT_COMMAND="_hegiketok_first$nl$p$nl$_hegiketok_tail"
+      p="${p//"$_hegiketok_head"/:}"
+      PROMPT_COMMAND="$_hegiketok_head$nl$p$nl$_hegiketok_tail"
     fi
   fi
   # Shell bersarang tidak punya fungsi-fungsi ini.
@@ -719,27 +726,89 @@ _hegiketok_pre() {
 }
 _hegiketok_debug() {
   local s=$?
-  if [[ $_hegiketok_at == 1 && -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_COMMAND" != _hegiketok_first ]]; then
+  if [[ $_hegiketok_at == 1 && -z "${COMP_LINE+x}${READLINE_LINE+x}" ]]; then
     _hegiketok_at=0
-    _hegiketok_pre
+    if (( _hegiketok_version < 404 )); then _hegiketok_pre; fi
   fi
-  return $s
+  _hegiketok_s=$s
+  _hegiketok_status
 }
-# Bungkus trap DEBUG pengguna; $_ dan $? yang dilihatnya tetap.
-_hegiketok_wrap() {
-  [[ "$_hegiketok_trap" == *_hegiketok_debug* ]] && return 1
-  if [[ -z "$_hegiketok_trap" ]]; then
-    _hegiketok_trap='_hegiketok_debug "$_"; : "$_"'
-  else
-    builtin eval "set -- ${_hegiketok_trap#trap -- }"
-    _hegiketok_trap='_hegiketok_debug "$_"; '"$1"
+# Dengan `set -e`, status bukan 0 dari sini akan menutup shell.
+_hegiketok_status() {
+  if [[ $- == *e* ]]; then return 0; fi
+  return $_hegiketok_s
+}
+# Trap DEBUG yang dipasang: milik pengguna, kecuali untuk perintah kita. $_
+# dan $? yang dilihatnya tetap.
+_hegiketok_build() {
+  local nl=$'\n' user="$_hegiketok_user"
+  if [[ -z "$user" ]]; then user=': "$_"'; fi
+  _hegiketok_trap='case "${FUNCNAME-} $BASH_COMMAND" in *_hegiketok_*) ;; *) _hegiketok_debug "$_"; '"$user$nl;; esac"
+  _hegiketok_dirty=1
+}
+# $1: keluaran `trap -p DEBUG` di tingkat teratas. Berhasil bila
+# _hegiketok_trap harus dipasang.
+_hegiketok_adopt() {
+  local IFS=$' \t\n'
+  if [[ "$1" != *_hegiketok_debug* ]]; then
+    _hegiketok_user=
+    if [[ -n "$1" ]]; then
+      builtin eval "set -- ${1#trap -- }" # dikutip oleh bash sendiri
+      _hegiketok_user="$1"
+      _hegiketok_build
+    elif (( _hegiketok_version < 404 )); then
+      _hegiketok_build
+    fi
   fi
+  _hegiketok_stale
+}
+_hegiketok_stale() {
+  if [[ $_hegiketok_dirty == 0 ]]; then return 1; fi
+  _hegiketok_dirty=0
+}
+_hegiketok_show() {
+  local q="'" r="'\\''"
+  if [[ -n "$_hegiketok_user" ]]; then
+    builtin printf '%s\n' "trap -- '${_hegiketok_user//$q/$r}' DEBUG"
+  fi
+}
+# Pengganti `trap` selama PROMPT_COMMAND; selain DEBUG diteruskan.
+_hegiketok_trapped() {
+  local a cmd=-
+  case "${1-}" in
+    ''|-p)
+      if [[ $# -le 1 && -z "${1+x}" || $# == 1 && "${1-}" == -p ]]; then
+        builtin trap
+        _hegiketok_show
+        return
+      fi
+      if [[ "$1" == -p ]]; then
+        shift
+        for a in "$@"; do
+          case "$a" in [Dd][Ee][Bb][Uu][Gg]) _hegiketok_show ;; *) builtin trap -p "$a" ;; esac
+        done
+        return
+      fi ;;
+    -l) builtin trap -l; return ;;
+    --) shift ;;
+  esac
+  if [[ $# -gt 1 ]]; then cmd="$1"; shift; fi
+  for a in "$@"; do
+    case "$a" in
+      [Dd][Ee][Bb][Uu][Gg])
+        _hegiketok_user="$cmd"
+        if [[ "$cmd" == - ]]; then _hegiketok_user=; fi
+        _hegiketok_build
+        builtin trap -- "$_hegiketok_trap" DEBUG ;;
+      *) builtin trap -- "$cmd" "$a" ;;
+    esac
+  done
 }
 _hegiketok_begin() {
   local n bad= list= re='(^|[^[:alnum:]])(kubectl|helm|oc)([^[:alnum:]]|$)'
   local pick='--(context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|[[:space:]]-[ns]'
   if ! _hegiketok_intact; then
-    ( builtin umask 077; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
+    ( builtin umask 077; command rm -f @@OVERLAY@@; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
     _hegiketok_intact || _hegiketok_refuse
     _hegiketok_note @@NRESTORED@@
   fi
@@ -763,28 +832,38 @@ _hegiketok_begin() {
   if [[ $_hegiketok_rc == 1 ]]; then _hegiketok_note @@NRC@@; fi
   _hegiketok_state=ok
 }
+# Keduanya berhasil bila _hegiketok_trap harus dipasang (lihat head dan tail).
 _hegiketok_first() {
-  local s=$?
   _hegiketok_at=0
   _hegiketok_seq=$(( _hegiketok_seq + 5 )) # PS0 melapor dari subshell
   if [[ $_hegiketok_state == ok ]] && ! _hegiketok_ours; then
     _hegiketok_changed @@NCHANGED@@
   fi
-  return $s
+  # Mode posix tidak mengizinkan fungsi bernama `trap`.
+  if [[ $_hegiketok_own == 0 && ":$SHELLOPTS:" != *:posix:* ]] && ! builtin declare -F trap >/dev/null; then
+    _hegiketok_own=1
+    trap() { _hegiketok_trapped "$@"; }
+  fi
+  _hegiketok_adopt "$1"
 }
 _hegiketok_last() {
-  local s=$? IFS=$' \t\n'
+  local IFS=$' \t\n'
+  if [[ $_hegiketok_own == 1 ]]; then
+    _hegiketok_own=0
+    builtin unset -f trap
+  fi
   _hegiketok_enforce
   _hegiketok_arrange
   if [[ $_hegiketok_state == start ]]; then _hegiketok_begin; else _hegiketok_check; fi
   _hegiketok_check_path
   if [[ $_hegiketok_state == ok ]]; then _hegiketok_signal prompt; fi
-  return $s
+  _hegiketok_stale
 }
 _hegiketok_finish() {
   [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ ]] || _hegiketok_rc=1
   _hegiketok_set 2>/dev/null || _hegiketok_refuse
   _hegiketok_arrange
+  _hegiketok_adopt "$1"
 }
 
 if [[ -r /etc/profile ]]; then \. /etc/profile; fi
@@ -800,7 +879,8 @@ if [[ -n "$_hegiketok_profile" ]]; then \. "$_hegiketok_profile"; fi
 if [[ -r "$HOME/.bashrc" ]] && { [[ -z "$_hegiketok_profile" ]] || ! \command grep -Eq '^[^#]*bashrc' "$_hegiketok_profile"; }; then
   \. "$HOME/.bashrc"
 fi
-\_hegiketok_finish
+if \_hegiketok_finish "$(\builtin trap -p DEBUG)"; then \builtin trap -- "$_hegiketok_trap" DEBUG; fi
+\_hegiketok_status '' # $_ kosong, seperti di awal bash biasa
 ''';
 
 // --- fish -------------------------------------------------------------------
@@ -821,7 +901,21 @@ function _hegiketok_ours
     test "$KUBECONFIG" = @@KUBECONFIG@@ -a "$KUBERC" = off; or return 1
     set -qgx KUBECONFIG; and set -qgx KUBERC; or return 1
     for n in @@REDIRECTS@@
-        test -z "$$n"; or return 1
+        if set -qgx $n
+            test -z "$$n"; or return 1
+        else
+            set -qUx $n; and return 1
+        end
+    end
+    return 0
+end
+# fish meneruskan variabel universal ke program lain, juga bila ada variabel
+# global bernama sama yang tidak diekspor. Yang diekspor menutupinya, juga
+# bila universalnya baru disetel nanti atau dari sesi lain. Milik pengguna
+# tidak dihapus; kubectl, helm, dan kubecolor menganggap kosong = tidak ada.
+function _hegiketok_mask
+    for n in @@REDIRECTS@@
+        set -qgx $n; or set -gx $n ''
     end
 end
 function _hegiketok_set
@@ -831,9 +925,8 @@ function _hegiketok_set
     set -gx KUBERC off
     for n in @@REDIRECTS@@
         set -e -g $n
-        # Variabel universal milik pengguna: tutupi, jangan dihapus.
-        set -q $n; and set -gu $n ''
     end
+    _hegiketok_mask
     _hegiketok_ours
 end
 function _hegiketok_note
@@ -912,7 +1005,10 @@ function _hegiketok_check_path
 end
 function _hegiketok_enforce
     test $_hegiketok_state = changed; and return 0
-    _hegiketok_ours; and return 0
+    if _hegiketok_ours
+        _hegiketok_mask
+        return 0
+    end
     if not _hegiketok_set
         _hegiketok_refuse
         return 1
@@ -934,7 +1030,12 @@ function _hegiketok_check
 end
 function _hegiketok_begin
     if not _hegiketok_intact
+        # Berkas baru: yang ada bisa berupa tautan, atau modenya longgar.
+        command rm -f @@OVERLAY@@
+        set -l mask $umask
+        set -g umask 077
         printf '%s\n' @@TEXT@@ > @@OVERLAY@@
+        set -g umask $mask
         if not _hegiketok_intact
             _hegiketok_refuse
             return
@@ -950,6 +1051,10 @@ function _hegiketok_begin
         end
         _hegiketok_note @@NREMOVED@@ $bad
     end
+    # `alias` mencatat perintahnya sebagai --wraps; membaca isi semua fungsi
+    # akan memuat semuanya.
+    set -l others (complete | string match -r -- '^complete \S+ --wraps .*\b(?:kubectl|helm|oc)\b.*' | string match -r -- '.*(?:--(?:context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|\s-[ns]).*' | string split -f 2 ' ')
+    test (count $others) -gt 0; and _hegiketok_note @@NOTHERS@@ $others
     test $_hegiketok_rc = 1; and _hegiketok_note @@NRC@@
     set -g _hegiketok_state ok
 end
