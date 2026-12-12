@@ -477,6 +477,45 @@ void main() {
       expect(ptys.single.input, '$text\n');
       expect(ptys.single.largestWrite, lessThanOrEqualTo(512));
     });
+
+    for (final mode in ['silent', 'dots']) {
+      test('tempelan 100 KB ke program yang ${mode == 'silent' ? 'diam' : ''
+          'mencetak satu titik per baris'}: menunggu per 32 KB', () async {
+        lab.mode = mode;
+        // Yang dihitung jumlah tunggunya, bukan lamanya: tunggu yang sampai
+        // habis adalah timer 50-500 ms yang berbunyi.
+        final waits = <int>[];
+        var counting = false;
+        final text = '\x1b[200~${'baris tiga puluh karakter ini\n' * 3400}'
+            '\x1b[201~';
+        await runZoned(
+          () async {
+            final s = await opened();
+            await _settle(150); // timer ukuran selesai dulu
+            counting = true;
+            s.writeInput(text);
+            await _until(
+              () => ptys.single.input.length == text.length,
+              'semua',
+              30,
+            );
+            counting = false;
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, d, f) =>
+                parent.createTimer(zone, d, () {
+                  final ms = d.inMilliseconds;
+                  if (counting && ms >= 50 && ms <= 500) waits.add(ms);
+                  f();
+                }),
+          ),
+        );
+        expect(ptys.single.input, text);
+        expect(ptys.single.largestWrite, lessThanOrEqualTo(512));
+        // Tetap dijeda, supaya Ctrl+C tidak mengantre di belakang semuanya.
+        expect(waits.length, 3);
+      });
+    }
   });
 
   group('exec: pod yang disetujui', () {
@@ -803,6 +842,7 @@ void main() {
           await _settle(300);
           expect(pty.input.length, n);
           expect(s.inputLocked.value, isTrue);
+          expect(s.inputCut.value, isTrue);
           expect(s.lockReason.value, isNotNull);
           expect(pty.input, isNot(contains('\x1b[201~')));
           if (restore == null) {
@@ -816,7 +856,9 @@ void main() {
           access.refresh();
           await _settle(100);
           expect(pty.input.length, n, reason: 'sisanya tidak menyusul');
-          s.writeInput('k');
+          s
+            ..writeInput('\r')
+            ..writeInput('k');
           await _until(() => pty.input.length > n, 'ketikan baru');
           await _settle(50);
           expect(
@@ -826,6 +868,11 @@ void main() {
           );
           // Berakhir di akhir baris: tidak ada perintah sepotong.
           expect(pty.input.substring(0, n), endsWith('tempelan\n'));
+          s
+            ..writeInput('\x03')
+            ..writeInput('ls\r');
+          await _until(() => pty.input.endsWith('k\x03ls\r'), 'perintah baru');
+          expect(s.inputCut.value, isFalse);
         });
       }
     }
@@ -1021,8 +1068,39 @@ void main() {
       );
       await _settle(50);
       expect((await end(await shell())).reason, contains('App sedang ditutup'));
-      await closing;
-      await opened();
+      expect(await closing, isFalse);
+      lab.mode = '';
+      final next = await opened();
+      // Penutupan yang lama selesai sesudah batasnya; yang baru bukan urusannya.
+      await _until(
+        () => lab.calls.where((c) => c.alive).length == 1,
+        'yang lama berhenti',
+      );
+      await _settle(500);
+      expect(next.ended.value, isNull);
+      expect(next.connected.value, isTrue);
+    });
+
+    test('satu tab, batas waktu lewat: yang dibuka lagi tetap hidup', () async {
+      lab.mode = 'stubborn';
+      use(lab.fallback(cluster, ptys: ptys, grace: const Duration(seconds: 1)));
+      final old = await opened();
+      expect(
+        await KubectlFallback.closeAll(
+          session: cluster,
+          limit: const Duration(milliseconds: 200),
+        ),
+        isFalse,
+      );
+      await end(old);
+      lab.mode = '';
+      final next = await opened();
+      await _until(
+        () => lab.calls.where((c) => c.alive).length == 1,
+        'yang lama berhenti',
+      );
+      await _settle(500);
+      expect(next.ended.value, isNull);
     });
   });
 

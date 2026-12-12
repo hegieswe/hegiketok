@@ -17,6 +17,7 @@ import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/container_picker.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart';
+import 'package:nexus_term/src/features/terminal/session_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
@@ -198,6 +199,7 @@ void main() {
   final confirm = find.byKey(const Key('kube.access.confirm'));
   final dialog = find.byType(AlertDialog);
   final locked = find.byKey(const Key('kube.shell.locked'));
+  final cut = find.byKey(const Key('kube.shell.cut'));
   final ended = find.byKey(const Key('kube.shell.ended'));
   final reopen = find.byKey(const Key('kube.shell.reopen'));
   final endConfirm = find.byKey(const Key('kube.dock.confirmClose'));
@@ -823,6 +825,103 @@ void main() {
     await pumpUntil(tester, () => ch.input == 'a');
     await finish(tester);
   });
+
+  /// Tempelan yang terpotong oleh mode hanya-baca, sudah dibuka lagi.
+  Future<void> cutPaste(WidgetTester tester, FakeChannel ch) async {
+    item().terminal.paste('rm -rf /data/a ' * (64 * 1024));
+    await pumpUntil(tester, () => ch.input.isNotEmpty, reason: 'berjalan');
+    await setReadOnly(tester, true);
+    expect(locked, findsOneWidget);
+    expect(cut, findsNothing, reason: 'satu pita saja');
+    expect(
+      find.descendant(
+        of: locked,
+        matching: find.byKey(const Key('kube.band.more')),
+      ),
+      findsOneWidget,
+    );
+    await setReadOnly(tester, false);
+    expect(locked, findsNothing);
+    expect(cut, findsOneWidget);
+    await pumpReal(tester, 5);
+  }
+
+  testWidgets('tempelan terpotong: pita tetap setelah dibuka lagi, Enter '
+      'ditahan, sampai Ctrl+C atau dilepas', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    final ch = await openShell(tester);
+    expect(cut, findsNothing);
+    await cutPaste(tester, ch);
+    expect(shows('Enter ditahan'), isTrue);
+    expect(shows('Ctrl+C'), isTrue);
+    var n = ch.input.length;
+    await press(tester, LogicalKeyboardKey.enter);
+    await press(tester, LogicalKeyboardKey.numpadEnter);
+    expect(ch.input.length, n);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await pumpUntil(tester, () => ch.input.substring(n) == '\x03');
+    await tester.pump();
+    expect(cut, findsNothing);
+    await press(tester, LogicalKeyboardKey.enter);
+    await pumpUntil(tester, () => ch.input.substring(n) == '\x03\r');
+
+    await cutPaste(tester, ch);
+    n = ch.input.length;
+    // Lewat papan ketik: tombolnya yang memegang fokus, lalu hilang.
+    Focus.of(tester.element(find.text('Izinkan Enter'))).requestFocus();
+    await tester.pump();
+    expect(item().focusNode.hasFocus, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpReal(tester, 5);
+    expect(cut, findsNothing);
+    expect(ch.input.length, n);
+    expect(item().focusNode.hasFocus, isTrue);
+    await press(tester, LogicalKeyboardKey.enter);
+    await pumpUntil(tester, () => ch.input.substring(n) == '\r');
+
+    // Shell yang sudah berakhir tidak menyimpan pitanya.
+    await cutPaste(tester, ch);
+    ch.exit(0);
+    await pumpUntil(tester, () => ended.evaluate().isNotEmpty);
+    await tester.pump();
+    expect(cut, findsNothing);
+    await finish(tester);
+  });
+
+  for (final (w, h) in [(1280.0, 800.0), (800.0, 520.0)]) {
+    testWidgets('tempelan terpotong di dock terendah ($w): terminalnya tetap '
+        'terlihat', (tester) async {
+      await startApi(tester);
+      await pumpTab(
+        tester,
+        width: w,
+        height: h,
+        prefs: level('production'),
+      );
+      await detail(tester);
+      await tester.tap(button);
+      await pumpUntil(tester, () => confirm.evaluate().isNotEmpty);
+      await settle(tester);
+      await tester.tap(confirm);
+      final ch = await opened(tester);
+      dock.height = 1;
+      await tester.pump();
+      final view = find.byType(TerminalView);
+      final state = tester.state(view);
+      await cutPaste(tester, ch);
+      expect(
+        tester.getSize(find.byType(SessionView)).height,
+        greaterThanOrEqualTo(48),
+      );
+      expect(tester.state(view), same(state), reason: 'tidak dibuat ulang');
+      expect(shows('Enter ditahan'), isTrue);
+      expect(tester.takeException(), isNull);
+      await finish(tester);
+    });
+  }
 
   testWidgets('menjadi Produksi saat terbuka: merah tanpa pertanyaan, masukan '
       'tetap terbuka; turun lagi, merahnya hilang', (tester) async {

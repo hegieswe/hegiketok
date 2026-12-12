@@ -56,6 +56,7 @@ if ($verb eq 'exec') {
   print STDERR "Warning: RAHASIA-server\r\n";
   $ENV{PATH} = "$root/container";
   $ENV{FLOOD} = '1' if $mode =~ /flood/;
+  $ENV{QUIET} = $1 if $mode =~ /(silent|dots)/;
   my $rc = system('/bin/sh', '-c', $script);
   $rc = $rc == -1 ? 1 : $rc >> 8;
   # Dari kubectl sendiri, supaya menjedanya benar-benar menghentikannya.
@@ -233,6 +234,8 @@ extension FakeKubectlLab on KubectlLab {
         r'if [ -n "$FLOOD" ]; then exit 0; fi'
         '\n'
         r'printf "%s\$ " "siap"; '
+        r'[ "$QUIET" = silent ] && exec /bin/cat >/dev/null; '
+        r'[ "$QUIET" = dots ] && while read -r l; do printf .; done; '
         r'while read -r l; do case "$l" in exit*) ${l};; *) echo "<$l>";; '
         'esac; done\n',
       );
@@ -243,7 +246,8 @@ extension FakeKubectlLab on KubectlLab {
     uid = 'uid-1';
   }
 
-  /// Gabungan dari: fail, hang, garbage, stubborn, child, flood, lost.
+  /// Gabungan dari: fail, hang, garbage, stubborn, child, flood, lost, silent
+  /// (shell-nya tidak mencetak apa pun), dots (satu titik per baris).
   set mode(String m) => _file('mode').writeAsStringSync(m);
   set uid(String v) => _file('uid').writeAsStringSync(v);
   void failWith(String message, [int code = 1]) {

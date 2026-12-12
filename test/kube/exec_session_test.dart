@@ -13,6 +13,7 @@ import 'package:nexus_term/src/kube/kube_credentials.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/protection.dart';
+import 'package:xterm/xterm.dart';
 
 import '../support/fake_kube_api.dart';
 
@@ -684,6 +685,28 @@ void main() {
       await _until(() => ch.inputBytes == 512 * 1024, 'semua');
     });
 
+    test('dijeda di antara tiap potong, juga yang berakhir di akhir baris',
+        () async {
+      var waits = 0;
+      await runZoned(
+        () async {
+          final (s, ch) = await open();
+          final text = 'baris tiga puluh karakter ini\n' * 11000;
+          s.terminal.paste(text);
+          await _until(() => ch.inputBytes == text.length, 'semua');
+          expect(ch.inputs.length, greaterThan(10));
+          expect(waits, ch.inputs.length - 1);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, d, f) =>
+              parent.createTimer(zone, d, () {
+                if (d == const Duration(milliseconds: 50)) waits++;
+                f();
+              }),
+        ),
+      );
+    });
+
     test('proses yang menggemakan menerima 1 MB', () async {
       final (s, ch) = await open();
       var echoed = 0;
@@ -874,6 +897,188 @@ void main() {
         expect(confirms, 0);
       },
     );
+  });
+
+  group('tempelan terpotong', () {
+    /// Tempelan yang sebagiannya sudah sampai, lalu dikunci dan dibuka lagi.
+    Future<(ExecSession, FakeChannel, int)> cut({
+      bool bracketed = false,
+      bool unlock = true,
+    }) async {
+      final (s, ch) = await open();
+      if (bracketed) {
+        ch.out('\x1b[?2004h');
+        await _until(() => s.terminal.bracketedPasteMode, 'mode');
+      }
+      s.terminal.paste('rm -rf /data/a ' * (128 * 1024));
+      await _until(() => ch.inputs.isNotEmpty, 'potongan pertama');
+      readOnly = true;
+      access.refresh();
+      expect(s.queuedInputBytes, 0);
+      expect(s.inputCut.value, isTrue);
+      if (unlock) {
+        readOnly = false;
+        access.refresh();
+      }
+      await _settle(150);
+      return (s, ch, ch.inputBytes);
+    }
+
+    String since(FakeChannel ch, int n) => ch.input.substring(n);
+
+    for (final bracketed in [false, true]) {
+      final end = bracketed ? '\x1b[201~' : '';
+      final what = bracketed ? 'berkurung' : 'biasa';
+
+      test('$what: yang menjalankan ditahan dan tidak menyusul; baris tetap '
+          'bisa disunting; Ctrl+C melepasnya', () async {
+        final (s, ch, n) = await cut(bracketed: bracketed);
+        expect(s.inputLocked.value, isFalse);
+        expect(s.inputCut.value, isTrue);
+        final tapped = <String>[];
+        s.onUserInput = tapped.add;
+        s.terminal.keyInput(TerminalKey.enter);
+        for (final c in ['j', 'm', 'o', 'd', 'x']) {
+          s.terminal.charInput(c.codeUnitAt(0), ctrl: true);
+        }
+        s.terminal
+          ..textInput('\n')
+          ..textInput('\x1b\r')
+          ..paste('ls\n')
+          ..paste('a\rb');
+        s
+          ..writeInput('\r')
+          ..writeInput('ls\n');
+        expect(s.queuedInputBytes, 0, reason: 'tidak diantrekan');
+        await _settle();
+        // Juga tidak ada yang dikirim atas kemauan app.
+        expect(since(ch, n), '');
+        expect(tapped, isEmpty);
+
+        s.terminal
+          ..textInput('k')
+          ..keyInput(TerminalKey.backspace)
+          ..keyInput(TerminalKey.arrowLeft)
+          ..charInput('u'.codeUnitAt(0), ctrl: true)
+          ..paste('lanjut');
+        final kept = bracketed ? '\x1b[200~lanjut\x1b[201~' : 'lanjut';
+        final edits = '${end}k\x7f\x1b[D\x15$kept';
+        await _until(() => since(ch, n) == edits, 'suntingan');
+        expect(s.inputCut.value, isTrue);
+
+        s.terminal
+          ..charInput('c'.codeUnitAt(0), ctrl: true)
+          ..textInput('ls')
+          ..keyInput(TerminalKey.enter);
+        expect(s.inputCut.value, isFalse);
+        await _until(() => since(ch, n) == '$edits\x03ls\r', 'perintah baru');
+        expect(s.inputCut.value, isFalse);
+        // Sudah selesai: penguncian berikutnya tidak memunculkannya lagi.
+        readOnly = true;
+        access.refresh();
+        readOnly = false;
+        access.refresh();
+        expect(s.inputCut.value, isFalse);
+      });
+
+      test('$what: penutupnya mendahului Ctrl+C', () async {
+        final (s, ch, n) = await cut(bracketed: bracketed);
+        s.terminal.textInput('\x03');
+        await _until(() => since(ch, n).endsWith('\x03'), 'ctrl+c');
+        expect(since(ch, n), '$end\x03');
+      });
+
+      test('$what: dilepas pengguna tanpa Ctrl+C', () async {
+        final (s, ch, n) = await cut(bracketed: bracketed);
+        s.allowEnter();
+        expect(s.inputCut.value, isFalse);
+        await _settle();
+        expect(since(ch, n), '', reason: 'melepas tidak mengirim apa pun');
+        s.terminal.textInput('\r');
+        await _until(() => since(ch, n).endsWith('\r'), 'enter');
+        expect(since(ch, n), '$end\r');
+      });
+    }
+
+    test('Ctrl+C yang terbuang oleh penguncian tidak melepas', () async {
+      final (s, ch, n) = await cut();
+      s.writeInput('\x03');
+      expect(s.inputCut.value, isFalse);
+      readOnly = true;
+      access.refresh();
+      readOnly = false;
+      access.refresh();
+      expect(s.inputCut.value, isTrue);
+      s.writeInput('\r');
+      await _settle();
+      expect(since(ch, n), '');
+    });
+
+    test('Ctrl+C selagi terkunci tidak melepas', () async {
+      final (s, ch, n) = await cut(unlock: false);
+      s.writeInput('\x03');
+      readOnly = false;
+      access.refresh();
+      expect(s.inputCut.value, isTrue);
+      s.writeInput('\r');
+      await _settle();
+      expect(since(ch, n), '');
+    });
+
+    test('tempelan yang memuat Ctrl+C bukan Ctrl+C', () async {
+      final (s, _, _) = await cut();
+      s.writeInput('a\x03b');
+      await _settle();
+      expect(s.inputCut.value, isTrue);
+    });
+
+    test('Ctrl+\\ di tengah tempelan: baris di prompt tetap ada', () async {
+      final (s, ch) = await open();
+      s.terminal.paste('x' * (1024 * 1024));
+      await _until(() => ch.inputs.isNotEmpty, 'berjalan');
+      s.terminal.textInput('\x1c');
+      expect(s.inputCut.value, isTrue);
+      s.terminal.textInput('\r');
+      await _until(() => ch.inputs.last.last == 0x1c, 'sinyal');
+      await _settle();
+      expect(ch.input, endsWith('x\x1c'));
+    });
+
+    test('Ctrl+C di tengah tempelan: tidak ada yang ditahan', () async {
+      final (s, ch) = await open();
+      final seen = <bool>[];
+      s.inputCut.addListener(() => seen.add(s.inputCut.value));
+      s.terminal.paste('x' * (1024 * 1024));
+      await _until(() => ch.inputs.isNotEmpty, 'berjalan');
+      s.terminal
+        ..textInput('\x03')
+        ..textInput('\r');
+      await _until(() => ch.input.endsWith('\x03\r'), 'enter');
+      expect(seen, isEmpty);
+    });
+
+    test('tidak ada yang terpotong, atau belum terkirim: tidak ditahan',
+        () async {
+      final (s, ch) = await open();
+      Future<void> relock() async {
+        readOnly = true;
+        access.refresh();
+        readOnly = false;
+        access.refresh();
+        expect(s.inputCut.value, isFalse);
+      }
+
+      await relock();
+      s.terminal.paste('utuh');
+      await _until(() => ch.input == 'utuh', 'utuh');
+      await relock();
+      // Belum sepotong pun diserahkan ke kanal.
+      s.terminal.paste('x' * (1024 * 1024));
+      await relock();
+      s.writeInput('\r');
+      await _until(() => ch.input.endsWith('\r'), 'enter');
+      expect(ch.input, 'utuh\r');
+    });
   });
 
   group('berakhir', () {

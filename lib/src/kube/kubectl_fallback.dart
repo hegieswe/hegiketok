@@ -139,22 +139,20 @@ class KubectlFallback {
     ClusterSession? session,
     Duration limit = const Duration(seconds: 4),
   }) {
-    Future<bool> drain() async {
-      var checked = true;
-      while (true) {
-        final now = [
-          for (final r in _live)
-            if (session == null || identical(r._host.session, session)) r,
-        ];
-        if (now.isEmpty) return checked;
-        await Future.wait([for (final r in now) r._shut()]);
+    var checked = true;
+    Future<void>? next() {
+      final now = [
+        for (final r in _live)
+          if (session == null || identical(r._host.session, session)) r,
+      ];
+      if (now.isEmpty) return null;
+      return Future.wait([for (final r in now) r._shut()]).then((_) {
         checked = checked && now.every((r) => r.childrenChecked);
-      }
+      });
     }
 
-    return session == null
-        ? ExitGate.closing(limit, drain)
-        : drain().timeout(limit, onTimeout: () => false);
+    Future<bool> drain() async => await ExitGate.drain(limit, next) && checked;
+    return session == null ? ExitGate.closing(limit, drain) : drain();
   }
 
   bool _closed = false;

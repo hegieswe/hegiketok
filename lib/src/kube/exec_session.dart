@@ -6,6 +6,8 @@
 // - Masukan dikirim per potong, hanya saat soketnya siap. Di antara potongan
 //   tempelan besar ditunggu gemanya: jaringan dan server menampung puluhan MB
 //   tanpa menahan, sehingga Ctrl+C akan mengantre lama di belakangnya.
+// - Tempelan yang terpotong bisa menyisakan setengah perintah di prompt. App
+//   tidak membatalkannya sendiri; Enter ditahan sampai pengguna memutuskan.
 // - Keluaran digambar sedikit demi sedikit. Bila menumpuk, pembacaan soket
 //   dijeda sehingga prosesnya ikut tertahan.
 // - Shell baru tidak pernah dibuka sendiri: perintahnya bisa jalan dua kali.
@@ -71,6 +73,7 @@ const _resizeGap = Duration(milliseconds: 100);
 /// Batas menunggu server menutup kanal setelah mengirim status akhir.
 const _statusGrace = Duration(seconds: 1);
 
+const _ctrlC = '\x03';
 const _pasteStart = '\x1b[200~';
 const _pasteEnd = '\x1b[201~';
 
@@ -166,6 +169,20 @@ class ExecSession implements TerminalSession {
   /// Alasan terkunci, selalu yang terbaru; null bila tidak terkunci. Berubah
   /// lebih dulu dari [inputLocked].
   ValueListenable<String?> get lockReason => _lockReason;
+
+  final _inputCut = ValueNotifier(false);
+
+  /// Sebuah tempelan terpotong setelah sebagiannya terkirim, dan sisanya di
+  /// prompt belum dibatalkan. Selama true, masukan yang bisa menjalankannya
+  /// ditolak (lihat [_executes]), sampai pengguna menekan Ctrl+C atau
+  /// [allowEnter] dipanggil. Tidak berubah lagi setelah shell berakhir.
+  ValueListenable<bool> get inputCut => _inputCut;
+
+  /// Pengguna memilih melanjutkan tanpa Ctrl+C. Tidak mengirim apa pun.
+  void allowEnter() {
+    _cut = false;
+    _tellCut();
+  }
 
   /// Server atau jalur cluster ini berganti sejak shell ini dibuka.
   bool get routeChanged => _lease?.expired ?? false;
@@ -405,11 +422,28 @@ class ExecSession implements TerminalSession {
 
   final _input = ListQueue<_Input>();
   bool _pumping = false;
-  var _pace = _PastePace();
+  var _pace = _PastePace(every: 0);
 
   /// Tempelan berkurung terpotong di tengah: penutupnya harus dikirim sebelum
   /// masukan berikutnya, agar tidak dianggap bagian dari tempelan itu.
   bool _pasteCut = false;
+
+  /// Yang sudah terkirim dari tempelan terpotong mungkin masih di prompt.
+  bool _cut = false;
+
+  /// Ctrl+C untuk itu masih di antrean. Baru dianggap sampai saat diserahkan
+  /// ke kanal: penguncian bisa membuangnya lebih dulu.
+  bool _cancelling = false;
+
+  void _tellCut() {
+    if (_stopped) return;
+    _inputCut.value = _cut && !_cancelling;
+  }
+
+  /// Masukan yang bisa menjalankan isi prompt: baris baru, Ctrl+O (readline),
+  /// Ctrl+D (shell tanpa penyunting baris menyerahkan barisnya), dan Ctrl+X
+  /// (Ctrl+X Ctrl+E di bash menjalankannya lewat editor).
+  static final _executes = RegExp('[\r\n\x0f\x04\x18]');
 
   /// Byte masukan yang belum diserahkan ke kanal.
   int get queuedInputBytes => _queued;
@@ -433,10 +467,18 @@ class ExecSession implements TerminalSession {
     if (_inputLocked.value || _stopped) return false;
     // Ctrl+C dan Ctrl+\ di tengah tempelan besar: hentikan tempelannya, seperti
     // terminal mengosongkan antreannya saat sinyal itu datang.
-    if ((data == '\x03' || data == '\x1c') &&
+    if ((data == _ctrlC || data == '\x1c') &&
         (_queued > _pieceBytes || (_input.firstOrNull?.sent ?? 0) > 0)) {
       _dropInput();
     }
+    if (data == _ctrlC) {
+      _cancelling = _cut;
+    } else if (_cut && !_cancelling && data.contains(_executes)) {
+      _tellCut();
+      return false; // ditolak, bukan ditunda
+    }
+    _tellCut();
+    if (_stopped) return false; // ditutup oleh pendengarnya
     final bytes = utf8.encode(data);
     _input.add(
       _Input(
@@ -451,7 +493,11 @@ class ExecSession implements TerminalSession {
 
   void _dropInput() {
     final first = _input.firstOrNull;
-    if (first != null && first.bracketed && first.sent > 0) _pasteCut = true;
+    if (first != null && first.sent > 0) {
+      _cut = true;
+      if (first.bracketed) _pasteCut = true;
+    }
+    _cancelling = false;
     _input.clear();
     _queued = 0;
     _pace.cancel();
@@ -471,6 +517,8 @@ class ExecSession implements TerminalSession {
     if (reason != null) _dropInput();
     _lockReason.value = reason;
     if (_disposed) return; // ditutup oleh pendengarnya
+    _tellCut();
+    if (_disposed) return;
     _inputLocked.value = reason != null;
   }
 
@@ -497,6 +545,7 @@ class ExecSession implements TerminalSession {
         } else if (_input.isNotEmpty) {
           channel.send(0, _nextPiece());
           _inputSent = true;
+          _tellCut();
         }
       }
     } finally {
@@ -510,12 +559,15 @@ class ExecSession implements TerminalSession {
       return utf8.encode(_pasteEnd);
     }
     final first = _input.first;
-    if (first.sent == 0) _pace = _PastePace();
+    final viaKubectl = _viaChannel != null;
+    if (first.sent == 0) {
+      // Jedanya menurut banyaknya data, bukan banyaknya potongan.
+      _pace = _PastePace(every: viaKubectl ? _pieceBytes : 0);
+    }
+    if (first.cancels) _cut = _cancelling = false;
     // kubectl: sekecil yang langsung tertulis, supaya sisanya tetap di sini
     // dan ikut terbuang bila aksesnya hilang.
-    final piece = first.next(
-      _viaChannel == null ? _pieceBytes : KubectlExec.maxInput,
-    );
+    final piece = first.next(viaKubectl ? KubectlExec.maxInput : _pieceBytes);
     _pace.sent(piece.length);
     _queued -= piece.length;
     if (first.done) _input.removeFirst();
@@ -780,6 +832,7 @@ class ExecSession implements TerminalSession {
       _connected.dispose();
       _inputLocked.dispose();
       _lockReason.dispose();
+      _inputCut.dispose();
       _viaKubectl.dispose();
       _ended.dispose();
     });
@@ -795,6 +848,9 @@ class _Input {
   /// Diapit penanda tempelan (bracketed paste).
   final bool bracketed;
   int sent = 0;
+
+  /// Tepat satu Ctrl+C.
+  bool get cancels => _bytes.length == 1 && _bytes.single == 3;
 
   bool get done => sent == _bytes.length;
 
@@ -834,7 +890,14 @@ class _Input {
 /// lambat: jedanya bertambah panjang, tetapi tidak pernah berhenti sama
 /// sekali karena keluaran sebagian program memang lebih pendek dari masukan.
 class _PastePace {
+  _PastePace({required this.every});
+
   static const _slack = _pieceBytes ~/ 4;
+
+  /// Baru menunggu setelah sebanyak ini terkirim sejak tunggu terakhir. Tanpa
+  /// ini, potongan kecil masing-masing membayar satu jeda penuh.
+  final int every;
+  int _since = 0;
 
   int _behind = 0;
   bool _echoes = false;
@@ -842,7 +905,10 @@ class _PastePace {
   Completer<void>? _waiting;
   Timer? _timer;
 
-  void sent(int bytes) => _behind += bytes;
+  void sent(int bytes) {
+    _behind += bytes;
+    _since += bytes;
+  }
 
   void echoed(int bytes) {
     _echoes = true;
@@ -856,6 +922,8 @@ class _PastePace {
   }
 
   Future<void> ready() {
+    if (_since < every) return Future.value();
+    _since = 0;
     if (_behind <= _slack) return Future.value();
     final waiting = _waiting = Completer<void>();
     _arm();

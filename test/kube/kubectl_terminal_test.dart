@@ -1101,6 +1101,32 @@ void main() {
     await finish(tester);
   });
 
+  for (final whole in [true, false]) {
+    testWidgets('${whole ? 'app' : 'tab'}: penutupan yang lewat batas waktu '
+        'tidak menutup terminal yang dibuka sesudahnya', (tester) async {
+      await start(tester);
+      final old = await open(tester)
+        ..stubborn = true;
+      bool? done;
+      unawaited(
+        KubectlTerminalItem.closeAll(
+          session: whole ? null : tab.session,
+          limit: const Duration(milliseconds: 200),
+        ).then((v) => done = v),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(done, isFalse);
+      expect(old.dead, isFalse);
+      await tester.tap(button);
+      final next = await running(tester, 2);
+      await pumpUntil(tester, () => old.dead, reason: 'yang lama berhenti');
+      await pumpReal(tester, 30);
+      expect(next.signals, isEmpty);
+      expect(next.dead, isFalse);
+      await finish(tester);
+    });
+  }
+
   // --- Gagal membuka ----------------------------------------------------------
 
   for (final (name, fail, text) in <(String, void Function(), String)>[

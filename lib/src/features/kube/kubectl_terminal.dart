@@ -111,25 +111,22 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
     ClusterSession? session,
     Duration limit = const Duration(seconds: 4),
   }) {
-    Future<bool> drain() async {
-      while (true) {
-        final now = [
-          for (final i in _live)
-            if (session == null || identical(i.session, session)) i,
-        ];
-        if (now.isEmpty) return true;
-        for (final i in now) {
-          if (session == null && i.phase == KubectlPhase.opening) {
-            i._fail(ExitGate.reason);
-          }
+    Future<void>? next() {
+      final now = [
+        for (final i in _live)
+          if (session == null || identical(i.session, session)) i,
+      ];
+      if (now.isEmpty) return null;
+      for (final i in now) {
+        if (session == null && i.phase == KubectlPhase.opening) {
+          i._fail(ExitGate.reason);
         }
-        await Future.wait([for (final i in now) i.close()]);
       }
+      return Future.wait([for (final i in now) i.close()]);
     }
 
-    return session == null
-        ? ExitGate.closing(limit, drain)
-        : drain().timeout(limit, onTimeout: () => false);
+    Future<bool> drain() => ExitGate.drain(limit, next);
+    return session == null ? ExitGate.closing(limit, drain) : drain();
   }
 
   /// Ada terminal [session] yang belum selesai ditutup.
