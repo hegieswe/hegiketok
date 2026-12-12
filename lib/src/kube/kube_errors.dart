@@ -69,6 +69,7 @@ class KubeRequestInfo {
     required this.verb,
     this.group,
     this.resource,
+    this.subresource,
     this.namespace,
     this.name,
   });
@@ -77,6 +78,9 @@ class KubeRequestInfo {
   final String verb;
   final String? group;
   final String? resource;
+
+  /// Mis. `log` atau `exec`: izinnya terpisah dari [resource]-nya.
+  final String? subresource;
   final String? namespace;
   final String? name;
 }
@@ -254,15 +258,24 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
   final d = details is Map ? details : const {};
   final serverMsg = e.serverMessage;
 
-  final resource = _nonEmpty(d['kind'] as String?) ?? req?.resource;
+  final kind = _nonEmpty(d['kind'] as String?) ?? req?.resource;
+  // Hanya untuk 403: yang tidak ditemukan (404) adalah pod-nya.
+  final resource = code == 403 && kind != null && req?.subresource != null
+      ? '$kind/${req!.subresource}'
+      : kind;
   final group = _nonEmpty(d['group'] as String?) ?? _nonEmpty(req?.group);
   final name = _nonEmpty(d['name'] as String?) ?? req?.name;
   final namespace =
       req?.namespace ??
       (serverMsg == null ? null : _inNamespace.firstMatch(serverMsg)?[1]);
-  final verb =
-      req?.verb ??
-      (serverMsg == null ? null : _cannotVerb.firstMatch(serverMsg)?[1]);
+  final serverVerb = serverMsg == null
+      ? null
+      : _cannotVerb.firstMatch(serverMsg)?[1];
+  // Verb untuk exec/port-forward tidak selalu ikut metode HTTP-nya (server
+  // baru juga meminta `create` untuk GET WebSocket): percayai servernya.
+  final verb = req?.subresource == null
+      ? req?.verb ?? serverVerb
+      : serverVerb ?? req?.verb;
 
   // `nodes`/`pods` milik metrics-server adalah izin yang berbeda dari milik
   // grup inti; sebutkan grupnya agar admin menambahkan izin yang benar.

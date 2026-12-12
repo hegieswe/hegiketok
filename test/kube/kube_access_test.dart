@@ -63,6 +63,28 @@ void main() {
   Future<AccessGrant> grant([KubeAction a = KubeAction.shell]) async =>
       (await ask(a))!;
 
+  test('recheck: hanya setelah dipakai, dan mengikuti keadaan terkini',
+      () async {
+    final g = await grant();
+    expect(g.recheck, _denied);
+    g.consume(KubeAction.shell);
+    now = const Duration(minutes: 2); // login ulang boleh lama
+    g.recheck();
+    global = true;
+    expect(g.recheck, _denied);
+    global = false;
+    g.recheck();
+    server = 'https://b.example:6443';
+    expect(g.recheck, _denied);
+
+    server = 'https://a.example:6443';
+    final lease = (await grant()).lease(KubeAction.shell);
+    final issued = lease.issue()..consume(KubeAction.shell);
+    issued.recheck();
+    lease.revoke();
+    expect(issued.recheck, _denied);
+  });
+
   group('request mengikuti tabel 7.2', () {
     for (final a in _interactive) {
       test('Hati-hati: ${a.name} diizinkan tanpa dialog', () async {

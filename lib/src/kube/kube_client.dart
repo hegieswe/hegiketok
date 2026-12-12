@@ -13,10 +13,13 @@ import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'kube_access.dart';
+import 'kube_channel.dart';
 import 'kube_credentials.dart';
 import 'kube_errors.dart';
 import 'kube_transport.dart';
 import 'kubeconfig.dart';
+import 'protection.dart';
 
 /// Satu tipe sumber daya hasil discovery (mis. `apps/v1 deployments`).
 class KubeResourceType {
@@ -197,6 +200,37 @@ Stream<KubeWatchEvent> parseWatchLines(Stream<List<int>> body) => body
     .where((e) => e != null)
     .cast<KubeWatchEvent>();
 
+/// Bagian log yang diminta lewat [KubeClient.openLog].
+class LogQuery {
+  const LogQuery({
+    this.container,
+    this.follow = false,
+    this.tailLines,
+    this.sinceTime,
+    this.previous = false,
+  });
+
+  /// null hanya sah untuk pod dengan satu container.
+  final String? container;
+  final bool follow;
+  final int? tailLines;
+
+  /// Baris sejak waktu ini (inklusif).
+  final DateTime? sinceTime;
+
+  /// Log container sebelum restart terakhir.
+  final bool previous;
+
+  Map<String, String> _toQuery() => {
+    'timestamps': 'true',
+    'container': ?container,
+    if (follow) 'follow': 'true',
+    'tailLines': ?tailLines?.toString(),
+    'sinceTime': ?sinceTime?.toUtc().toIso8601String(),
+    if (previous) 'previous': 'true',
+  };
+}
+
 const _aggregatedAccept =
     'application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,'
     'application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,'
@@ -209,6 +243,7 @@ class KubeClient {
     required this.credentials,
     this.requestTimeout = const Duration(seconds: 30),
     this.watchIdleTimeout = const Duration(seconds: 150),
+    this.channelPingInterval = const Duration(seconds: 30),
   });
 
   final KubeContext context;
@@ -224,6 +259,10 @@ class KubeClient {
   /// API server kira-kira tiap menit, jadi watch sehat tidak pernah diam
   /// selama ini.
   final Duration watchIdleTimeout;
+
+  /// Selang ping kanal exec/port-forward; kanal yang tidak menjawab selama
+  /// selang berikutnya dianggap putus.
+  final Duration channelPingInterval;
 
   /// Batas waktu per group-version saat discovery jalur lama.
   static const groupDiscoveryTimeout = Duration(seconds: 10);
@@ -251,6 +290,16 @@ class KubeClient {
   /// kredensial. Tidak dipanggil lagi setelah [close].
   void Function(KubeFailure? failure)? onOutcome;
   bool _closed = false;
+
+  /// Pemutus tiap log dan kanal yang terbuka atau sedang dibuka. Kanal sudah
+  /// lepas dari HttpClient, jadi menutup transport saja tidak memutusnya.
+  final _streams = <void Function()>{};
+
+  static KubeFailure get _closedFailure => KubeFailure(
+    KubeFailureKind.other,
+    'Sambungan ke cluster ini sudah ditutup.',
+    hint: 'Buka lagi setelah cluster tersambung.',
+  );
 
   /// [KubeFailure] untuk [e], sekaligus melaporkannya ke [onOutcome].
   KubeFailure _fail(Object e) {
@@ -496,11 +545,13 @@ class KubeClient {
     }
   }
 
-  /// Apakah pengguna boleh melakukan [verb] pada [type] (opsional di
-  /// [namespace] / objek [name]) — lewat `SelfSubjectAccessReview`.
+  /// Apakah pengguna boleh melakukan [verb] pada [type] (opsional
+  /// [subresource]-nya, di [namespace] / objek [name]) — lewat
+  /// `SelfSubjectAccessReview`.
   Future<bool> can(
     String verb,
     KubeResourceType type, {
+    String? subresource,
     String? namespace,
     String? name,
   }) async {
@@ -513,6 +564,7 @@ class KubeClient {
           'group': type.group,
           'version': type.version,
           'resource': type.plural,
+          'subresource': ?subresource,
           'namespace': ?namespace,
           'name': ?name,
         },
@@ -758,8 +810,281 @@ class KubeClient {
     return c.stream;
   }
 
+  /// Log pod [pod], selalu dengan stempel waktu di awal tiap baris. Byte
+  /// diteruskan apa adanya: satu potongan bisa memuat banyak baris atau
+  /// terpotong di tengah baris maupun karakter.
+  ///
+  /// Hanya menunggu header yang dibatasi [requestTimeout]. Sesudahnya log
+  /// yang diam bukan kegagalan; koneksi yang mati diam-diam dikenali
+  /// keepalive TCP (lihat `enableKeepAlive`).
+  ///
+  /// Stream selesai saat server mengakhirinya (container berhenti, atau
+  /// tanpa `follow` semua baris sudah terkirim). Kegagalan menjadi satu galat
+  /// [KubeFailure], tanpa isi log, lalu stream selesai. Menjeda langganan
+  /// menahan server; membatalkannya menutup koneksi.
+  Stream<List<int>> openLog(String namespace, String pod, LogQuery q) {
+    final abort = _Abort();
+    late final StreamController<List<int>> c;
+    StreamSubscription<List<int>>? sub;
+    late final void Function() stop;
+
+    void finish([KubeFailure? f]) {
+      _streams.remove(stop);
+      if (c.isClosed) return;
+      if (f != null) c.addError(f);
+      c.close();
+    }
+
+    void cut() {
+      abort.fire();
+      sub?.cancel().ignore();
+    }
+
+    stop = () {
+      cut();
+      finish(_closedFailure);
+    };
+
+    Future<void> open() async {
+      if (_closed) return finish(_closedFailure);
+      _streams.add(stop);
+      final HttpClientResponse res;
+      try {
+        final (r, d) = await _send(
+          'GET',
+          '${_podPath(namespace, pod)}/log',
+          query: q._toQuery(),
+          accept: 'application/json, */*',
+          timeout: requestTimeout,
+          abort: abort,
+        );
+        d.cancel();
+        res = r;
+      } catch (e) {
+        if (!abort.fired) finish(_fail(e));
+        return;
+      }
+      if (abort.fired) {
+        res.listen(null).cancel().ignore();
+        return;
+      }
+      sub = res.listen(
+        c.add,
+        // Tidak dilaporkan ke onOutcome: log putus juga bila kubelet di satu
+        // node mati, sedangkan API-nya sehat.
+        onError: (Object e) => finish(describeKubeError(e, context: context)),
+        onDone: finish,
+        cancelOnError: true,
+      );
+      if (c.isPaused) sub!.pause();
+    }
+
+    c = StreamController(
+      onListen: () => unawaited(open()),
+      onPause: () => sub?.pause(),
+      onResume: () => sub?.resume(),
+      onCancel: () {
+        _streams.remove(stop);
+        cut();
+      },
+    );
+    return c.stream;
+  }
+
+  /// Jalankan [command] di [container] lewat satu WebSocket. Kanal: 0 stdin,
+  /// 1 stdout, 2 stderr (tanpa [tty]), 3 status akhir (JSON `Status`), 4
+  /// ukuran terminal; di `v5` kanal 255 berisi nomor kanal yang ditutup.
+  ///
+  /// [grant] harus izin `shell` untuk [execTarget] yang sama, dan dipakai
+  /// tepat sebelum permintaan dikirim. Melempar [AccessDenied], atau
+  /// [ChannelRejected] untuk kegagalan lain.
+  Future<KubeChannel> openExec({
+    required String namespace,
+    required String pod,
+    required String container,
+    required List<String> command,
+    bool tty = true,
+    bool stdin = true,
+    required AccessGrant grant,
+  }) async {
+    if (command.isEmpty) throw ArgumentError('Perintah kosong.');
+    if (execTarget(namespace, pod, container) != grant.target) {
+      throw _wrongTarget;
+    }
+    return _openChannel(
+      '${_podPath(namespace, pod)}/exec',
+      query: {
+        'container': container,
+        'command': command,
+        if (stdin) 'stdin': 'true',
+        'stdout': 'true',
+        // Dengan tty keduanya satu aliran; sama seperti kubectl.
+        'stderr': '${!tty}',
+        if (tty) 'tty': 'true',
+      },
+      protocols: const ['v5.channel.k8s.io', 'v4.channel.k8s.io'],
+      grant: grant,
+      action: KubeAction.shell,
+    );
+  }
+
+  /// Teruskan satu koneksi TCP ke [port] di [pod]. Kanal: 0 data, 1 galat;
+  /// pesan pertama tiap kanal hanya berisi nomor port (2 byte).
+  ///
+  /// [target] adalah [forwardTarget] yang disetujui pengguna; [pod] boleh
+  /// berbeda bila targetnya service atau workload. Galat seperti [openExec].
+  Future<KubeChannel> openPortForward({
+    required String namespace,
+    required String pod,
+    required int port,
+    required String target,
+    required AccessGrant grant,
+  }) async {
+    RangeError.checkValueInInterval(port, 1, 65535, 'port');
+    final parts = target.split('/');
+    if (target != grant.target ||
+        parts.length != 3 ||
+        parts[0] != kubeSegment(namespace) ||
+        (parts[1] == 'pod' && parts[2] != kubeSegment(pod))) {
+      throw _wrongTarget;
+    }
+    return _openChannel(
+      '${_podPath(namespace, pod)}/portforward',
+      query: {'ports': '$port'},
+      protocols: const ['v4.channel.k8s.io'],
+      grant: grant,
+      action: KubeAction.portForward,
+    );
+  }
+
+  static const _wrongTarget = AccessDenied(
+    'Izin ini untuk tujuan lain. Ulangi dari awal.',
+  );
+
+  static String _podPath(String namespace, String pod) =>
+      '/api/v1/namespaces/${kubeSegment(namespace)}/pods/${kubeSegment(pod)}';
+
+  Future<KubeChannel> _openChannel(
+    String path, {
+    required Map<String, Object> query,
+    required List<String> protocols,
+    required AccessGrant grant,
+    required KubeAction action,
+  }) async {
+    if (_closed) throw ChannelRejected(_closedFailure);
+    // Ditolak sebelum plugin login sempat dijalankan.
+    if (grant.action != action) throw _wrongTarget;
+    final abort = _Abort();
+    final stop = abort.fire;
+    _streams.add(stop);
+    try {
+      // Menunggu login (paling lama [credentialTimeout]) tidak menahan
+      // penutupan klien.
+      return await abort.guard(
+        _upgrade(path, query, protocols, grant, action, abort),
+      );
+    } on AccessDenied {
+      rethrow;
+    } catch (e) {
+      if (abort.fired) throw ChannelRejected(_closedFailure);
+      if (e is KubeApiException && _websocketUnsupported(e)) {
+        throw ChannelRejected(
+          KubeFailure(
+            KubeFailureKind.tooOld,
+            'API server, atau proxy di depannya, tidak melayani WebSocket '
+            '(HTTP ${e.statusCode}).',
+            hint: 'Pakai kubectl, atau periksa proxy di depan API server.',
+            status: e.statusCode,
+          ),
+          websocketUnsupported: true,
+        );
+      }
+      throw ChannelRejected(_fail(e));
+    } finally {
+      _streams.remove(stop);
+    }
+  }
+
+  Future<KubeChannel> _upgrade(
+    String path,
+    Map<String, Object> query,
+    List<String> protocols,
+    AccessGrant grant,
+    KubeAction action,
+    _Abort abort,
+  ) async {
+    final key = newWebSocketKey();
+    final (res, d) = await _send(
+      'GET',
+      path,
+      query: query,
+      // Tanpa `*/*`, port-forward dijawab 406.
+      accept: 'application/json, */*',
+      timeout: requestTimeout,
+      abort: abort,
+      upgrade: {
+        HttpHeaders.connectionHeader: 'Upgrade',
+        HttpHeaders.upgradeHeader: 'websocket',
+        HttpHeaders.cacheControlHeader: 'no-cache',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Protocol': protocols.join(', '),
+      },
+      // Login ulang setelah 401 masih bagian dari pemakaian izin yang sama.
+      beforeSend: (attempt) =>
+          attempt == 0 ? grant.consume(action) : grant.recheck(),
+    );
+    d.cancel();
+    final socket = await res.detachSocket();
+    final protocol = res.headers.value('sec-websocket-protocol');
+    final valid =
+        res.headers.value(HttpHeaders.upgradeHeader)?.toLowerCase() ==
+            'websocket' &&
+        res.headers.value('sec-websocket-accept') == webSocketAccept(key) &&
+        protocols.contains(protocol);
+    if (!valid || abort.fired) {
+      socket.destroy();
+      // Bukan "tidak didukung": perintahnya mungkin sudah berjalan.
+      throw KubeFailure(
+        KubeFailureKind.other,
+        'Balasan WebSocket dari API server ${context.cluster.server.host} '
+        'tidak sesuai protokol.',
+        hint: 'Mungkin ada proxy yang mengubah lalu lintas WebSocket.',
+      );
+    }
+    late final KubeChannel channel;
+    void stop() => channel.terminate(_closedFailure);
+    channel = KubeChannel(
+      socket,
+      protocol: protocol!,
+      pingInterval: channelPingInterval,
+      where: 'API server ${context.cluster.server.host}',
+      onClosed: () => _streams.remove(stop),
+    );
+    _streams.add(stop);
+    return channel;
+  }
+
+  /// Lihat [ChannelRejected.websocketUnsupported]. Sengaja sempit: 400 juga
+  /// dipakai untuk container yang salah, jadi `Status` 400 hanya dihitung
+  /// bila menyebut header upgrade-nya.
+  static bool _websocketUnsupported(KubeApiException e) =>
+      switch (e.statusCode) {
+        >= 200 && < 300 || 405 || 426 => true,
+        400 =>
+          e.status == null ||
+              (e.serverMessage ?? '').toLowerCase().startsWith(
+                'upgrade request required',
+              ),
+        _ => false,
+      };
+
   void close() {
     _closed = true;
+    for (final stop in _streams.toList()) {
+      stop();
+    }
+    _streams.clear();
     transport.close();
   }
 
@@ -807,7 +1132,7 @@ class KubeClient {
     }
   }
 
-  Uri _uri(String path, Map<String, String>? query) {
+  Uri _uri(String path, Map<String, Object>? query) {
     final server = context.cluster.server;
     var base = server.path;
     while (base.endsWith('/')) {
@@ -846,10 +1171,14 @@ class KubeClient {
   /// memutus stream yang sah; dan untuk menghentikan stream, WAJIB
   /// membatalkan langganan respons (`subscription.cancel()` menutup
   /// socket-nya). HttpClient tidak punya batas waktu baca sendiri.
+  ///
+  /// Dengan [upgrade] (header tambahan), yang berhasil hanya 101.
+  /// [beforeSend] dipanggil dengan nomor percobaan tepat sebelum header
+  /// dikirim; bila melempar, tidak ada yang terkirim.
   Future<(HttpClientResponse, _Deadline)> _send(
     String method,
     String path, {
-    Map<String, String>? query,
+    Map<String, Object>? query,
     List<int>? body,
     String accept = 'application/json',
     String contentType = 'application/json',
@@ -857,6 +1186,8 @@ class KubeClient {
     Duration? cap,
     _Abort? abort,
     void Function(_Deadline d)? onDeadline,
+    Map<String, String>? upgrade,
+    void Function(int attempt)? beforeSend,
   }) async {
     final uri = _uri(path, query);
     for (var attempt = 0; ; attempt++) {
@@ -867,10 +1198,22 @@ class KubeClient {
       final d = _Deadline(timeout, cap: cap);
       onDeadline?.call(d);
       abort?.attach(d);
+      // Dibatalkan selagi menunggu kredensial: jangan membuka koneksi.
+      if (d.expired) throw d.error;
       final HttpClientResponse res;
       try {
         res = await d.guard(
-          _attempt(d, method, uri, cred, accept, body, contentType),
+          _attempt(
+            d,
+            method,
+            uri,
+            cred,
+            accept,
+            body,
+            contentType,
+            upgrade,
+            beforeSend == null ? null : () => beforeSend(attempt),
+          ),
         );
       } catch (_) {
         d.cancel();
@@ -894,6 +1237,15 @@ class KubeClient {
         _answered();
       } else if (res.statusCode >= 500) {
         _answered();
+      }
+      if (upgrade != null) {
+        if (res.statusCode == 101) return (res, d);
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          // Isinya bukan galat (bisa apa saja, tanpa akhir): jangan dibaca.
+          d.cancel();
+          res.listen(null).cancel().ignore();
+          throw KubeApiException(res.statusCode);
+        }
       }
       if (res.statusCode < 200 || res.statusCode > 299) {
         final err = await _apiError(res, d, _requestInfo(method, path, query));
@@ -921,6 +1273,8 @@ class KubeClient {
     String accept,
     List<int>? body,
     String contentType,
+    Map<String, String>? upgrade,
+    void Function()? beforeSend,
   ) async {
     final req = await _http.openUrl(method, uri);
     if (!d.attach(req)) throw d.error;
@@ -935,6 +1289,19 @@ class KubeClient {
       req.headers.set(HttpHeaders.contentTypeHeader, contentType);
       req.contentLength = body.length;
       req.add(body);
+    }
+    if (upgrade != null) {
+      // Koneksi bekas upgrade yang gagal tidak boleh dipakai lagi; header
+      // `Connection: close` yang ikut terpasang diganti oleh [upgrade].
+      req.persistentConnection = false;
+      upgrade.forEach(req.headers.set);
+    }
+    try {
+      beforeSend?.call();
+    } catch (_) {
+      req.done.ignore();
+      req.abort();
+      rethrow;
     }
     final res = await req.close();
     if (d.expired) throw d.error;
@@ -993,10 +1360,19 @@ class _Abort {
     if (fired) d._expire();
   }
 
+  final _fired = Completer<void>();
+
   void fire() {
     fired = true;
     _current?._expire();
+    if (!_fired.isCompleted) _fired.complete();
   }
+
+  /// [f], atau galat begitu dibatalkan.
+  Future<T> guard<T>(Future<T> f) => Future.any([
+    f,
+    _fired.future.then((_) => throw TimeoutException('Dibatalkan')),
+  ]);
 }
 
 /// Pembatas sederhana: paling banyak [limit] pemegang giliran sekaligus,
@@ -1169,7 +1545,7 @@ class _Deadline {
 KubeRequestInfo _requestInfo(
   String method,
   String path,
-  Map<String, String>? query,
+  Map<String, Object>? query,
 ) {
   final segs = path.split('/').where((s) => s.isNotEmpty).toList();
   String? group;
@@ -1188,6 +1564,7 @@ KubeRequestInfo _requestInfo(
   }
   final resource = rest.isEmpty ? null : rest[0];
   final name = rest.length >= 2 ? Uri.decodeComponent(rest[1]) : null;
+  final subresource = rest.length == 3 ? rest[2] : null;
   final watch = query?['watch'] == 'true' || query?['watch'] == '1';
   final verb = switch (method) {
     'GET' when watch => 'watch',
@@ -1202,6 +1579,7 @@ KubeRequestInfo _requestInfo(
     verb: verb,
     group: group,
     resource: resource,
+    subresource: subresource,
     namespace: namespace,
     name: name,
   );

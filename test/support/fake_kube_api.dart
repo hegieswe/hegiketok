@@ -13,12 +13,19 @@
 //   path yang di-`forbid`; 410 sekali saat `expireResourceVersion`;
 //   respons LIST terpotong sekali saat `truncateNextList`; `latency`.
 // - `SelfSubjectAccessReview` lewat `accessPolicy`.
+// - `pods/<nama>/log` (`logStreams`), serta `exec` dan `portforward` lewat
+//   WebSocket (`channels`, `onChannel`, kontrol bingkai di [FakeChannel]).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:nexus_term/src/kube/kube_client.dart';
+
+import 'fake_kube_channel.dart';
+
+export 'fake_kube_channel.dart';
 
 class _Event {
   _Event(this.rv, this.type, this.kind, this.object);
@@ -364,6 +371,31 @@ class FakeKubeApi {
   /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
   bool breakAggregatedApis = false;
 
+  /// Setiap permintaan log yang diterima, berurutan.
+  final logStreams = <FakeLogStream>[];
+
+  /// Dipanggil setelah header log terkirim.
+  void Function(FakeLogStream log)? onLog;
+
+  /// Setiap kanal (exec/port-forward) yang dibuka, berurutan.
+  final channels = <FakeChannel>[];
+
+  /// Dipanggil setelah balasan 101 terkirim.
+  void Function(FakeChannel channel)? onChannel;
+
+  /// Subprotokol yang dijawab; bawaannya yang pertama ditawarkan klien. null
+  /// = tanpa header `Sec-WebSocket-Protocol`.
+  String? Function(List<String> offered) chooseProtocol = (o) => o.first;
+
+  /// true: `Sec-WebSocket-Accept` yang dikirim salah.
+  bool wrongAccept = false;
+
+  /// Byte yang ditempel tepat setelah header 101, dalam satu tulisan.
+  List<int> afterUpgrade = const [];
+
+  /// true: permintaan upgrade tidak pernah dijawab.
+  bool stallUpgrades = false;
+
   // --- Status ------------------------------------------------------------
 
   final _types = <KubeResourceType>[];
@@ -385,7 +417,10 @@ class FakeKubeApi {
   /// Koneksi klien yang masih terbuka: koneksi HTTP biasa (termasuk yang
   /// menganggur keep-alive) + watch (socket yang sudah dilepas server).
   int get openConnections =>
-      _server.connectionsInfo().total + _watches.length;
+      _server.connectionsInfo().total +
+      _watches.length +
+      logStreams.where((l) => !l.closed).length +
+      channels.where((c) => !c.closed).length;
 
   /// Jumlah permintaan yang path-nya berawalan [pathPrefix] (tanpa query).
   int requestCount(String pathPrefix) =>
@@ -462,6 +497,12 @@ class FakeKubeApi {
 
   Future<void> close() async {
     await dropWatches();
+    for (final l in logStreams) {
+      l.destroy();
+    }
+    for (final c in channels) {
+      c.destroy();
+    }
     await _server.close(force: true);
   }
 
@@ -541,6 +582,7 @@ class FakeKubeApi {
           req.method == 'POST') {
         return await _accessReview(req);
       }
+      if (await _podStream(req)) return;
       if (await _discovery(req)) return;
       if (req.method == 'GET') return await _get(req);
       await _notFoundResource(res);
@@ -591,6 +633,18 @@ class FakeKubeApi {
   );
 
   Future<void> _forbid(HttpRequest req) {
+    final sub = _podSub.firstMatch(_uriOf(req).path);
+    if (sub != null) {
+      // Seperti API server: subresource hanya ada di pesannya.
+      return _status(
+        req.response,
+        403,
+        'Forbidden',
+        'pods "${sub[2]}" is forbidden: User "fake" cannot get resource '
+            '"pods/${sub[3]}" in API group "" in the namespace "${sub[1]}"',
+        details: {'name': sub[2], 'kind': 'pods'},
+      );
+    }
     final p = _parse(_uriOf(req).path);
     final watch = _isWatch(_uriOf(req));
     final verb = switch (req.method) {
@@ -791,6 +845,78 @@ class FakeKubeApi {
       return true;
     }
     return false;
+  }
+
+  // --- Log, exec, port-forward --------------------------------------------
+
+  static final _podSub = RegExp(
+    r'^/api/v1/namespaces/([^/]+)/pods/([^/]+)/(log|exec|portforward)$',
+  );
+
+  Future<bool> _podStream(HttpRequest req) async {
+    final m = _podSub.firstMatch(_uriOf(req).path);
+    if (m == null || req.method != 'GET') return false;
+    final res = req.response;
+    if (m[3] == 'log') {
+      res
+        ..statusCode = 200
+        ..headers.set(HttpHeaders.contentTypeHeader, 'text/plain')
+        ..headers.chunkedTransferEncoding = true
+        ..persistentConnection = false;
+      final log = FakeLogStream(_uriOf(req), await res.detachSocket());
+      logStreams.add(log);
+      onLog?.call(log);
+      return true;
+    }
+    if (stallUpgrades) {
+      channels.add(
+        FakeChannel(
+          _uriOf(req),
+          const [],
+          await res.detachSocket(writeHeaders: false),
+        ),
+      );
+      return true;
+    }
+    final key = req.headers.value('sec-websocket-key');
+    if (key == null ||
+        req.headers.value(HttpHeaders.upgradeHeader)?.toLowerCase() !=
+            'websocket') {
+      await _status(res, 400, 'BadRequest', 'Upgrade request required');
+      return true;
+    }
+    // Seperti API server asli (teruji di k3s v1.31).
+    if (m[3] == 'portforward' &&
+        !(req.headers.value(HttpHeaders.acceptHeader) ?? '').contains('*/*')) {
+      await _status(res, 406, 'NotAcceptable', 'only the following media '
+          'types are accepted');
+      return true;
+    }
+    final offered = [
+      for (final v in req.headers['sec-websocket-protocol'] ?? const <String>[])
+        ...v.split(',').map((s) => s.trim()),
+    ];
+    final chosen = chooseProtocol(offered);
+    final sock = await res.detachSocket(writeHeaders: false);
+    sock.add(
+      (BytesBuilder()
+            ..add(
+              latin1.encode(
+                'HTTP/1.1 101 Switching Protocols\r\n'
+                'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                'Sec-WebSocket-Accept: '
+                '${fakeWebSocketAccept(wrongAccept ? 'lain' : key)}\r\n'
+                '${chosen == null ? '' : 'Sec-WebSocket-Protocol: $chosen\r\n'}'
+                '\r\n',
+              ),
+            )
+            ..add(afterUpgrade))
+          .takeBytes(),
+    );
+    final c = FakeChannel(_uriOf(req), offered, sock);
+    channels.add(c);
+    onChannel?.call(c);
+    return true;
   }
 
   // --- GET / LIST / WATCH -------------------------------------------------
