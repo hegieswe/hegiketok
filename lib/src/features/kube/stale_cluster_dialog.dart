@@ -27,6 +27,15 @@ Future<bool?> showStaleClusterDialog(
 }) {
   final before = kubeServerLabel(old.cluster.server);
   final after = kubeServerLabel(current.cluster.server);
+  final weaker = [
+    if (isUnencrypted(current.cluster) && !isUnencrypted(old.cluster))
+      'Koneksinya kini tanpa enkripsi (http): token login dan data cluster bisa '
+          'dibaca di jaringan.',
+    if (current.cluster.insecureSkipTlsVerify &&
+        !old.cluster.insecureSkipTlsVerify)
+      'Sertifikat server kini tidak diverifikasi (insecure-skip-tls-verify): '
+          'server palsu tidak akan ketahuan.',
+  ];
   return showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
@@ -57,6 +66,26 @@ Future<bool?> showStaleClusterDialog(
                         'kubeconfig kini menunjuk ke $after.',
               style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
             ),
+            for (final text in weaker) ...[
+              const SizedBox(height: 10),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.warning_amber_rounded,
+                    size: 15,
+                    color: AppTheme.warning,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      text,
+                      style: TextStyle(color: AppTheme.warning, fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 14),
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
