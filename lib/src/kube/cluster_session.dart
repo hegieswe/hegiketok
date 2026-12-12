@@ -180,6 +180,24 @@ class ClusterSession extends ChangeNotifier {
   ClusterSettings _settings;
   final ClusterSettings Function(KubeContext ctx)? _currentSettings;
 
+  /// Server DAN jalur ke sana yang dipakai percobaan connect terakhir: alamat
+  /// privat yang sama lewat bastion lain bisa menunjuk cluster lain. Berasal
+  /// dari [settings], jadi pengaturan yang baru disimpan belum dihitung
+  /// sampai sesi menyambung ulang. Hanya untuk dibandingkan (`==`).
+  Object get routeIdentity {
+    final server = _context.cluster.server;
+    final bastion = _settings.sshHostId ?? '';
+    final via = _settings.activeApiServerViaBastion?.trim() ?? '';
+    final api = via.isEmpty
+        ? (server.host, server.port)
+        : parseHostPort(via) ?? via;
+    return (
+      kubeServerIdentity(server),
+      // Tanpa bastion, alamat lewat bastion tidak dipakai.
+      bastion.isEmpty ? null : (bastion, api),
+    );
+  }
+
   /// Nama bastion (dari id host) untuk label langkah; null → id host.
   final String? Function(String hostId)? hostLabel;
 

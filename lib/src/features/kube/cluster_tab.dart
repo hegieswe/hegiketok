@@ -7,8 +7,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
-import '../../kube/kubeconfig.dart';
-import '../../kube/protection.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import 'cluster_settings_dialog.dart';
@@ -25,17 +23,15 @@ class ClusterTab implements WorkspaceTab {
   final ClusterSession session;
 
   /// Satu-satunya gerbang untuk shell, port-forward, dan terminal kubectl tab
-  /// ini. Tertutup (Hanya-baca) sampai tab pertama kali digambar, karena baru
-  /// saat itu pengaturan bisa dibaca.
+  /// ini. Tertutup untuk SEMUA aksi sampai tab pertama kali digambar, karena
+  /// baru saat itu pengaturan bisa dibaca.
   late final KubeAccess access = KubeAccess(
-    level: () =>
-        _container
-            ?.read(clusterSettingsProvider.notifier)
-            .forContext(session.context)
-            .protection ??
-        ProtectionLevel.readOnly,
+    level: () => _container
+        ?.read(clusterSettingsProvider.notifier)
+        .forContext(session.context)
+        .protection,
     globalReadOnly: () => _container?.read(globalReadOnlyProvider) ?? true,
-    serverIdentity: () => kubeServerIdentity(session.context.cluster.server),
+    routeIdentity: () => session.routeIdentity,
   );
 
   ProviderContainer? _container;
@@ -51,7 +47,11 @@ class ClusterTab implements WorkspaceTab {
       container.listen(clusterSettingsProvider, (_, _) => access.refresh()),
       container.listen(globalReadOnlyProvider, (_, _) => access.refresh()),
     ]);
-    access.refresh();
+    // Dipanggil di tengah build: pendengar di luar tab ini baru boleh diberi
+    // tahu sesudahnya. Microtask, bukan post-frame callback, karena yang
+    // terakhir tidak jalan selama jendela tersembunyi. Keputusannya sendiri
+    // sudah memakai pengaturan ini sejak sekarang.
+    scheduleMicrotask(access.refresh);
   }
 
   void _unbind() {

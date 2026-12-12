@@ -22,7 +22,7 @@ const _expired = 'Izin akses sudah tidak berlaku. Ulangi dari awal.';
 /// Izin sekali pakai untuk satu [action] pada [target].
 final class AccessGrant {
   AccessGrant._(this._access, this.action, this.target, this._epoch, this._lease)
-    : _issuedAt = _access._now();
+    : _issuedAt = _access._clock();
 
   static const _lifetime = Duration(seconds: 30);
 
@@ -31,21 +31,20 @@ final class AccessGrant {
   final String target;
   final int _epoch;
   final AccessLease? _lease;
-  final DateTime _issuedAt;
+  final Duration _issuedAt;
   bool _used = false;
 
   /// Pakai izin ini, tepat sebelum membuka akses. Melempar [AccessDenied]
   /// bila [expected] bukan [action], sudah dipakai, berumur lebih dari 30
-  /// detik, sesi sudah pindah server, atau aksinya kini ditolak.
+  /// detik, sesi sudah pindah server atau jalur, atau aksinya kini ditolak
+  /// atau butuh ketik nama.
   void consume(KubeAction expected) {
     if (expected != action) {
       throw const AccessDenied('Izin ini untuk aksi lain. Ulangi dari awal.');
     }
-    final age = _access._now().difference(_issuedAt);
     if (_used ||
         (_lease?._revoked ?? false) ||
-        age.isNegative || // jam sistem dimundurkan: umurnya tak diketahui
-        age > _lifetime) {
+        _access._clock() - _issuedAt > _lifetime) {
       throw const AccessDenied(_expired);
     }
     _access._ensure(action, target, _epoch);
@@ -55,7 +54,15 @@ final class AccessGrant {
   /// Pakai izin ini (pemeriksaan sama dengan [consume]) untuk akses yang
   /// membuka beberapa koneksi: satu shell atau satu pendengar port-forward
   /// memegang satu sewa, jadi pengguna cukup menyetujui sekali.
+  ///
+  /// Ditolak untuk izin yang berasal dari sewa: sewa turunan akan tetap hidup
+  /// setelah induknya di-[AccessLease.revoke].
   AccessLease lease(KubeAction expected) {
+    if (_lease != null) {
+      throw const AccessDenied(
+        'Izin ini hanya untuk satu koneksi. Ulangi dari awal.',
+      );
+    }
     consume(expected);
     return AccessLease._(_access, action, target, _epoch);
   }
@@ -63,9 +70,10 @@ final class AccessGrant {
 
 /// Persetujuan yang bertahan selama satu shell/pendengar terbuka.
 ///
-/// Gugur selamanya setelah [revoke], sesi pindah server, atau tab ditutup.
-/// Tingkat yang menjadi lebih ketat tidak menggugurkannya; selama aksinya
-/// ditolak, [issue] melempar, lalu berfungsi lagi setelah larangan dicabut.
+/// Gugur selamanya setelah [revoke], sesi pindah server atau jalur, atau tab
+/// ditutup. Tingkat yang menjadi lebih ketat tidak menggugurkannya; selama
+/// aksinya ditolak atau butuh ketik nama, [issue] melempar, lalu berfungsi
+/// lagi setelah tingkatnya mengizinkan.
 final class AccessLease {
   AccessLease._(this._access, this.action, this.target, this._epoch);
 
@@ -87,73 +95,96 @@ final class AccessLease {
 }
 
 /// Gerbang akses satu tab. Pendengar diberi tahu (lewat [refresh]) saat
-/// tingkat, mode hanya-baca global, atau server sesi berubah.
+/// tingkat, mode hanya-baca global, server, atau jalur sesi berubah.
 final class KubeAccess extends ChangeNotifier {
   KubeAccess({
     required this._level,
     required this._globalReadOnly,
-    required this._serverIdentity,
-    this._now = DateTime.now,
-  }) {
-    _server = _serverIdentity();
+    required this._routeIdentity,
+    Duration Function()? clock,
+  }) : _clock = clock ?? _monotonic() {
+    _route = _routeIdentity();
     _notified = _state();
   }
 
-  final ProtectionLevel Function() _level;
+  /// Bukan jam dinding: mengubah jam sistem tidak memperpanjang izin.
+  static Duration Function() _monotonic() {
+    final watch = Stopwatch()..start();
+    return () => watch.elapsed;
+  }
+
+  /// null = tingkatnya belum diketahui: semua aksi ditolak.
+  final ProtectionLevel? Function() _level;
   final bool Function() _globalReadOnly;
 
-  /// `kubeServerIdentity` server yang dipakai sesi saat ini.
-  final String Function() _serverIdentity;
-  final DateTime Function() _now;
+  /// `ClusterSession.routeIdentity`: server dan jalur yang dipakai sesi.
+  final Object Function() _routeIdentity;
+  final Duration Function() _clock;
 
-  late String _server;
+  late Object _route;
 
-  /// Naik tiap server berganti. Izin dan sewa mencatat nilainya, jadi tetap
-  /// gugur walau sesi kembali ke server semula.
+  /// Naik tiap server atau jalur berganti. Izin dan sewa mencatat nilainya,
+  /// jadi tetap gugur walau sesi kembali ke yang semula.
   int _epoch = 0;
-  late (ProtectionLevel, bool, int) _notified;
+  late (ProtectionLevel?, bool, int) _notified;
   bool _disposed = false;
 
   int _currentEpoch() {
-    final server = _serverIdentity();
-    if (server != _server) {
-      _server = server;
+    final route = _routeIdentity();
+    if (route != _route) {
+      _route = route;
       _epoch++;
     }
     return _epoch;
   }
 
-  (ProtectionLevel, bool, int) _state() =>
+  (ProtectionLevel?, bool, int) _state() =>
       (_level(), _globalReadOnly(), _currentEpoch());
 
   /// Keputusan saat ini, untuk menggambar tombol. BUKAN izin.
-  AccessDecision check(KubeAction a, {String? target}) => _disposed
-      ? const Denied(reason: 'Tab cluster ini sudah ditutup.')
-      : decideAccess(
-          _level(),
-          a,
-          globalReadOnly: _globalReadOnly(),
-          targetName: target,
-        );
+  AccessDecision check(KubeAction a, {String? target}) {
+    if (_disposed) {
+      return const Denied(reason: 'Tab cluster ini sudah ditutup.');
+    }
+    final level = _level();
+    if (level == null) {
+      return const Denied(
+        reason: 'Pengaturan cluster ini belum terbaca. Coba lagi sebentar.',
+      );
+    }
+    return decideAccess(
+      level,
+      a,
+      globalReadOnly: _globalReadOnly(),
+      targetName: target,
+    );
+  }
 
   void _ensure(KubeAction a, String target, int epoch) {
-    // Dicatat lebih dulu, supaya pergantian server tidak terlewat bila
+    // Dicatat lebih dulu, supaya pergantian jalur tidak terlewat bila
     // aksinya juga sedang ditolak.
     final current = _currentEpoch();
-    if (check(a, target: target) case Denied(:final reason)) {
-      throw AccessDenied(reason);
+    switch (check(a, target: target)) {
+      case Denied(:final reason):
+        throw AccessDenied(reason);
+      case NeedsTypedName():
+        throw const AccessDenied(
+          'Tingkat perlindungan cluster ini kini meminta nama resource '
+          'diketik, jadi izin sebelumnya tidak berlaku. Ulangi dari awal.',
+        );
+      case Allowed() || NeedsClick():
     }
     if (current != epoch) {
       throw const AccessDenied(
-        'Tab ini sudah pindah ke server lain, jadi izin untuk server '
-        'sebelumnya tidak berlaku. Ulangi dari awal.',
+        'Tab ini sudah pindah ke server atau jalur lain, jadi izin untuk '
+        'koneksi sebelumnya tidak berlaku. Ulangi dari awal.',
       );
     }
   }
 
   /// Minta izin. [confirm] dipanggil sekali, hanya bila perlu konfirmasi satu
   /// klik. null = ditolak, dibatalkan, atau keadaannya berubah (jadi lebih
-  /// ketat, server berganti) selagi dialog terbuka.
+  /// ketat, server atau jalur berganti) selagi dialog terbuka.
   ///
   /// Aksi yang butuh ketik nama ([NeedsTypedName]) belum didukung (tahap 3):
   /// selalu null, tanpa memanggil [confirm].
