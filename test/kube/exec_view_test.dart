@@ -17,6 +17,7 @@ import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/container_picker.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart';
+import 'package:nexus_term/src/features/kube/log_dock_item.dart';
 import 'package:nexus_term/src/features/terminal/session_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
@@ -1322,6 +1323,74 @@ void main() {
     expect(ch.input, sent, reason: '⌘J tidak sampai ke shell');
     await finish(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  for (final (what, key, type) in [
+    ('shell', 'kube.detail.shell', ShellDockItem),
+    ('log', 'kube.detail.log', LogDockItem),
+  ]) {
+    testWidgets('$what yang baru jadi selagi pengguna mengetik di terminal '
+        'lain: ditambahkan saja', (tester) async {
+      await startApi(tester);
+      await pumpTab(tester);
+      // Bukan lewat detail, supaya izin log belum pernah ditanyakan.
+      final context = tester.element(find.byKey(const Key('kube.table')));
+      unawaited(tab.shells.open(context, _pod('web-1-a')));
+      final ch = await opened(tester);
+      final first = dock.active!;
+      api.latency = const Duration(milliseconds: 150);
+      await tester.tap(cell('web-1-b'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pump();
+      await tester.tap(find.byType(TerminalView));
+      await tester.pump();
+      expect(first.focusNode.hasFocus, isTrue);
+      item().terminal.textInput('rm -rf ');
+      await pumpUntil(
+        tester,
+        () => dock.items.length == 2,
+        reason: '$what kedua',
+      );
+      await pumpReal(tester, 6);
+      api.latency = Duration.zero;
+      expect(dock.items.last.runtimeType, type);
+      expect(dock.active, first);
+      expect(first.focusNode.hasFocus, isTrue);
+      expect(shows('Siap di dock: ${dock.items.last.title}'), isTrue);
+      item().terminal.textInput('x\r');
+      await pumpUntil(tester, () => ch.input == 'rm -rf x\r');
+
+      // Dipilih sendiri: fokusnya pindah seperti biasa.
+      dock.active = dock.items.last;
+      await pumpReal(tester, 4);
+      expect(dock.items.last.focusNode.hasFocus, isTrue);
+      await finish(tester);
+    });
+  }
+
+  testWidgets('shell pertama jadi selagi pengguna mengetik di kolom saring: '
+      'tampil tanpa merebut fokus', (tester) async {
+    await startApi(tester);
+    await pumpTab(tester);
+    await detail(tester);
+    api.latency = const Duration(milliseconds: 60);
+    await tester.tap(button);
+    await tester.pump();
+    await press(tester, LogicalKeyboardKey.slash);
+    final typing = FocusManager.instance.primaryFocus;
+    expect(typing?.context?.findAncestorWidgetOfExactType<EditableText>(),
+        isNotNull);
+    final ch = await opened(tester);
+    api.latency = Duration.zero;
+    expect(FocusManager.instance.primaryFocus, typing);
+    expect(item().focusNode.hasFocus, isFalse);
+    expect(ch.input, isEmpty);
+    await tester.tap(find.byType(TerminalView));
+    await pumpReal(tester, 3);
+    expect(item().focusNode.hasFocus, isTrue);
+    await finish(tester);
+  });
 
   testWidgets('shell terbuka selagi tab lain tampil: fokus tidak direbut', (
     tester,

@@ -107,13 +107,14 @@ class ShellLauncher extends ChangeNotifier {
   ) async {
     final id = _id(pod);
     if (_disposed || _opening?.$1 == id) return;
+    final from = DockRequest(dock);
     final run = _opening = (id, Object());
     notifyListeners();
     // Bukan sekadar objeknya: A, B, lalu A lagi adalah pembukaan yang baru.
     bool current() => !_disposed && identical(_opening?.$2, run.$2);
     String? message;
     try {
-      await _run(context, pod, again, current);
+      await _run(context, pod, again, current, from);
     } on _Refused catch (e) {
       message = e.message;
     } finally {
@@ -134,11 +135,9 @@ class ShellLauncher extends ChangeNotifier {
     Map<String, dynamic> shown,
     ShellDockItem? again,
     bool Function() current,
+    DockRequest from,
   ) async {
-    void show(ShellDockItem i) {
-      dock.open(i);
-      claimDockFocus(context, i);
-    }
+    void show(ShellDockItem i) => from.show(context, i);
 
     void allowed() {
       if (access.check(KubeAction.shell) case Denied(:final reason)) {
@@ -214,7 +213,7 @@ class ShellLauncher extends ChangeNotifier {
     final client = session.client;
     if (client == null) throw const _Refused(_offline);
     if (again == null) {
-      dock.open(
+      show(
         ShellDockItem(
           client: client,
           access: access,

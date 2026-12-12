@@ -533,12 +533,14 @@ void main() {
       ('kube.detail.shell', ShellDockItem),
     ]) {
       await tester.tap(k(name));
+      final before = dock.active;
       await raiseCover(tester);
       await pumpUntil(
         tester,
-        () => dock.active.runtimeType == type,
+        () => dock.items.any((i) => i.runtimeType == type),
         reason: name,
       );
+      expect(dock.active, before ?? dock.items.single, reason: name);
       await pumpReal(tester, 3);
       expect(dock.hasFocus, isFalse, reason: name);
       await dropCover(tester);
