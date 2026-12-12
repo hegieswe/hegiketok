@@ -129,45 +129,48 @@ class HandshakeLoading extends StatelessWidget {
     return Container(
       color: AppTheme.bg,
       alignment: Alignment.center,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 380),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [AppTheme.accent, AppTheme.violet],
+      // Area pendek (mis. di atas dock): digulir, bukan meluber.
+      child: SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [AppTheme.accent, AppTheme.violet],
+                      ),
+                      borderRadius: BorderRadius.circular(AppTheme.rMd),
                     ),
-                    borderRadius: BorderRadius.circular(AppTheme.rMd),
+                    child: const Icon(Icons.lan_rounded,
+                        size: 18, color: Colors.white),
                   ),
-                  child: const Icon(Icons.lan_rounded,
-                      size: 18, color: Colors.white),
-                ),
-                const SizedBox(width: 12),
-                if (title != null)
-                  Flexible(
-                    child: Text(
-                      title!,
-                      style: TextStyle(
-                          color: AppTheme.textPrimary,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700),
+                  const SizedBox(width: 12),
+                  if (title != null)
+                    Flexible(
+                      child: Text(
+                        title!,
+                        style: TextStyle(
+                            color: AppTheme.textPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700),
+                      ),
                     ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            HandshakeStepper(progress: progress),
-            if (action != null) ...[const SizedBox(height: 18), action!],
-          ],
+                ],
+              ),
+              const SizedBox(height: 18),
+              HandshakeStepper(progress: progress),
+              if (action != null) ...[const SizedBox(height: 18), action!],
+            ],
+          ),
         ),
       ),
     );

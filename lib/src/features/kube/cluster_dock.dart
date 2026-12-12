@@ -1,0 +1,501 @@
+// Dock bawah tab cluster: wadah umum bertab untuk log, shell, port-forward,
+// dan terminal kubectl. Dock tidak tahu jenis isinya; semua lewat [DockItem].
+//
+// [DockController] dimiliki tab cluster (bukan widget), jadi isinya bertahan
+// saat tab dipindah panel atau cluster menyambung ulang, dan semuanya dibuang
+// saat tab ditutup.
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../theme/app_theme.dart';
+import '../../theme/ui.dart';
+
+/// Satu tab di dock.
+///
+/// Hanya item yang aktif yang digambar, jadi keadaan yang harus bertahan
+/// (gulir, isi kolom, terminal) disimpan di item, bukan di State widget-nya.
+abstract class DockItem {
+  /// Nama di tab, lengkap (dock memotongnya sendiri).
+  String get title;
+  IconData get icon;
+
+  /// Tandai merah, mis. shell di cluster Produksi.
+  bool get danger;
+
+  /// Berbunyi saat [title], [icon], [danger], atau [needsCloseConfirm]
+  /// berubah; bukan saat isinya berubah.
+  Listenable get changes;
+
+  /// Menutupnya menghentikan sesuatu yang masih berjalan: tanya dulu.
+  bool get needsCloseConfirm;
+
+  /// Isi tab. Dipanggil saat item ditampilkan, bukan tiap dock digambar;
+  /// pembaruan isi diurus widget-nya sendiri. Ambil fokus saat dipasang.
+  Widget build(BuildContext context);
+
+  /// Dipanggil tepat sekali, oleh [DockController].
+  void dispose();
+}
+
+class DockController extends ChangeNotifier {
+  final _items = <DockItem>[];
+  List<DockItem> get items => List.unmodifiable(_items);
+
+  DockItem? get active => _active;
+  DockItem? _active;
+  set active(DockItem? i) {
+    if (i == null || identical(i, _active) || !_items.contains(i)) return;
+    _active = i;
+    notifyListeners();
+  }
+
+  /// Menutupi seluruh tab cluster.
+  bool get maximized => _maximized;
+  bool _maximized = false;
+  set maximized(bool v) {
+    if (v == _maximized || _disposed) return;
+    _maximized = v;
+    notifyListeners();
+  }
+
+  /// Tinggi pilihan pengguna; null = bawaan.
+  double? get height => _height;
+  double? _height;
+  set height(double? v) {
+    if (v == _height || _disposed) return;
+    _height = v;
+    notifyListeners();
+  }
+
+  /// Tab cluster lama tersembunyi. Item yang hanya memantau (log) melepas
+  /// koneksinya; shell dan port-forward mengabaikannya.
+  ValueListenable<bool> get suspended => _suspended;
+  final _suspended = ValueNotifier(false);
+  void suspend(bool v) {
+    if (!_disposed) _suspended.value = v;
+  }
+
+  /// Simpul di atas semua isi dock.
+  final focusNode = FocusNode(
+    debugLabel: 'kube-dock',
+    canRequestFocus: false,
+    skipTraversal: true,
+  );
+
+  /// Papan ketik sedang milik isi dock: pintasan tabel tidak berlaku.
+  bool get hasFocus => focusNode.hasFocus;
+
+  bool get disposed => _disposed;
+  bool _disposed = false;
+
+  /// Tampilkan [i], ditambahkan bila belum ada. Sesudah dock dibuang, [i]
+  /// langsung dibuang.
+  void open(DockItem i) {
+    if (_disposed) return i.dispose();
+    if (!_items.contains(i)) _items.add(i);
+    _active = i;
+    notifyListeners();
+  }
+
+  /// Tutup dan buang [i] TANPA bertanya; tombol tutup di layar memakai
+  /// [confirmCloseDockItem].
+  void close(DockItem i) {
+    final at = _items.indexOf(i);
+    if (at < 0) return;
+    _items.removeAt(at);
+    if (identical(_active, i)) {
+      _active = _items.isEmpty ? null : _items[math.min(at, _items.length - 1)];
+    }
+    if (_items.isEmpty) _maximized = false;
+    notifyListeners();
+    i.dispose();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    final items = List.of(_items);
+    _items.clear();
+    _active = null;
+    for (final i in items) {
+      i.dispose();
+    }
+    _suspended.dispose();
+    super.dispose();
+    focusNode.dispose();
+  }
+}
+
+/// Tutup [item], sesudah konfirmasi bila [DockItem.needsCloseConfirm].
+Future<void> confirmCloseDockItem(
+  BuildContext context,
+  DockController dock,
+  DockItem item,
+) async {
+  if (item.needsCloseConfirm) {
+    final color = item.danger ? AppTheme.danger : AppTheme.accent;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          'Tutup "${item.title}"?',
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: AppTheme.textPrimary, fontSize: 16),
+        ),
+        content: Text(
+          'Yang masih berjalan di dalamnya akan dihentikan.',
+          style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
+          ),
+          FilledButton(
+            key: const Key('kube.dock.confirmClose'),
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: color,
+              foregroundColor: AppTheme.onAccent,
+            ),
+            child: const Text('Tutup'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+  }
+  dock.close(item); // mungkin sudah ditutup selagi dialog terbuka
+}
+
+const _headerHeight = 34.0;
+const _minHeight = 160.0;
+
+/// Sisa minimum untuk isi tab cluster di atas dock.
+const _minRest = 130.0;
+
+/// [child] dengan dock [controller] di bawahnya. Tanpa item, dock tidak
+/// memakan tempat.
+class ClusterDock extends StatefulWidget {
+  const ClusterDock({
+    super.key,
+    required this.controller,
+    required this.child,
+    this.onLeave,
+  });
+
+  final DockController controller;
+  final Widget child;
+
+  /// Kembalikan fokus ke isi utama (Esc di dock, atau item terakhir ditutup).
+  final VoidCallback? onLeave;
+
+  @override
+  State<ClusterDock> createState() => _ClusterDockState();
+}
+
+class _ClusterDockState extends State<ClusterDock> {
+  DockController get _dock => widget.controller;
+
+  /// Widget isi item aktif. Instans yang sama dipakai ulang, supaya dock atau
+  /// tabel yang digambar ulang tidak ikut menggambar ulang isi item.
+  DockItem? _bodyOf;
+  Widget? _body;
+
+  Widget _bodyFor(DockItem item) {
+    if (!identical(item, _bodyOf)) {
+      _bodyOf = item;
+      _body = RepaintBoundary(
+        key: ObjectKey(item),
+        child: Builder(
+          builder: (context) {
+            Theme.of(context); // warna AppTheme ikut tema
+            return item.build(context);
+          },
+        ),
+      );
+    }
+    return _body!;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _dock.addListener(_onDock);
+  }
+
+  @override
+  void didUpdateWidget(ClusterDock old) {
+    super.didUpdateWidget(old);
+    if (identical(old.controller, widget.controller)) return;
+    old.controller.removeListener(_onDock);
+    _dock.addListener(_onDock);
+  }
+
+  @override
+  void dispose() {
+    _dock.removeListener(_onDock);
+    super.dispose();
+  }
+
+  void _onDock() {
+    final leaving = _dock.items.isEmpty && _dock.hasFocus;
+    setState(() {
+      if (_dock.active == null) _bodyOf = _body = null;
+    });
+    if (!leaving) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onLeave?.call();
+    });
+  }
+
+  KeyEventResult _onKey(FocusNode _, KeyEvent e) {
+    if (e is! KeyDownEvent || e.logicalKey != LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored;
+    }
+    // Isi dock tidak memakai Esc ini.
+    if (_dock.maximized) {
+      _dock.maximized = false;
+    } else {
+      widget.onLeave?.call();
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, c) {
+      final item = _dock.active;
+      final max = _dock.maximized && item != null;
+      final full = c.maxHeight;
+      final low = math.min(_minHeight, full * 0.6);
+      final top = math.max(low, full - _minRest);
+      final height = item == null
+          ? 0.0
+          : max
+          ? full
+          : (_dock.height ?? (full * 0.5).clamp(240.0, 360.0)).clamp(low, top);
+      // Susunan tetap dengan atau tanpa dock, agar tabel mempertahankan
+      // gulir dan fokusnya.
+      return Stack(
+        children: [
+          Positioned.fill(
+            bottom: max ? 0 : height,
+            child: Offstage(
+              offstage: max,
+              child: ExcludeFocus(excluding: max, child: widget.child),
+            ),
+          ),
+          if (item != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: height,
+              child: _panel(item, height, max),
+            ),
+        ],
+      );
+    },
+  );
+
+  Widget _panel(DockItem item, double height, bool max) => Focus(
+    focusNode: _dock.focusNode,
+    onKeyEvent: _onKey,
+    child: Container(
+      key: const Key('kube.dock'),
+      decoration: BoxDecoration(
+        color: AppTheme.bg,
+        border: Border(
+          top: max ? BorderSide.none : BorderSide(color: AppTheme.borderStrong),
+        ),
+      ),
+      child: Stack(
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _header(max),
+              Expanded(child: _bodyFor(item)),
+            ],
+          ),
+          if (!max)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 6,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeUpDown,
+                child: GestureDetector(
+                  key: const Key('kube.dock.resize'),
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: (_) => _dock.height = height,
+                  onVerticalDragUpdate: (d) => _drag(d.delta.dy),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+
+  void _drag(double dy) {
+    final full = (context.findRenderObject()! as RenderBox).size.height;
+    final low = math.min(_minHeight, full * 0.6);
+    _dock.height = ((_dock.height ?? low) - dy).clamp(
+      low,
+      math.max(low, full - _minRest),
+    );
+  }
+
+  Widget _header(bool max) => Container(
+    height: _headerHeight,
+    decoration: BoxDecoration(
+      color: AppTheme.surface,
+      border: Border(bottom: BorderSide(color: AppTheme.border)),
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.only(left: 6),
+            children: [
+              for (final i in _dock.items)
+                _DockTab(
+                  key: ObjectKey(i),
+                  item: i,
+                  selected: identical(i, _dock.active),
+                  onTap: () => _dock.active = i,
+                  onClose: () =>
+                      unawaited(confirmCloseDockItem(context, _dock, i)),
+                ),
+            ],
+          ),
+        ),
+        GhostIconButton(
+          key: const Key('kube.dock.maximize'),
+          icon: max
+              ? Icons.close_fullscreen_rounded
+              : Icons.open_in_full_rounded,
+          size: 15,
+          tooltip: max ? 'Kembalikan ukuran (Esc)' : 'Penuhi tab',
+          onTap: () => _dock.maximized = !_dock.maximized,
+        ),
+        const SizedBox(width: 4),
+      ],
+    ),
+  );
+}
+
+class _DockTab extends StatelessWidget {
+  const _DockTab({
+    super.key,
+    required this.item,
+    required this.selected,
+    required this.onTap,
+    required this.onClose,
+  });
+
+  final DockItem item;
+  final bool selected;
+  final VoidCallback onTap;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: item.changes,
+    builder: (context, _) {
+      final danger = item.danger;
+      final color = danger
+          ? AppTheme.danger
+          : selected
+          ? AppTheme.accent
+          : Colors.transparent;
+      final text = danger
+          ? AppTheme.danger
+          : selected
+          ? AppTheme.textPrimary
+          : AppTheme.textMuted;
+      return Material(
+        color: danger && selected
+            ? AppTheme.danger.withValues(alpha: 0.10)
+            : Colors.transparent,
+        child: InkWell(
+          canRequestFocus: false,
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 260),
+            padding: const EdgeInsets.only(left: 10),
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  width: 2,
+                  color: selected ? color : Colors.transparent,
+                ),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(item.icon, size: 14, color: text),
+                if (danger) ...[
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.warning_amber_rounded,
+                    size: 13,
+                    color: AppTheme.danger,
+                  ),
+                ],
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Tooltip(
+                    message: item.title,
+                    child: Text(
+                      item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: text,
+                        fontSize: 12.5,
+                        fontWeight: selected
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Tooltip(
+                  message: 'Tutup ${item.title}',
+                  child: InkResponse(
+                    canRequestFocus: false,
+                    radius: 12,
+                    onTap: onClose,
+                    child: Padding(
+                      padding: const EdgeInsets.all(5),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 13,
+                        color: AppTheme.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}

@@ -257,4 +257,57 @@ void main() {
       expect(s.activeApiServerViaBastion, '10.0.0.5:6443');
     });
   });
+
+  group('pengaturan log per workload', () {
+    const web = 'apps/Deployment|shop/web';
+
+    test('bawaan, simpan, muat; per cluster dan per workload', () async {
+      final r = await repo();
+      expect(r.logSettings('/a#dev', web), const LogSettings());
+      const s = LogSettings(
+        containers: {'app'},
+        timestamps: true,
+        wrap: true,
+        regex: true,
+        tailLines: 100,
+      );
+      await r.saveLogSettings('/a#dev', web, s);
+      expect(r.logSettings('/a#dev', web), s);
+      expect(r.logSettings('/a#lain', web), const LogSettings());
+      expect(
+        r.logSettings('/a#dev', 'apps/Deployment|shop/api'),
+        const LogSettings(),
+      );
+      // Pengaturan cluster-nya sendiri tidak tersentuh.
+      expect(r.forContext(ctx('/a', 'dev')).protection, ProtectionLevel.careful);
+    });
+
+    test('isi rusak diabaikan; nilai aneh kembali ke bawaan', () async {
+      final key = 'kube.logs.${Uri.encodeComponent('/a#dev')}';
+      for (final bad in <Object>[
+        'bukan json',
+        '[]',
+        7,
+        '{"$web": 3}',
+        '{"$web": {"tail": -5, "containers": [1], "wrap": "ya"}}',
+      ]) {
+        final r = await repo({key: bad});
+        expect(r.logSettings('/a#dev', web), const LogSettings(), reason: '$bad');
+        await r.saveLogSettings('/a#dev', web, const LogSettings(wrap: true));
+        expect(r.logSettings('/a#dev', web).wrap, isTrue);
+      }
+    });
+
+    test('jumlahnya dibatasi, yang lama dipakai dibuang dulu', () async {
+      final r = await repo();
+      for (var i = 0; i < 250; i++) {
+        await r.saveLogSettings('/a#dev', 'w$i', const LogSettings(wrap: true));
+        await r.saveLogSettings('/a#dev', 'w0', LogSettings(wrap: i.isEven));
+      }
+      await r.saveLogSettings('/a#dev', 'w0', const LogSettings(wrap: true));
+      expect(r.logSettings('/a#dev', 'w0').wrap, isTrue);
+      expect(r.logSettings('/a#dev', 'w249').wrap, isTrue);
+      expect(r.logSettings('/a#dev', 'w1').wrap, isFalse);
+    });
+  });
 }

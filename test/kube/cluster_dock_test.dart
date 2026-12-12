@@ -1,0 +1,268 @@
+// Dock bawah tab cluster dengan isi palsu: tab, tinggi, maksimal, konfirmasi
+// tutup, fokus, Esc, dan pembuangan. Dock tidak tahu isinya log atau shell.
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:nexus_term/src/features/kube/cluster_dock.dart';
+import 'package:nexus_term/src/theme/app_theme.dart';
+
+class FakeItem extends ChangeNotifier implements DockItem {
+  FakeItem(this._title, {this.danger = false, this.needsCloseConfirm = false});
+
+  String _title;
+  @override
+  String get title => _title;
+  set title(String v) {
+    _title = v;
+    notifyListeners();
+  }
+
+  @override
+  IconData get icon => Icons.terminal_rounded;
+  @override
+  bool danger;
+  @override
+  bool needsCloseConfirm;
+  @override
+  Listenable get changes => this;
+
+  final focus = FocusNode();
+  int builds = 0;
+  int disposed = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    builds++;
+    return Focus(
+      focusNode: focus,
+      autofocus: true,
+      child: Center(child: Text('isi $title')),
+    );
+  }
+
+  @override
+  void dispose() {
+    disposed++;
+    super.dispose();
+    focus.dispose();
+  }
+}
+
+void main() {
+  late DockController dock;
+  final table = FocusNode(debugLabel: 'tabel');
+  var contentBuilds = 0;
+
+  setUp(() {
+    dock = DockController();
+    contentBuilds = 0;
+  });
+
+  Future<void> show(WidgetTester tester, {double w = 1000, double h = 700}) {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = Size(w, h);
+    addTearDown(tester.view.reset);
+    return tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark,
+        home: Scaffold(
+          body: ClusterDock(
+            controller: dock,
+            onLeave: table.requestFocus,
+            child: Builder(
+              builder: (_) {
+                contentBuilds++;
+                return Focus(focusNode: table, child: const Text('tabel'));
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  double panelHeight(WidgetTester tester) =>
+      tester.getSize(find.byKey(const Key('kube.dock'))).height;
+
+  testWidgets('kosong: tidak memakan tempat; dibuka: tabnya aktif; tab lain '
+      'bisa dipilih', (tester) async {
+    await show(tester);
+    expect(find.byKey(const Key('kube.dock')), findsNothing);
+    final a = FakeItem('satu'), b = FakeItem('dua');
+    dock.open(a);
+    await tester.pump();
+    expect(find.text('isi satu'), findsOneWidget);
+    expect(find.text('tabel'), findsOneWidget);
+    dock.open(b);
+    await tester.pump();
+    expect(dock.items, [a, b]);
+    expect(dock.active, b);
+    expect(find.text('isi satu'), findsNothing);
+    await tester.tap(find.text('satu'));
+    await tester.pump();
+    expect(dock.active, a);
+    // Membuka yang sudah ada hanya menampilkannya.
+    dock.open(b);
+    expect(dock.items, [a, b]);
+    expect(dock.active, b);
+    dock.dispose();
+    expect((a.disposed, b.disposed), (1, 1));
+  });
+
+  testWidgets('judul dan bahaya mengikuti item; bahaya tidak hanya warna', (
+    tester,
+  ) async {
+    final a = FakeItem('satu', danger: true);
+    await show(tester);
+    dock.open(a);
+    await tester.pump();
+    expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+    a.title = 'baru';
+    await tester.pump();
+    expect(find.text('baru'), findsOneWidget);
+    a.danger = false;
+    a.title = 'aman';
+    await tester.pump();
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+    dock.dispose();
+  });
+
+  testWidgets('tinggi diubah dengan menyeret, dibatasi; maksimal dan kembali '
+      'tanpa membangun ulang tabel', (tester) async {
+    await show(tester);
+    dock.open(FakeItem('satu'));
+    await tester.pump();
+    final before = panelHeight(tester);
+    final builds = contentBuilds;
+    await tester.drag(
+      find.byKey(const Key('kube.dock.resize')),
+      const Offset(0, -80),
+    );
+    await tester.pump();
+    expect(panelHeight(tester), greaterThan(before + 50));
+    await tester.drag(
+      find.byKey(const Key('kube.dock.resize')),
+      const Offset(0, -2000),
+    );
+    await tester.pump();
+    expect(panelHeight(tester), lessThan(700 - 100));
+    await tester.drag(
+      find.byKey(const Key('kube.dock.resize')),
+      const Offset(0, 2000),
+    );
+    await tester.pump();
+    final low = panelHeight(tester);
+    expect(low, greaterThanOrEqualTo(120));
+
+    await tester.tap(find.byKey(const Key('kube.dock.maximize')));
+    await tester.pump();
+    expect(dock.maximized, isTrue);
+    expect(panelHeight(tester), 700);
+    expect(find.text('tabel'), findsNothing); // offstage
+    await tester.tap(find.byKey(const Key('kube.dock.maximize')));
+    await tester.pump();
+    expect(panelHeight(tester), low);
+    expect(find.text('tabel'), findsOneWidget);
+    expect(contentBuilds, builds);
+    dock.dispose();
+  });
+
+  testWidgets('tutup: yang butuh konfirmasi bertanya dulu', (tester) async {
+    await show(tester);
+    final safe = FakeItem('log'), shell = FakeItem('shell', needsCloseConfirm: true);
+    dock
+      ..open(safe)
+      ..open(shell);
+    await tester.pump();
+    Future<void> tapClose(String title) async {
+      await tester.tap(find.byTooltip('Tutup $title'));
+      await tester.pumpAndSettle();
+    }
+
+    await tapClose('shell');
+    expect(find.textContaining('Tutup "shell"?'), findsOneWidget);
+    expect(shell.disposed, 0);
+    await tester.tap(find.text('Batal'));
+    await tester.pumpAndSettle();
+    expect(dock.items, [safe, shell]);
+
+    await tapClose('shell');
+    await tester.tap(find.byKey(const Key('kube.dock.confirmClose')));
+    await tester.pumpAndSettle();
+    expect(shell.disposed, 1);
+    expect(dock.items, [safe]);
+    expect(dock.active, safe);
+
+    await tapClose('log');
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(safe.disposed, 1);
+    expect(find.byKey(const Key('kube.dock')), findsNothing);
+    dock.dispose();
+  });
+
+  testWidgets('item yang hilang selagi dialog terbuka tidak dibuang dua kali', (
+    tester,
+  ) async {
+    await show(tester);
+    final a = FakeItem('shell', needsCloseConfirm: true);
+    dock.open(a);
+    await tester.pump();
+    await tester.tap(find.byTooltip('Tutup shell'));
+    await tester.pumpAndSettle();
+    dock.close(a);
+    await tester.tap(find.byKey(const Key('kube.dock.confirmClose')));
+    await tester.pumpAndSettle();
+    expect(a.disposed, 1);
+    dock.dispose();
+  });
+
+  testWidgets('Esc di dock: kembali dari maksimal, lalu fokus ke tabel; '
+      'menutup item terakhir mengembalikan fokus', (tester) async {
+    await show(tester);
+    final a = FakeItem('satu');
+    dock.open(a);
+    await tester.pump();
+    await tester.pump();
+    expect(dock.hasFocus, isTrue);
+    dock.maximized = true;
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(dock.maximized, isFalse);
+    expect(dock.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(dock.hasFocus, isFalse);
+    expect(table.hasFocus, isTrue);
+
+    a.focus.requestFocus();
+    await tester.pump();
+    dock.close(a);
+    await tester.pump();
+    await tester.pump();
+    expect(table.hasFocus, isTrue);
+    dock.dispose();
+  });
+
+  testWidgets('jendela pendek: tetap muat', (tester) async {
+    await show(tester, w: 500, h: 300);
+    for (var i = 0; i < 8; i++) {
+      dock.open(FakeItem('shell web-$i-dengan-nama-yang-panjang-sekali'));
+    }
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(panelHeight(tester), lessThan(300));
+    dock.maximized = true;
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    dock.dispose();
+  });
+
+  test('tertutup: buka sesudah dibuang langsung membuang itemnya', () {
+    dock.dispose();
+    final a = FakeItem('telat');
+    dock.open(a);
+    expect(a.disposed, 1);
+    expect(dock.items, isEmpty);
+  });
+}

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show immutable, setEquals;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'kubeconfig.dart';
@@ -81,6 +82,90 @@ class ClusterSettings {
         'protectionConfirmed': protectionConfirmed,
         if (server != null) 'server': server,
       };
+}
+
+/// Cara menampilkan log satu workload, diingat antar-pembukaan.
+///
+/// Hanya pilihan tampilan. Teks saringan TIDAK disimpan: orang mencari token,
+/// email, atau nomor pelanggan di sana. Isi log juga tidak pernah.
+@immutable
+class LogSettings {
+  const LogSettings({
+    this.containers,
+    this.timestamps = false,
+    this.wrap = false,
+    this.regex = false,
+    this.tailLines = defaultTail,
+  });
+
+  static const defaultTail = 1000;
+  static const tailChoices = [100, 500, 1000, 5000];
+
+  /// Nama container yang dibaca; null = semua.
+  final Set<String>? containers;
+  final bool timestamps;
+  final bool wrap;
+
+  /// Saringan dibaca sebagai ekspresi reguler.
+  final bool regex;
+  final int tailLines;
+
+  LogSettings copyWith({
+    Set<String>? Function()? containers,
+    bool? timestamps,
+    bool? wrap,
+    bool? regex,
+    int? tailLines,
+  }) =>
+      LogSettings(
+        containers: containers == null ? this.containers : containers(),
+        timestamps: timestamps ?? this.timestamps,
+        wrap: wrap ?? this.wrap,
+        regex: regex ?? this.regex,
+        tailLines: tailLines ?? this.tailLines,
+      );
+
+  static LogSettings _fromJson(Object? j) {
+    if (j is! Map) return const LogSettings();
+    final names = j['containers'];
+    final tail = j['tail'];
+    return LogSettings(
+      containers:
+          names is List && names.isNotEmpty && names.every((n) => n is String)
+              ? names.cast<String>().toSet()
+              : null,
+      timestamps: j['time'] == true,
+      wrap: j['wrap'] == true,
+      regex: j['regex'] == true,
+      tailLines: tailChoices.contains(tail) ? tail as int : defaultTail,
+    );
+  }
+
+  Map<String, Object?> _toJson() => {
+        if (containers != null) 'containers': containers!.toList(),
+        if (timestamps) 'time': true,
+        if (wrap) 'wrap': true,
+        if (regex) 'regex': true,
+        if (tailLines != defaultTail) 'tail': tailLines,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      other is LogSettings &&
+      setEquals(containers, other.containers) &&
+      timestamps == other.timestamps &&
+      wrap == other.wrap &&
+      regex == other.regex &&
+      tailLines == other.tailLines;
+
+  @override
+  int get hashCode => Object.hash(
+        containers == null ? null : Object.hashAllUnordered(containers!),
+        timestamps,
+        wrap,
+        regex,
+        tailLines,
+      );
 }
 
 /// Penyimpanan app menolak sebuah pengaturan.
@@ -172,6 +257,44 @@ class ClusterSettingsRepository {
   Future<void> save(ClusterSettings s) {
     final key = _keyFor(s.contextKey);
     return _write(key, () => _prefs.setString(key, jsonEncode(s.toJson())));
+  }
+
+  static String _logKey(String contextKey) =>
+      'kube.logs.${Uri.encodeComponent(contextKey)}';
+
+  /// Workload yang pengaturan log-nya diingat per cluster.
+  static const _maxLogSettings = 200;
+
+  Map<String, Object?> _logMap(String contextKey) {
+    final raw = _read(_logKey(contextKey));
+    if (raw is! String) return {};
+    try {
+      final j = jsonDecode(raw);
+      return j is Map ? j.cast<String, Object?>() : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// Pengaturan log [workload] di cluster [contextKey].
+  LogSettings logSettings(String contextKey, String workload) =>
+      LogSettings._fromJson(_logMap(contextKey)[workload]);
+
+  /// Melempar bila tidak tersimpan (lihat [_write]).
+  Future<void> saveLogSettings(
+    String contextKey,
+    String workload,
+    LogSettings s,
+  ) {
+    // Urutan peta = urutan dipakai; yang terlama dibuang lebih dulu.
+    final all = _logMap(contextKey)..remove(workload);
+    final json = s._toJson();
+    if (json.isNotEmpty) all[workload] = json;
+    while (all.length > _maxLogSettings) {
+      all.remove(all.keys.first);
+    }
+    final key = _logKey(contextKey);
+    return _write(key, () => _prefs.setString(key, jsonEncode(all)));
   }
 
   List<String> extraKubeconfigFiles() {

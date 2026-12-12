@@ -56,6 +56,7 @@ class ResourceDetail extends StatefulWidget {
     this.replaced = false,
     this.onReopen,
     this.paused,
+    this.actions = const [],
   });
 
   final ClusterSession session;
@@ -82,6 +83,9 @@ class ResourceDetail extends StatefulWidget {
   /// langsung, tidak lewat rebuild: tidak ada frame selama jendela app
   /// tersembunyi.
   final ValueListenable<bool>? paused;
+
+  /// Tombol aksi objek ini (log, shell, ...), di atas tab-tabnya.
+  final List<Widget> actions;
 
   @override
   State<ResourceDetail> createState() => _ResourceDetailState();
@@ -129,6 +133,11 @@ class _ResourceDetailState extends State<ResourceDetail> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (widget.deleted || widget.replaced) _band(),
+          if (widget.actions.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Wrap(spacing: 6, runSpacing: 6, children: widget.actions),
+            ),
           _tabs(),
           Expanded(
             child: switch (_tab) {
