@@ -936,6 +936,11 @@ Future<void> main() async {
       await select(tester, pod);
 
       await press(tester, 'kube.detail.log');
+      await pumpUntil(
+        tester,
+        () => tab.dock.active != null,
+        reason: 'log terbuka',
+      );
       final log = tab.dock.active! as LogDockItem;
       await pumpUntil(
         tester,
