@@ -13,6 +13,7 @@ import 'package:nexus_term/src/app.dart';
 import 'package:nexus_term/src/data/host_providers.dart';
 import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
+import 'package:nexus_term/src/features/kube/kube_exit.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
@@ -169,6 +170,7 @@ Future<void> pumpWorkspace(
   List<Override> overrides = const [],
   Map<String, Object> initialPrefs = const {},
   Future<Map<String, String>> Function()? realKubeconfigEnvironment,
+  Future<void> Function()? closeForExit,
 }) async {
   tester.view.devicePixelRatio = pixelRatio;
   tester.view.physicalSize = ui.Size(width * pixelRatio, height * pixelRatio);
@@ -204,6 +206,7 @@ Future<void> pumpWorkspace(
       home: WorkspaceScreen(
         initialTabs: tabs,
         createLocalSession: DemoLocalSession.new,
+        closeForExit: closeForExit ?? closeKubeForExit,
       ),
     ),
   );

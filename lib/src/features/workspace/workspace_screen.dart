@@ -72,6 +72,7 @@ class WorkspaceScreen extends ConsumerStatefulWidget {
     super.key,
     this.initialTabs = const [],
     this.createLocalSession,
+    this.closeForExit = closeKubeForExit,
   });
 
   /// Tab awal. App selalu mulai tanpa tab; ini dipakai pratinjau & pengujian
@@ -81,6 +82,9 @@ class WorkspaceScreen extends ConsumerStatefulWidget {
   /// Pembuat sesi terminal lokal. Bawaan: shell sungguhan (PTY). Pengujian
   /// menggantinya dengan sesi tiruan.
   final TerminalSession Function()? createLocalSession;
+
+  /// Yang dihentikan sebelum app berhenti. Diganti hanya oleh pengujian.
+  final Future<void> Function() closeForExit;
 
   @override
   ConsumerState<WorkspaceScreen> createState() => _WorkspaceScreenState();
@@ -198,7 +202,12 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // ikut hilang.
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        await closeKubeForExit();
+        try {
+          await widget.closeForExit();
+        } catch (e) {
+          // Galat di sini tidak boleh membuat app tidak bisa ditutup.
+          debugPrint('Penutupan sebelum keluar gagal (${e.runtimeType})');
+        }
         return AppExitResponse.exit;
       },
     );

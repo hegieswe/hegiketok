@@ -1,4 +1,6 @@
 // Pintasan keyboard workspace dan perpindahan fokus antar-tab.
+import 'dart:ui' show AppExitResponse;
+
 import 'package:flutter/gestures.dart' show kMiddleMouseButton;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -402,6 +404,19 @@ void main() {
       expect(find.text('staging-api'), findsOneWidget);
       await unmountWorkspace(tester);
     });
+  });
+
+  testWidgets('galat saat menutup tidak menahan app tetap terbuka',
+      (tester) async {
+    for (final fail in [
+      () => Future<void>.error(StateError('rahasia')),
+      () => throw StateError('rahasia'),
+    ]) {
+      await pumpWorkspace(tester, closeForExit: fail);
+      expect(await tester.binding.handleRequestAppExit(),
+          AppExitResponse.exit);
+      await unmountWorkspace(tester);
+    }
   });
 
   group('panel Pengaturan terbuka', () {
