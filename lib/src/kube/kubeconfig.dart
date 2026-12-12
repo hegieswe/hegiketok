@@ -68,6 +68,7 @@ class KubeUser {
     this.authProviderName,
     this.username,
     this.password,
+    this.impersonates = false,
   });
 
   final String name;
@@ -81,6 +82,10 @@ class KubeUser {
   final String? authProviderName;
   final String? username;
   final String? password;
+
+  /// Ada `as`, `as-uid`, `as-groups`, atau `as-user-extra`: kubectl bertindak
+  /// sebagai identitas lain, sedangkan app belum mendukungnya.
+  final bool impersonates;
 }
 
 class KubeContext {
@@ -150,6 +155,7 @@ bool sameLogin(KubeUser a, KubeUser b) {
       a.authProviderName == b.authProviderName &&
       a.username == b.username &&
       a.password == b.password &&
+      a.impersonates == b.impersonates &&
       (ea == null) == (eb == null) &&
       (ea == null ||
           (ea.command == eb!.command &&
@@ -519,6 +525,12 @@ _ParsedFile _parseFile(String yamlText, String sourcePath, String? home) {
         authProviderName: _label(_block(u, 'auth-provider'), 'name'),
         username: _value(u, 'username'),
         password: _value(u, 'password'),
+        impersonates: const [
+          'as',
+          'as-uid',
+          'as-groups',
+          'as-user-extra',
+        ].any((k) => u[k] != null),
       );
     } on FormatException catch (e) {
       problem('Pengguna "$name" dilewati: ${e.message}.');
@@ -560,6 +572,19 @@ List<String> kubeconfigPaths({
     for (final p in [...base, ...extraFiles])
       if (seen.add(p)) p,
   ];
+}
+
+/// Folder rumah dan isi `KUBECONFIG` yang berlaku: dari shell login
+/// ([shellEnv]), atau environment app bila di sana kosong.
+({String home, String? kubeconfig}) kubeconfigLocation(
+  Map<String, String> shellEnv,
+) {
+  String? pick(String k) {
+    final v = shellEnv[k];
+    return (v != null && v.isNotEmpty) ? v : Platform.environment[k];
+  }
+
+  return (home: pick('HOME') ?? '', kubeconfig: pick('KUBECONFIG'));
 }
 
 /// Baca semua kubeconfig. Berkas hilang/tak terbaca/rusak menjadi problem.

@@ -269,6 +269,16 @@ class ClusterSession extends ChangeNotifier {
   Future<void>? _reconnecting;
 
   KubeClient? get client => _client;
+
+  /// Pembuka koneksi TCP lewat bastion sesi ini; null bila sedang tidak
+  /// tersambung atau tidak lewat bastion. Alamat server dari kubeconfig
+  /// diarahkan ke `activeApiServerViaBastion`. Berganti tiap kali sesi
+  /// tersambung ulang, jadi ambil lagi untuk tiap koneksi.
+  RawDialer? get tunnelDial => _tunnelDial;
+  RawDialer? _tunnelDial;
+
+  /// Environment shell login, sama dengan yang dipakai kredensial dan proxy.
+  Future<Map<String, String>> environment() => _environment();
   KubeDiscovery? get discovery => _discovery;
   KubeVersion? get version => _version;
 
@@ -617,6 +627,7 @@ class ClusterSession extends ChangeNotifier {
 
       _client = client..onOutcome = (f) => _onOutcome(client, f);
       final ssh = _ssh = _pendingSsh;
+      _tunnelDial = tunnel;
       _pendingClient = null;
       _pendingSsh = null;
       _endConnecting(attempt);
@@ -767,6 +778,7 @@ class ClusterSession extends ChangeNotifier {
     _stores.clear();
     _client?.close();
     _client = null;
+    _tunnelDial = null;
     _ssh?.close();
     _ssh = null;
   }
