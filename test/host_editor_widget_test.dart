@@ -407,6 +407,44 @@ void main() {
       expect(repo.secrets[h.id]!.privateKey, key.privatePem);
     });
 
+    testWidgets('path yang sama diketik lagi setelah membuat key baru → isi '
+        'berkasnya yang disimpan', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('nexus_key');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final key = generateEd25519Key(comment: 'uji');
+      final path = '${dir.path}/id_lama';
+      File(path).writeAsStringSync(key.privatePem);
+      final repo = FakeHostRepository();
+      await _open(tester, repo);
+      await _fillBasics(tester, password: '');
+      await tester.tap(find.text('SSH Key'));
+      await tester.pumpAndSettle();
+
+      Future<void> tapReal(Finder f) => tester.runAsync(() async {
+            await tester.tap(f);
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+          });
+
+      await _type(tester, 'keyPath', path);
+      await tester.runAsync(() async {
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pumpAndSettle();
+      expect(find.textContaining('id_lama dimuat'), findsOneWidget);
+
+      await tester.tap(find.text('Buat key baru (ed25519)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Buat key baru'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('baru dibuat'), findsOneWidget);
+
+      await _type(tester, 'keyPath', path);
+      await tapReal(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(repo.secrets[repo.hosts.single.id]?.privateKey, key.privatePem);
+    });
+
     testWidgets('memilih berkas .pub → dijelaskan, tidak disimpan',
         (tester) async {
       final dir = Directory.systemTemp.createTempSync('hegi-editor-pub');
