@@ -1,48 +1,132 @@
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
 import 'cron_models.dart';
+import 'crontab_edit.dart';
 
-/// Ambil crontab pengguna dari server lewat [client].
-Future<CronSnapshot> fetchCron(SSHClient client) async {
-  final res = await client.run('crontab -l 2>&1');
-  return parseCron(utf8.decode(res, allowMalformed: true));
+/// Hasil satu perintah di server.
+typedef CronOutput = ({List<int> stdout, List<int> stderr});
+
+/// Menjalankan [command] di server dengan [input] sebagai stdin-nya.
+typedef CronExec = Future<CronOutput> Function(String command, List<int> input);
+
+/// [CronExec] lewat sambungan SSH [client].
+CronExec cronExecOver(SSHClient client) => (command, input) async {
+      final session = await client.execute(command);
+      final out = session.stdout.toList();
+      final err = session.stderr.toList();
+      if (input.isNotEmpty) session.stdin.add(Uint8List.fromList(input));
+      await session.stdin.close();
+      final result = (
+        stdout: [for (final c in await out) ...c],
+        stderr: [for (final c in await err) ...c],
+      );
+      await session.done;
+      return result;
+    };
+
+// Kedua skrip di bawah dikirim sebagai `sh -c '…'` dalam SATU baris, supaya
+// sama artinya bagi shell login apa pun (bash, zsh, fish, csh). Karena itu di
+// dalamnya tidak boleh ada kutip tunggal, garis miring terbalik, tanda seru,
+// atau baris baru.
+String _sh(String script) {
+  final line = script.trim().replaceAll(RegExp(r'\s*\n\s*'), ' ');
+  assert(!line.contains(RegExp(r"['\\!]")));
+  return "sh -c '$line'";
 }
 
-/// Parser murni crontab (dapat diuji tanpa server).
-CronSnapshot parseCron(String text) {
-  final low = text.toLowerCase();
-  if (low.contains('no crontab for')) {
-    return const CronSnapshot(jobs: [], lines: []);
-  }
-  if (low.contains('not allowed') || low.contains('permission denied')) {
-    return const CronSnapshot(
-        jobs: [], lines: [], error: 'Akses crontab ditolak untuk user ini.');
-  }
-  if (low.contains('command not found')) {
-    return const CronSnapshot(
-        jobs: [], lines: [], error: 'cron tidak tersedia di server ini.');
-  }
+/// Penanda acak, supaya teks dari .bashrc server atau isi crontab sendiri
+/// tidak pernah terbaca sebagai jawaban skrip.
+String _newMark() {
+  final r = Random.secure();
+  return 'HEGI_CRON_${[for (var i = 0; i < 4; i++) r.nextInt(1 << 30).toRadixString(36)].join()}';
+}
 
-  final lines = const LineSplitter().convert(text);
-  // Buang baris kosong di ujung agar tidak menumpuk saat ditulis ulang.
-  while (lines.isNotEmpty && lines.last.trim().isEmpty) {
-    lines.removeLast();
+/// Ambil crontab pengguna dari server. Yang menentukan adalah status keluar
+/// `crontab -l`, bukan teks di dalam isinya.
+Future<CronSnapshot> fetchCron(CronExec exec) async {
+  final mark = _newMark();
+  final res = await exec(
+      _sh("""
+LC_ALL=C; export LC_ALL;
+echo "$mark"; echo "$mark" >&2;
+crontab -l </dev/null; r=\$?;
+echo; echo "$mark \$r"
+"""),
+      const []);
+  final out = latin1.decode(res.stdout);
+  final start = out.indexOf('$mark\n');
+  final end = out.lastIndexOf('\n$mark ');
+  final from = start + mark.length + 1;
+  final status = end < from || start < 0
+      ? null
+      : int.tryParse(out.substring(end + mark.length + 2).trim());
+  if (status == null) {
+    return CronSnapshot.failed(
+        'Jawaban server terpotong, jadi crontab tidak bisa dibaca. Muat ulang.');
   }
+  final err = utf8.decode(res.stderr, allowMalformed: true);
+  return readCronResult(
+    status: status,
+    stdout: latin1.encode(out.substring(from, end)),
+    stderr: err.substring(
+        err.contains('$mark\n') ? err.indexOf('$mark\n') + mark.length + 1 : 0),
+  );
+}
 
-  final jobs = <CronJob>[];
-  for (var i = 0; i < lines.length; i++) {
-    final job = _parseLine(lines[i], i);
-    if (job != null) jobs.add(job);
+final _noCrontab = RegExp(r'^(?:crontab: )?no crontab for \S+\s*$',
+    multiLine: true, caseSensitive: false);
+
+// BusyBox menampilkan crontab yang belum ada sebagai berkas yang tidak ada.
+// Nama tanpa garis miring: berkas pengguna di folder crontab, bukan foldernya.
+final _busyBoxNoCrontab = RegExp(
+    r"^crontab: can't open '[^'/]+': No such file or directory\s*$",
+    multiLine: true);
+
+/// Arti hasil `crontab -l`. Pesannya baru dibaca bila perintahnya gagal, dan
+/// kegagalan yang tidak dikenal adalah kesalahan, bukan crontab kosong.
+CronSnapshot readCronResult({
+  required int status,
+  required List<int> stdout,
+  required String stderr,
+}) {
+  if (status == 0) return parseCron(stdout);
+  if (stdout.isEmpty &&
+      (_noCrontab.hasMatch(stderr) || _busyBoxNoCrontab.hasMatch(stderr))) {
+    return parseCron(const []);
   }
-  return CronSnapshot(jobs: jobs, lines: lines);
+  final low = stderr.toLowerCase();
+  if (low.contains('not allowed') ||
+      low.contains('permission denied') ||
+      low.contains('must be suid')) {
+    return CronSnapshot.failed('Akses crontab ditolak untuk user ini.');
+  }
+  if (status == 127) {
+    return CronSnapshot.failed('cron tidak tersedia di server ini.');
+  }
+  final detail = _short(stderr);
+  return CronSnapshot.failed(detail.isEmpty
+      ? 'Crontab tidak bisa dibaca (crontab -l berakhir dengan status $status).'
+      : 'Crontab tidak bisa dibaca. Kata server: $detail');
+}
+
+String _short(String text) {
+  final t = text.trim();
+  return t.length > 300 ? '${t.substring(0, 300)}…' : t;
+}
+
+/// Parser murni isi crontab (dapat diuji tanpa server).
+CronSnapshot parseCron(List<int> content) {
+  final raw = Uint8List.fromList(content);
+  return CronSnapshot(jobs: cronJobsOf(raw), raw: raw);
 }
 
 final _special = RegExp(
     r'^(@(?:reboot|yearly|annually|monthly|weekly|daily|midnight|hourly))\s+(.+)$');
 final _fiveField = RegExp(r'^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$');
-final _envAssign = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*\s*=');
 
 /// Pecah sebuah baris jadwal menjadi [schedule, command], atau null.
 List<String>? splitCronLine(String line) {
@@ -55,47 +139,93 @@ List<String>? splitCronLine(String line) {
   return [m.group(1)!.replaceAll(RegExp(r'\s+'), ' '), m.group(2)!.trim()];
 }
 
-CronJob? _parseLine(String line, int index) {
-  var l = line.trim();
-  if (l.isEmpty) return null;
+/// `crontab -l` di Debian dan Ubuntu menampilkan karakter CR sebagai dua huruf:
+/// garis miring terbalik dan `r`. Di ujung baris itu berarti berkasnya CRLF.
+bool _hasEscapedCr(List<int> content) =>
+    RegExp(r'\\r$', multiLine: true).hasMatch(latin1.decode(content));
 
-  var enabled = true;
-  if (l.startsWith('#')) {
-    // Mungkin job yang di-disable (di-comment). Kupas tanda pagar.
-    final body = l.replaceFirst(RegExp(r'^#+\s*'), '');
-    if (splitCronLine(body) == null) return null; // komentar biasa
-    l = body;
-    enabled = false;
+/// Pasang [next] sebagai crontab, asalkan isinya di server masih [previous].
+/// Mengembalikan pesan error, atau '' bila sukses.
+///
+/// Isi lama dan baru dikirim mentah lewat stdin ke folder sementara yang hanya
+/// bisa dibuka user ini. Jumlah byte-nya diperiksa di tiap langkah, jadi alat
+/// yang tidak ada, disk penuh, atau sambungan yang putus di tengah menghentikan
+/// skrip sebelum `crontab -`, bukan memasang crontab yang kosong atau terpotong.
+Future<String> writeCron(
+  CronExec exec, {
+  required List<int> previous,
+  required List<int> next,
+}) async {
+  if (_hasEscapedCr(previous)) {
+    return 'Crontab ini memakai akhir baris Windows (CRLF), dan `crontab -l` di '
+        'server ini tidak menampilkannya apa adanya. Menulisnya ulang akan '
+        'mengubah baris lain, jadi tidak ada yang ditulis. Ubah lewat '
+        'crontab -e.';
   }
+  final mark = _newMark();
+  final was = previous.length, now = next.length;
+  final res = await exec(
+      _sh("""
+LC_ALL=C; export LC_ALL; umask 077;
+echo "$mark";
+d=; e() { echo; echo "$mark \$*"; exit 0; };
+c() { if [ -n "\$d" ]; then rm -rf "\$d"; fi; };
+n() { [ \$(wc -c <"\$1") -eq \$2 ] 2>/dev/null; };
+trap c EXIT; trap "exit 1" HUP INT TERM PIPE;
+t="\${TMPDIR:-/tmp}";
+d=\$(mktemp -d "\$t/hegiketok.XXXXXX" 2>/dev/null);
+if [ -z "\$d" ]; then
+  if mkdir "\$t/hegiketok.\$\$"; then d="\$t/hegiketok.\$\$"; else e siap; fi;
+fi;
+cat >"\$d/in"; n "\$d/in" ${was + now} || e siap;
+if [ $was -gt 0 ]; then
+  dd if="\$d/in" of="\$d/old" bs=$was count=1 2>/dev/null;
+  if [ $now -gt 0 ]; then
+    dd if="\$d/in" of="\$d/new" bs=$was skip=1 2>/dev/null;
+  else : >"\$d/new"; fi;
+else : >"\$d/old"; cat "\$d/in" >"\$d/new"; fi;
+n "\$d/old" $was || e siap; n "\$d/new" $now || e siap;
+crontab -l >"\$d/cur" 2>"\$d/err" </dev/null; r=\$?;
+if [ \$r -ne 0 ]; then
+  case "\$(cat "\$d/err")" in
+    *"no crontab for "*|*"t open "*": No such file or directory"*) : >"\$d/cur";;
+    *) cat "\$d/err"; e baca;;
+  esac;
+fi;
+n "\$d/cur" $was || e beda;
+[ "\$(cat "\$d/old"; echo x)" = "\$(cat "\$d/cur"; echo x)" ] || e beda;
+crontab - <"\$d/new" 2>&1; r=\$?; e pasang \$r
+"""),
+      [...previous, ...next]);
 
-  // Lewati variabel lingkungan (SHELL=…, PATH=…, MAILTO=…).
-  if (_envAssign.hasMatch(l)) return null;
-
-  final parts = splitCronLine(l);
-  if (parts == null) return null;
-  return CronJob(
-    lineIndex: index,
-    schedule: parts[0],
-    command: parts[1],
-    enabled: enabled,
-    raw: line,
-  );
-}
-
-/// Tulis ulang crontab dari [lines]. Memakai base64 agar aman dari masalah
-/// kutip/escape shell. Mengembalikan pesan error, atau '' bila sukses.
-Future<String> writeCron(SSHClient client, List<String> lines) async {
-  final content = '${lines.join('\n')}\n';
-  final b64 = base64.encode(utf8.encode(content));
-  final res = await client.run('echo $b64 | base64 -d | crontab - 2>&1');
-  final msg = utf8.decode(res, allowMalformed: true).trim();
-  if (msg.isEmpty) return '';
-  final low = msg.toLowerCase();
-  if (low.contains('errors in crontab') || low.contains('error')) return msg;
-  if (low.contains('not allowed') || low.contains('permission')) {
-    return 'Akses ditolak — tidak boleh mengubah crontab.';
+  final out = utf8.decode(res.stdout, allowMalformed: true);
+  final start = out.indexOf('$mark\n');
+  final end = out.lastIndexOf('\n$mark ');
+  if (start < 0 || end < start) {
+    return 'Server tidak mengonfirmasi penyimpanan. Muat ulang untuk melihat '
+        'isi crontab yang sekarang.';
   }
-  return msg;
+  final from = start + mark.length + 1;
+  final detail = end <= from ? '' : _short(out.substring(from, end));
+  switch (out.substring(end + mark.length + 2).trim()) {
+    case 'pasang 0':
+      return '';
+    case 'beda':
+      return 'Crontab di server sudah berubah sejak terakhir dimuat, jadi tidak '
+          'ada yang ditulis. Muat ulang, periksa daftarnya, lalu ulangi.';
+    case 'siap':
+      return 'Isi crontab tidak sampai utuh di server, jadi tidak ada yang '
+          'ditulis. Periksa ruang dan izin tulis folder sementaranya (/tmp).';
+    case 'baca':
+      return 'Crontab yang sekarang tidak bisa dibaca, jadi tidak ada yang '
+          'ditulis. Kata server: $detail';
+  }
+  final low = detail.toLowerCase();
+  if (low.contains('not allowed') || low.contains('permission denied')) {
+    return 'Akses ditolak: user ini tidak boleh mengubah crontab.';
+  }
+  return 'Server menolak crontab ini. Kata server: '
+      '${detail.isEmpty ? '(tanpa pesan)' : detail}';
 }
 
 const _dayNames = [
