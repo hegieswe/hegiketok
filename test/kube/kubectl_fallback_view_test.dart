@@ -54,6 +54,11 @@ Map<String, dynamic> _pod([String uid = 'uid-1']) => {
   },
 };
 
+class _StayOpen with WidgetsBindingObserver {
+  @override
+  Future<AppExitResponse> didRequestAppExit() async => AppExitResponse.cancel;
+}
+
 void main() {
   late KubectlLab lab;
   late FakeKubeApi api;
@@ -71,7 +76,9 @@ void main() {
     double width = 1280,
     double height = 800,
     bool websocket = false,
+    Future<List<ClusterTab>> Function()? more,
   }) async {
+    var others = const <ClusterTab>[];
     await tester.runAsync(() async {
       api = await FakeKubeApi.start();
       api.emit(FakeKubeApi.pods, _pod());
@@ -81,6 +88,7 @@ void main() {
           ..override('$_base/portforward', '', status: 426);
       }
       tab = ClusterTab(await lab.sessionFor(api, namespace: 'default'));
+      others = await more?.call() ?? const [];
     });
     await pumpWorkspace(
       tester,
@@ -93,7 +101,10 @@ void main() {
         'kube.cluster.${Uri.encodeComponent(tab.session.context.key)}':
             '{"protection":"$protection"}',
       },
-      tabs: [InitialWorkspaceTab(tab)],
+      tabs: [
+        InitialWorkspaceTab(tab),
+        for (final t in others) InitialWorkspaceTab(t),
+      ],
     );
     await pumpUntil(
       tester,
@@ -346,6 +357,116 @@ void main() {
     );
     await pumpUntil(tester, () => answer != null, reason: 'boleh berhenti');
     expect(answer, (AppExitResponse.exit, 0, 0));
+    await finish(tester);
+  });
+
+  testWidgets('app batal ditutup: forward berhenti dengan alasan, dan yang '
+      'dibuka lagi berfungsi', (tester) async {
+    await start(tester);
+    await openShell(tester);
+    await shellReady(tester);
+    final f = await openForward(tester);
+    await use(tester, f);
+    final stay = _StayOpen();
+    tester.binding.addObserver(stay);
+    addTearDown(() => tester.binding.removeObserver(stay));
+    AppExitResponse? answer;
+    unawaited(tester.binding.handleRequestAppExit().then((r) => answer = r));
+    await pumpUntil(tester, () => answer != null, reason: 'jawaban');
+    expect(answer, AppExitResponse.cancel);
+    expect(f.state, ForwardState.stopped);
+    expect(f.stopReason, contains('App sedang ditutup'));
+    expect(lab.calls.where((c) => c.alive), isEmpty);
+    await tester.tap(find.byKey(const Key('kube.detail.shell')));
+    await pumpUntil(
+      tester,
+      () => lab.calls.where((c) => c.alive).length == 1,
+      reason: 'shell baru',
+    );
+    await shellReady(tester);
+    await finish(tester);
+  });
+
+  testWidgets('app ditutup dengan dua tab dan klien yang terus menyambung', (
+    tester,
+  ) async {
+    lab.mode = 'stubborn';
+    late ClusterTab second;
+    await start(
+      tester,
+      more: () async {
+        lab.writeConfig({
+          'lab': api.url,
+          'kedua': api.url,
+        }, namespace: 'default');
+        second = ClusterTab(await lab.session('kedua'));
+        return [second];
+      },
+    );
+    await openShell(tester);
+    await shellReady(tester);
+    final first = await openForward(tester);
+    await use(tester, first);
+    await tester.tap(find.text('kedua').first);
+    await pumpReal(tester, 10);
+    await pumpUntil(
+      tester,
+      () =>
+          second.session.connected &&
+          find.text('web-1-a').evaluate().isNotEmpty,
+      reason: 'tab kedua',
+    );
+    final KubeForward other = (await tester.runAsync(() async {
+      final t = await second.forwards.resolve(
+        FakeKubeApi.pods,
+        _pod(),
+        const ForwardPort(8080),
+      );
+      final grant = await second.access.request(
+        KubeAction.portForward,
+        target: t.grantTarget,
+        confirm: (_) async => true,
+      );
+      return second.forwards.open(t, grant: grant!);
+    }))!;
+    await use(tester, other);
+    final running = lab.calls.length;
+    expect(running, 3);
+    var dialing = true;
+    final dialed = <Socket>[];
+    // Di luar waktu buatan tes: klien sungguhan tidak menunggu bingkai.
+    final client = Zone.root.run(
+      () => Future<void>(() async {
+        while (dialing) {
+          for (final f in [first, other]) {
+            try {
+              final s = await Socket.connect('127.0.0.1', f.localPort);
+              dialed.add(s);
+              s.done.ignore();
+              s.listen((_) {}, onError: (_) {});
+            } on SocketException {
+              // Pendengarnya sudah ditutup.
+            }
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      }),
+    );
+    int? alive;
+    unawaited(
+      tester.binding.handleRequestAppExit().then(
+        (_) => alive = lab.calls.where((c) => c.alive).length,
+      ),
+    );
+    await pumpUntil(tester, () => alive != null, reason: 'boleh berhenti');
+    dialing = false;
+    await tester.runAsync(() => client);
+    sockets.addAll(dialed);
+    expect(alive, 0);
+    expect([first.state, other.state], everyElement(ForwardState.stopped));
+    await pumpReal(tester, 20);
+    expect(lab.calls.length, running);
+    expect(lab.leftovers, isEmpty);
     await finish(tester);
   });
 

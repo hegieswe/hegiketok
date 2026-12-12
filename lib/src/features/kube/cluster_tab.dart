@@ -203,12 +203,13 @@ class ClusterTab implements WorkspaceTab {
     _unbind();
     // Proses, berkas konteks, dan terowongan kubectl berhenti lebih dulu; yang
     // macet tidak menahan sesi selamanya.
+    final fallback = kubectlFallback.close();
     if (KubectlTerminalItem.anyLive(session) ||
         KubectlFallback.anyLive(session)) {
       unawaited(
         Future.wait([
           KubectlTerminalItem.closeAll(session: session),
-          KubectlFallback.closeAll(session: session),
+          fallback,
         ]).whenComplete(session.dispose),
       );
     } else {

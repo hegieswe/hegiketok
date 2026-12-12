@@ -60,7 +60,7 @@ if ($verb eq 'exec') {
   $rc = $rc == -1 ? 1 : $rc >> 8;
   # Dari kubectl sendiri, supaya menjedanya benar-benar menghentikannya.
   while ($mode =~ /flood/) { print "0123456789abcdef\r\n" x 500; }
-  if ($mode =~ /lost/) { print STDERR "error: lost RAHASIA-server\r\n"; exit 1; }
+  if ($mode =~ /lost/) { print STDERR "error: lost RAHASIA-server\r\n"; exit($mode =~ /lost-(\d+)/ ? $1 : 1); }
   print STDERR "command terminated with exit code $rc\r\n" if $rc;
   exit $rc;
 }
@@ -114,7 +114,17 @@ class KubectlCall {
 /// `flutter test` (flutter_pty butuh app yang sudah dibangun). Environment-nya
 /// ditumpuk di atas milik proses ini, sama seperti flutter_pty.
 class PipePty implements Pty {
-  PipePty._(this.executable, this.arguments, this.columns, this.rows);
+  PipePty._(
+    this.executable,
+    this.arguments,
+    this.columns,
+    this.rows,
+    this.exitFirst,
+  );
+
+  /// Seperti flutter_pty yang kalah cepat: kode keluar datang lebih dulu, dan
+  /// keluaran yang belum diserahkan saat itu hilang.
+  final bool exitFirst;
 
   static PipePty start(
     String executable, {
@@ -123,8 +133,9 @@ class PipePty implements Pty {
     Map<String, String>? environment,
     int rows = 25,
     int columns = 80,
+    bool exitFirst = false,
   }) {
-    final p = PipePty._(executable, arguments, columns, rows);
+    final p = PipePty._(executable, arguments, columns, rows, exitFirst);
     unawaited(p._run(workingDirectory, environment ?? const {}));
     return p;
   }
@@ -142,12 +153,18 @@ class PipePty implements Pty {
       for (final s in [p.stdout, p.stderr]) s.listen(_add).asFuture<void>(),
     ];
     final code = await p.exitCode;
-    await Future.wait(subs)
-        .timeout(const Duration(milliseconds: 300), onTimeout: () => const []);
+    if (exitFirst) {
+      unawaited(_out.close());
+    } else {
+      await Future.wait(
+        subs,
+      ).timeout(const Duration(milliseconds: 300), onTimeout: () => const []);
+    }
     _exit.complete(code);
   }
 
-  void _add(List<int> d) {
+  Future<void> _add(List<int> d) async {
+    if (exitFirst) await Future<void>.delayed(const Duration(milliseconds: 50));
     if (!_out.isClosed) _out.add(Uint8List.fromList(d));
   }
 
@@ -305,6 +322,8 @@ extension FakeKubectlLab on KubectlLab {
     Duration grace = const Duration(milliseconds: 300),
     List<PipePty>? ptys,
     void Function()? beforeStart,
+    bool exitFirst = false,
+    String ps = '/bin/ps',
   }) => KubectlFallback(
     session,
     createContext: host.createContext,
@@ -325,6 +344,7 @@ extension FakeKubectlLab on KubectlLab {
             environment: environment,
             rows: rows,
             columns: columns,
+            exitFirst: exitFirst,
           );
           ptys?.add(p);
           return p;
@@ -339,5 +359,6 @@ extension FakeKubectlLab on KubectlLab {
       );
     },
     timing: KubectlTiming(opening: opening, grace: grace),
+    ps: ps,
   );
 }

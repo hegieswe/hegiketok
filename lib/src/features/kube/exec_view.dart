@@ -232,7 +232,7 @@ class _ShellViewState extends State<ShellView> {
                   icon: Icons.lock_outline_rounded,
                   color: AppTheme.warning,
                   title: 'Masukan dikunci',
-                  text: s.lockedForGood
+                  text: s.routeChanged
                       ? 'Server atau jalur cluster ini sudah berganti. Shell '
                             'ini tidak bisa dipakai lagi. Buka shell baru '
                             'untuk melanjutkan.'

@@ -12,7 +12,6 @@ import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kube_providers.dart';
 import '../../kube/kubeconfig.dart';
-import '../../kube/kubectl_fallback.dart';
 import '../../kube/protection.dart';
 import '../../models/ssh_credentials.dart';
 import '../../models/ssh_host.dart';
@@ -34,6 +33,7 @@ import '../kube/forward_view.dart' show ForwardDockItem;
 import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
 import '../kube/global_read_only.dart';
+import '../kube/kube_exit.dart';
 import '../kube/kubectl_terminal.dart';
 import '../kube/resource_summary.dart' show kubeToast;
 import '../kube/stale_cluster_dialog.dart';
@@ -198,10 +198,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // ikut hilang.
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        await Future.wait([
-          KubectlTerminalItem.closeAll(),
-          KubectlFallback.closeAll(),
-        ]);
+        await closeKubeForExit();
         return AppExitResponse.exit;
       },
     );
