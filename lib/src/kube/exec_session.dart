@@ -19,6 +19,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
+import '../session/terminal_output_filter.dart';
 import '../session/terminal_session.dart';
 import 'kube_access.dart';
 import 'kube_channel.dart';
@@ -55,7 +56,10 @@ const _lowWater = 128 * 1024;
 /// Terminal diisi selama [_drawSlice], lalu UI diberi giliran [_drawGap].
 const _drawSlice = Duration(milliseconds: 6);
 const _drawGap = Duration(milliseconds: 2);
-const _drawPiece = 4096;
+
+/// Keluaran berhenti di tengah OSC selama ini: anggap OSC-nya tidak ditutup
+/// dan tampilkan teksnya.
+const _holdLimit = Duration(seconds: 2);
 
 /// Jarak terpendek antara dua pesan ukuran (pembatas sedang diseret).
 const _resizeGap = Duration(milliseconds: 100);
@@ -138,8 +142,11 @@ class ExecSession implements TerminalSession {
   /// Keluaran tetap mengalir. Tidak berubah lagi setelah shell berakhir.
   ValueListenable<bool> get inputLocked => _inputLocked;
 
-  String? _lockReason;
-  String? get lockReason => _lockReason;
+  final _lockReason = ValueNotifier<String?>(null);
+
+  /// Alasan terkunci, selalu yang terbaru; null bila tidak terkunci. Berubah
+  /// lebih dulu dari [inputLocked].
+  ValueListenable<String?> get lockReason => _lockReason;
 
   void Function(String data)? _onUserInput;
   @override
@@ -304,8 +311,8 @@ class ExecSession implements TerminalSession {
     } on AccessDenied catch (e) {
       reason = e.reason;
     }
-    _lockReason = reason;
     if (reason != null) _dropInput();
+    _lockReason.value = reason;
     _inputLocked.value = reason != null;
   }
 
@@ -353,7 +360,8 @@ class ExecSession implements TerminalSession {
 
   late final _stdout = _decoder();
   late final _stderr = _decoder();
-  final _escapes = _EscapeGuard();
+  final _filter = TerminalOutputFilter();
+  Timer? _holdTimer;
   final _pending = ListQueue<String>();
   int _drawn = 0;
   Timer? _drawTimer;
@@ -384,7 +392,23 @@ class ExecSession implements TerminalSession {
   }
 
   void _onText(String text) {
-    final safe = _escapes.add(text);
+    if (_disposed) return;
+    _queueOutput(_filter.add(text));
+    if (_disposed) return;
+    _holdTimer?.cancel();
+    _holdTimer = _filter.holdsText ? Timer(_holdLimit, _releaseHeld) : null;
+  }
+
+  void _releaseHeld() {
+    // Selama dijeda, lanjutannya mungkin sudah menunggu di soket.
+    if (_frames?.isPaused ?? false) {
+      _holdTimer = Timer(_holdLimit, _releaseHeld);
+    } else {
+      _queueOutput(_filter.release());
+    }
+  }
+
+  void _queueOutput(String safe) {
     if (safe.isEmpty || _disposed) return;
     _pending.add(safe);
     _backlog += safe.length;
@@ -399,9 +423,7 @@ class ExecSession implements TerminalSession {
     _drawing = true;
     while (_pending.isNotEmpty && watch.elapsed < _drawSlice) {
       final text = _pending.first;
-      var end = min(_drawn + _drawPiece, text.length);
-      // Jangan membelah pasangan surrogate.
-      if (end < text.length && text.codeUnitAt(end) & 0xfc00 == 0xdc00) end++;
+      final end = terminalPieceEnd(text, _drawn);
       final piece = text.substring(_drawn, end);
       _backlog -= piece.length;
       if (end == text.length) {
@@ -410,12 +432,7 @@ class ExecSession implements TerminalSession {
       } else {
         _drawn = end;
       }
-      try {
-        terminal.write(piece);
-      } catch (_) {
-        // Keluaran aneh yang membuat paket xterm tersandung tidak boleh
-        // menghentikan sisanya.
-      }
+      writeTerminalPiece(terminal, piece);
       if (_disposed) return;
     }
     _drawing = false;
@@ -514,6 +531,7 @@ class ExecSession implements TerminalSession {
     if (_disposed || _end != null) return;
     _stdout.close();
     _stderr.close();
+    _queueOutput(_filter.release());
     if (_disposed) return;
     _finish(
       _status ??
@@ -547,6 +565,7 @@ class ExecSession implements TerminalSession {
 
   void _release() {
     _statusTimer?.cancel();
+    _holdTimer?.cancel();
     _frames?.cancel().ignore();
     _frames = null;
     _channel?.close().ignore();
@@ -573,6 +592,7 @@ class ExecSession implements TerminalSession {
       ..onOutput = null;
     _connected.dispose();
     _inputLocked.dispose();
+    _lockReason.dispose();
     _ended.dispose();
   }
 }
@@ -679,107 +699,4 @@ class _TextSink implements Sink<String> {
 
   @override
   void close() {}
-}
-
-enum _Escape { none, escape, csi, osc, oscEscape }
-
-/// Menahan urutan escape sampai lengkap sebelum diberikan ke terminal.
-///
-/// Keluaran container tidak dipercaya, sedangkan paket xterm mengulang urutan
-/// yang belum lengkap dari awal di setiap `write` dan menyimpannya tanpa batas
-/// (`\x1b]` yang tidak pernah ditutup membekukan app), serta menjalankan
-/// pengulangan sebanyak angka di dalamnya (`\x1b[999999999b`). Di sini urutan
-/// yang kelewat panjang dibuang dan angkanya dibatasi.
-class _EscapeGuard {
-  static const _maxCsi = 256;
-  static const _maxOsc = 4096;
-  static final _hugeNumber = RegExp(r'\d{5,}');
-
-  var _state = _Escape.none;
-  final _held = StringBuffer();
-  int _length = 0;
-
-  String add(String text) {
-    if (_state == _Escape.none && !text.contains('\x1b')) return text;
-    final out = StringBuffer();
-    var i = 0;
-    while (i < text.length) {
-      if (_state == _Escape.none) {
-        final esc = text.indexOf('\x1b', i);
-        if (esc < 0) {
-          out.write(text.substring(i));
-          break;
-        }
-        out.write(text.substring(i, esc));
-        i = esc + 1;
-        _begin();
-        continue;
-      }
-      final c = text.codeUnitAt(i++);
-      switch (_state) {
-        case _Escape.none:
-          break;
-        case _Escape.escape:
-          _hold(c);
-          if (c == 0x5b) {
-            _state = _Escape.csi;
-          } else if (c == 0x5d) {
-            _state = _Escape.osc;
-          } else {
-            _emit(out);
-          }
-        case _Escape.csi:
-          _hold(c);
-          if (c >= 0x40 && c <= 0x7e) {
-            if (_length <= _maxCsi) {
-              out.write(_held.toString().replaceAll(_hugeNumber, '9999'));
-            }
-            _state = _Escape.none;
-          }
-        case _Escape.osc:
-          if (c == 0x1b) {
-            _state = _Escape.oscEscape;
-          } else {
-            _hold(c);
-            if (c == 0x07) _emitOsc(out);
-          }
-        case _Escape.oscEscape:
-          if (c == 0x5c) {
-            _hold(0x1b);
-            _hold(c);
-            _emitOsc(out);
-          } else {
-            // OSC yang disela urutan lain: OSC-nya batal.
-            _begin();
-            i--;
-          }
-      }
-    }
-    return out.toString();
-  }
-
-  void _begin() {
-    _held
-      ..clear()
-      ..writeCharCode(0x1b);
-    _length = 1;
-    _state = _Escape.escape;
-  }
-
-  void _hold(int c) {
-    if (++_length <= _maxOsc) _held.writeCharCode(c);
-  }
-
-  void _emitOsc(StringBuffer out) {
-    if (_length <= _maxOsc) {
-      _emit(out);
-    } else {
-      _state = _Escape.none;
-    }
-  }
-
-  void _emit(StringBuffer out) {
-    out.write(_held);
-    _state = _Escape.none;
-  }
 }
