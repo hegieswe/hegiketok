@@ -28,6 +28,7 @@ import '../hosts/host_sidebar.dart';
 import '../hosts/hosts_home.dart';
 import '../hosts/ssh_config_import.dart';
 import '../kube/cluster_dock.dart' show confirmEndDockItems;
+import '../kube/forward_view.dart' show ForwardDockItem;
 import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
 import '../kube/global_read_only.dart';
@@ -371,7 +372,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       if (reconnect == null || !mounted || !_tabs.contains(open)) return;
       // Di tab yang sama: sesi, watch, dan terowongan lama ditutup dulu.
       if (reconnect) {
-        if (!await _confirmCut(open) || !mounted || !_tabs.contains(open)) {
+        if (!await _confirmCut(open, ctx) || !mounted || !_tabs.contains(open)) {
           return;
         }
         unawaited(open.session.connectTo(ctx));
@@ -397,13 +398,23 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     fromTab: fromTab,
   );
 
-  /// Menyambung ulang memutus shell yang masih terbuka di [tab]: boleh?
-  Future<bool> _confirmCut(ClusterTab tab) => confirmEndDockItems(
-    context,
-    tab.dock,
-    title: 'Sambungkan ulang "${tab.title}"?',
-    action: 'Sambungkan ulang',
-  );
+  /// Menyambung ulang [tab] dengan [next] memutus shell yang masih terbuka:
+  /// boleh? Port-forward hanya ikut berakhir bila server atau jalurnya
+  /// berganti.
+  Future<bool> _confirmCut(ClusterTab tab, KubeContext next) {
+    final kept = tab.session.keepsRoute(next);
+    return confirmEndDockItems(
+      context,
+      tab.dock,
+      title: 'Sambungkan ulang "${tab.title}"?',
+      action: 'Sambungkan ulang',
+      where: (i) => !(kept && i is ForwardDockItem),
+      note: kept && tab.activeForwards.value > 0
+          ? 'Port-forward tetap terbuka; hanya koneksi yang sedang berjalan di '
+                'dalamnya yang terputus.'
+          : null,
+    );
+  }
 
   /// Dipanggil sesi saat pengguna menekan "Sambungkan ulang"/"Coba lagi":
   /// isi terbaru konteksnya, atau null bila pengguna tidak mau memutus isi
@@ -413,9 +424,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
         .whereType<ClusterTab>()
         .where((t) => t.session.context.key == old.key)
         .firstOrNull;
-    if (tab != null && !await _confirmCut(tab)) return null;
-    if (!mounted) return null;
+    // Dibaca dulu: apa yang terputus bergantung pada tujuannya.
     final next = await ref.read(kubeconfigProvider.notifier).refresh(old);
+    if (!mounted) return null;
+    if (tab != null && !await _confirmCut(tab, next)) return null;
     if (!mounted) return null;
     if (sameEndpoint(old.cluster, next.cluster)) return next;
     final ok = await _confirmChanged(old, next, fromTab: true);
@@ -1431,7 +1443,22 @@ class _TabItemState extends State<_TabItem> {
 
   @override
   Widget build(BuildContext context) {
-    final selected = widget.selected;
+    final tab = widget.tab;
+    if (tab is! ClusterTab) return _item(widget.selected);
+    return ValueListenableBuilder<int>(
+      valueListenable: tab.activeForwards,
+      builder: (context, forwards, _) {
+        final item = _item(widget.selected, forwards: forwards);
+        if (forwards == 0) return item;
+        return Tooltip(
+          message: '${tab.title}\n$forwards port-forward terbuka',
+          child: item,
+        );
+      },
+    );
+  }
+
+  Widget _item(bool selected, {int forwards = 0}) {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
@@ -1456,7 +1483,7 @@ class _TabItemState extends State<_TabItem> {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              _icon(selected),
+              _icon(selected, forwards),
               const SizedBox(width: 7),
               Flexible(
                 child: Text(
@@ -1481,12 +1508,18 @@ class _TabItemState extends State<_TabItem> {
   /// Ikon tab + titik kecil bila koneksinya TIDAK sehat (kuning = masih
   /// menyambung, merah = gagal). Tab yang tersambung dibiarkan polos supaya
   /// yang bermasalah langsung menonjol.
-  Widget _icon(bool selected) {
-    final icon = Icon(
+  Widget _icon(bool selected, int forwards) {
+    Widget icon = Icon(
       widget.tab.icon,
       size: 13,
       color: selected ? AppTheme.accent : AppTheme.textFaint,
     );
+    if (forwards > 0) {
+      icon = Stack(
+        clipBehavior: Clip.none,
+        children: [icon, _forwardCount(forwards)],
+      );
+    }
     final link = widget.tab.link;
     if (link == null) return icon;
     return ValueListenableBuilder<LinkState>(
@@ -1522,6 +1555,34 @@ class _TabItemState extends State<_TabItem> {
       },
     );
   }
+
+  /// Menumpang di sudut ikon, tanpa memakan tempat: muncul dan hilangnya
+  /// tidak menggeser tab lain. Angka panjang melebar ke kiri, menjauhi judul.
+  Widget _forwardCount(int count) => Positioned(
+    right: -5,
+    top: -8,
+    child: Container(
+      key: const Key('workspace.forwardCount'),
+      height: 14,
+      constraints: const BoxConstraints(minWidth: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: AppTheme.textPrimary,
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Text(
+        count > 99 ? '99+' : '$count',
+        semanticsLabel: '$count port-forward terbuka',
+        style: TextStyle(
+          color: AppTheme.bg,
+          fontSize: 10,
+          height: 1,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    ),
+  );
 
   Widget _closeBtn(bool selected) {
     final visible = _hover || selected;

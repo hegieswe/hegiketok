@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../theme/app_theme.dart';
+import '../../util/open_external.dart';
 import '../settings/settings_providers.dart';
 import 'update_checker.dart';
 
@@ -99,17 +100,6 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) {
   );
 }
 
-void _openExternally(String target) {
-  if (target.isEmpty) return;
-  if (Platform.isMacOS) {
-    Process.run('open', [target]);
-  } else if (Platform.isLinux) {
-    Process.run('xdg-open', [target]);
-  } else if (Platform.isWindows) {
-    Process.run('cmd', ['/c', 'start', '', target]);
-  }
-}
-
 String _formatBytes(int bytes) {
   if (bytes <= 0) return '';
   const mb = 1024 * 1024;
@@ -165,7 +155,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         _phase = _Phase.done;
         _file = file;
       });
-      _openExternally(file.path);
+      openExternally(file.path);
     } on UpdateDownloadCancelled {
       if (mounted) setState(() => _phase = _Phase.idle);
     } catch (e) {
@@ -253,13 +243,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         ),
         if (!busy && info.url.isNotEmpty)
           TextButton(
-            onPressed: () => _openExternally(info.url),
+            onPressed: () => openExternally(info.url),
             child: Text('Halaman rilis',
                 style: TextStyle(color: AppTheme.accent)),
           ),
         if (_phase == _Phase.done && _file != null)
           FilledButton(
-            onPressed: () => _openExternally(_file!.path),
+            onPressed: () => openExternally(_file!.path),
             style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.accent,
                 foregroundColor: AppTheme.onAccent),

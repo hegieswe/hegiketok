@@ -7,12 +7,16 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
+import '../../kube/port_forwarder.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
+import '../../util/open_external.dart';
 import 'cluster_dock.dart';
 import 'cluster_settings_dialog.dart';
 import 'cluster_view.dart';
 import 'exec_launcher.dart';
+import 'forward_launcher.dart';
+import 'forward_view.dart' show ActiveForwards;
 import 'log_launcher.dart';
 
 /// Tab workspace untuk satu konteks Kubernetes. Menyambung saat dibuat (yaitu
@@ -52,6 +56,21 @@ class ClusterTab implements WorkspaceTab {
     access: access,
     dock: dock,
   );
+
+  /// Tetap jalan selama tab ini tersembunyi, dan selama cluster menyambung
+  /// ulang ke server yang sama.
+  late final forwards = KubeForwardManager(session: session, access: access);
+
+  late final forwarding = ForwardLauncher(
+    session: session,
+    access: access,
+    dock: dock,
+    manager: forwards,
+    openUrl: (url) async => _container?.read(externalOpenerProvider)(url),
+  );
+
+  /// Port-forward yang belum berhenti, untuk bilah tab.
+  late final activeForwards = ActiveForwards(forwards);
 
   ProviderContainer? _container;
   final _subscriptions = <ProviderSubscription<Object?>>[];
@@ -113,6 +132,7 @@ class ClusterTab implements WorkspaceTab {
           dock: dock,
           logs: logs,
           shells: shells,
+          forwards: forwarding,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
         ),
@@ -122,6 +142,10 @@ class ClusterTab implements WorkspaceTab {
 
   @override
   void dispose() {
+    // Lebih dulu dari dock, gerbang akses, dan sesi.
+    activeForwards.dispose();
+    forwards.dispose();
+    forwarding.dispose();
     logs.dispose();
     shells.dispose();
     dock.dispose(); // isinya memakai sesi

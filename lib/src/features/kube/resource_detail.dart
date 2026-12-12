@@ -84,7 +84,7 @@ class ResourceDetail extends StatefulWidget {
   /// tersembunyi.
   final ValueListenable<bool>? paused;
 
-  /// Tombol aksi objek ini (log, shell, ...), di atas tab-tabnya.
+  /// Tombol aksi objek ini (log, shell, port-forward), di atas tab-tabnya.
   final List<Widget> actions;
 
   @override
@@ -129,56 +129,74 @@ class _ResourceDetailState extends State<ResourceDetail> {
       onBack: widget.onBack,
       backLabel: widget.backLabel,
       onClose: widget.onClose,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (widget.deleted || widget.replaced) _band(),
-          if (widget.actions.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-              child: Wrap(spacing: 6, runSpacing: 6, children: widget.actions),
+      child: LayoutBuilder(
+        builder: (context, box) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Di atas dock panelnya bisa sangat pendek: bagian ini digulir,
+            // bukan meluber.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: box.maxHeight / 2),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (widget.deleted || widget.replaced) _band(),
+                    if (widget.actions.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: widget.actions,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
-          _tabs(),
-          Expanded(
-            child: switch (_tab) {
-              _Tab.summary => ResourceSummary(
-                key: ValueKey('ringkasan|$id'),
-                type: type,
-                object: _shown,
-                secretData: !secret
-                    ? null
-                    : rawData is Map
-                    ? rawData.cast<String, dynamic>()
-                    : const {},
-                version: '$id|${_metaText(widget.object, 'resourceVersion')}',
-              ),
-              _Tab.events when client != null => _EventsTab(
-                key: ValueKey('event|$id|${identityHashCode(client)}'),
-                session: widget.session,
-                client: client,
-                object: _shown,
-                paused: widget.paused,
-              ),
-              _Tab.relations when client != null => _RelationsTab(
-                key: ValueKey('relasi|$id|${identityHashCode(client)}'),
-                session: widget.session,
-                client: client,
-                object: _shown,
-                frozen: widget.deleted || (widget.paused?.value ?? false),
-                onNavigate: widget.onNavigate,
-              ),
-              _Tab.yaml => _YamlTab(
-                key: ValueKey('yaml|$id'),
-                object: _shown,
-                secret: secret,
-              ),
-              _ => const PanelMessage(
-                icon: Icons.link_off_rounded,
-                message: 'Cluster belum tersambung.',
-              ),
-            },
-          ),
-        ],
+            _tabs(),
+            Expanded(
+              child: switch (_tab) {
+                _Tab.summary => ResourceSummary(
+                  key: ValueKey('ringkasan|$id'),
+                  type: type,
+                  object: _shown,
+                  secretData: !secret
+                      ? null
+                      : rawData is Map
+                      ? rawData.cast<String, dynamic>()
+                      : const {},
+                  version: '$id|${_metaText(widget.object, 'resourceVersion')}',
+                ),
+                _Tab.events when client != null => _EventsTab(
+                  key: ValueKey('event|$id|${identityHashCode(client)}'),
+                  session: widget.session,
+                  client: client,
+                  object: _shown,
+                  paused: widget.paused,
+                ),
+                _Tab.relations when client != null => _RelationsTab(
+                  key: ValueKey('relasi|$id|${identityHashCode(client)}'),
+                  session: widget.session,
+                  client: client,
+                  object: _shown,
+                  frozen: widget.deleted || (widget.paused?.value ?? false),
+                  onNavigate: widget.onNavigate,
+                ),
+                _Tab.yaml => _YamlTab(
+                  key: ValueKey('yaml|$id'),
+                  object: _shown,
+                  secret: secret,
+                ),
+                _ => const PanelMessage(
+                  icon: Icons.link_off_rounded,
+                  message: 'Cluster belum tersambung.',
+                ),
+              },
+            ),
+          ],
+        ),
       ),
     );
   }

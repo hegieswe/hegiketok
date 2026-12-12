@@ -17,6 +17,7 @@ import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
+import 'package:nexus_term/src/util/open_external.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
@@ -182,6 +183,11 @@ Future<void> pumpWorkspace(
       sharedPrefsProvider.overrideWithValue(prefs),
       hostRepositoryProvider.overrideWithValue(
           FakeHostRepository(hosts: hosts ?? sampleHosts())),
+      // Tes tidak pernah membuka peramban sungguhan.
+      if (!overrides.any(
+          (o) => identical((o as dynamic).origin, externalOpenerProvider)))
+        externalOpenerProvider.overrideWithValue(
+            (target) async => throw StateError('tes membuka $target')),
       ...safeKubeOverrides(overrides,
           realKubeconfigEnvironment: realKubeconfigEnvironment),
       ...overrides,

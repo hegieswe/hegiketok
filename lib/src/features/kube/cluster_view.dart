@@ -11,6 +11,7 @@ import '../../kube/kubeconfig.dart' show isUnencrypted;
 import '../../kube/list_permissions.dart';
 import '../../kube/log_session.dart' show LogSession;
 import '../../kube/overview.dart';
+import '../../kube/port_forwarder.dart' show ForwardTarget;
 import '../../kube/protection.dart';
 import '../../kube/relations.dart';
 import '../../kube/resource_catalog.dart';
@@ -22,6 +23,7 @@ import 'cluster_dock.dart';
 import 'cluster_overview.dart';
 import 'cluster_settings_dialog.dart' show kubeServerLabel;
 import 'exec_launcher.dart';
+import 'forward_launcher.dart';
 import 'log_launcher.dart';
 import 'namespace_picker.dart';
 import 'pod_permission.dart' show isPodType;
@@ -124,6 +126,7 @@ class ClusterView extends StatefulWidget {
     this.dock,
     this.logs,
     this.shells,
+    this.forwards,
   });
 
   final ClusterSession session;
@@ -142,6 +145,7 @@ class ClusterView extends StatefulWidget {
   final DockController? dock;
   final LogLauncher? logs;
   final ShellLauncher? shells;
+  final ForwardLauncher? forwards;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -630,6 +634,15 @@ class _ClusterViewState extends State<ClusterView> {
             launcher: shells,
             pod: o,
             onOpen: () => unawaited(shells.open(context, o)),
+            deleted: d.deleted,
+          ),
+        if (widget.forwards case final forwards?
+            when ForwardTarget.supports(d.entry.type))
+          ForwardButton(
+            launcher: forwards,
+            type: d.entry.type,
+            object: o,
+            onOpen: () => unawaited(forwards.open(context, d.entry.type, o)),
             deleted: d.deleted,
           ),
       ],
@@ -1475,6 +1488,11 @@ class _ClusterViewState extends State<ClusterView> {
       onShell: switch (widget.shells) {
         final shells? when isPodType(type) =>
           (o) => unawaited(shells.open(context, o)),
+        _ => null,
+      },
+      onForward: switch (widget.forwards) {
+        final forwards? when ForwardTarget.supports(type) =>
+          (o) => unawaited(forwards.open(context, type, o)),
         _ => null,
       },
       focusNode: _tableFocus,

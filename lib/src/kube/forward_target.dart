@@ -226,6 +226,14 @@ class ForwardTarget {
   final Map<String, dynamic> _object;
   final Object _route;
 
+  /// Nama [port] menurut objeknya, untuk menebak isinya; null bila tidak ada.
+  String? get portName =>
+      port.name ??
+      declaredPorts(type, _object)
+          .where((p) => p.forwardable && p.number == port.number)
+          .firstOrNull
+          ?.name;
+
   /// Port lokal yang dicoba lebih dulu bila pengguna tidak memilih.
   final int preferredLocalPort;
 

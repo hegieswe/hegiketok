@@ -1,5 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/log_lines.dart' show sanitizeLogText;
+
+/// [value] dari server sebagai satu baris teks biasa, paling panjang [max].
+String plainServerText(Object? value, [int max = 80]) {
+  final t = sanitizeLogText('${value ?? ''}'.replaceAll(RegExp(r'\s+'), ' '))
+      .trim();
+  return t.length <= max
+      ? t
+      : '${String.fromCharCodes(t.runes.take(max - 1))}…';
+}
+
 /// Alamat server satu baris. Bila tidak muat, yang dipotong bagian tengahnya:
 /// segmen path terakhir tetap terlihat, karena hanya itu pembeda cluster yang
 /// berbagi satu host (mis. Rancher, `…/k8s/clusters/<id>`).
