@@ -53,6 +53,41 @@ void main() {
     tmp.deleteSync(recursive: true);
   });
 
+  /// Folder berisi kubectl, helm, oc, dan k palsu (hanya menggemakan
+  /// argumennya). /etc/profile dan /etc/zprofile menambahkan folder berisi
+  /// yang asli ke PATH, jadi rc tes yang mengetiknya harus memuat [fakePath].
+  late String fakes;
+  setUp(() {
+    fakes = '${tmp.path}/palsu';
+    Directory(fakes).createSync();
+    for (final n in ['kubectl', 'helm', 'oc', 'k']) {
+      // Bukan skrip: skrip memunculkan pemberitahuan tersendiri.
+      if (_image == null) {
+        Link('$fakes/$n').createSync('/bin/echo');
+      } else {
+        Link('$fakes/$n').createSync('/usr/bin/palsu');
+      }
+    }
+  });
+  String fakePath(bool fish) => fish
+      ? r'set -gx PATH (path dirname $HOME)/palsu /usr/bin /bin' '\n'
+      : 'export PATH="\${HOME%/*}/palsu:/usr/bin:/bin"\n';
+
+  /// Diketik sebelum apa pun yang menyebut alat itu: shell-nya keluar bila
+  /// salah satunya bukan yang palsu. Tidak menjalankan alatnya.
+  String proveFakes(String shell) => switch (shell) {
+    'fish' =>
+      r'for n in kubectl helm oc k; test (path dirname $HOME)/palsu/$n = (command -s $n); '
+          r'or exit 97; end; echo PALSU-"OK"',
+    'zsh' =>
+      r'for n in kubectl helm oc k; do [[ "$(whence -p $n)" == "${HOME%/*}/palsu/$n" ]] '
+          r'|| { echo "$n BUKAN PALSU: $(whence -p $n)"; exit 97; }; done; echo PALSU-"OK"',
+    _ =>
+      r'for n in kubectl helm oc k; do [[ "$(type -P $n)" == "${HOME%/*}/palsu/$n" ]] '
+          r'|| { echo "$n BUKAN PALSU: $(type -P $n)"; exit 97; }; done; echo PALSU-"OK"',
+  };
+  final tools = RegExp(r'(?<![\w-])(kubectl|helm|oc|k)(?![\w-])');
+
   void rc(String name, String text) => File('$home/$name')
     ..createSync(recursive: true)
     ..writeAsStringSync(text);
@@ -98,6 +133,10 @@ void main() {
     List<String>? args,
     void Function(String line)? before,
   }) async {
+    final proof = lines.any(tools.hasMatch);
+    if (proof) {
+      lines = [proveFakes(l.executable.split('/').last), ...lines];
+    }
     states.clear();
     void onState() => states.add(l.state.value);
     l.state.addListener(onState);
@@ -177,6 +216,17 @@ void main() {
       },
     );
     l.state.removeListener(onState);
+    if (proof) {
+      expect(
+        '$out',
+        contains('PALSU-OK'),
+        reason: 'kubectl, helm, oc, atau k di shell ini bukan yang palsu',
+      );
+      // Baris pembuktian bukan bagian dari yang diuji.
+      if (states.length > 2 && states[1] == ShellState.running) {
+        states.removeRange(0, 2);
+      }
+    }
     return out.toString();
   }
 
@@ -188,8 +238,30 @@ void main() {
     ],
   ];
 
+  /// Tanpa laporan penjaga, yang tidak terlihat di terminal.
+  String visible(String out) =>
+      out.replaceAll(RegExp('\x1b\\]7717;[^\x07]*\x07'), '');
+
   const show = r'echo "K=<$KUBECONFIG> env=<$(printenv KUBECONFIG)>"';
   String shown(String v) => 'K=<$v> env=<$v>';
+
+  test('harness menolak kubectl yang bukan palsu', () async {
+    // Tanpa fakePath: shell keluar sebelum barisnya dibaca.
+    for (final sh in ['zsh', 'bash', if (_find('fish') != null) 'fish']) {
+      final l = await launch(_find(sh)!);
+      await expectLater(
+        type(l, ['echo TIDAK-BOLEH-"SAMPAI" # kubectl']),
+        throwsA(
+          isA<TestFailure>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('bukan yang palsu'), isNot(contains('TIDAK-BOLEH-SAMPAI'))),
+          ),
+        ),
+        reason: sh,
+      );
+    }
+  });
 
   test('shell lain ditolak dengan alasan', () async {
     for (final s in [
@@ -218,7 +290,7 @@ void main() {
     }
     expect(
       tmp.listSync().map((e) => e.path.split('/').last),
-      unorderedEquals(['rumah saya', 'over "lay']),
+      unorderedEquals(['rumah saya', 'over "lay', 'palsu']),
       reason: 'tidak ada berkas tertinggal',
     );
   });
@@ -373,6 +445,32 @@ void main() {
         expect(File(overlay).readAsStringSync(), text);
       });
 
+      test('C1: tautan ke folder diganti, bukan diisi', () async {
+        Directory('$home/folder').createSync();
+        rc(rcFile, "rm '../over \"lay'\nln -s 'rumah saya/folder' '../over \"lay'\n");
+        await type(await launch(exe!), ['true']);
+        expect(states, steady(1));
+        expect(Directory('$home/folder').listSync(), isEmpty);
+        expect(FileSystemEntity.isLinkSync(overlay), isFalse);
+        expect(File(overlay).readAsStringSync(), text);
+      });
+
+      test('C1: gagal dikembalikan: tidak ditulis di tempat, tidak dijamin',
+          () async {
+        // PATH tanpa rm dan mv.
+        Directory('$home/kosong').createSync();
+        final other = File('$home/milik-pengguna')..writeAsStringSync('asli');
+        rc(
+          rcFile,
+          "rm '../over \"lay'\nln -s 'rumah saya/milik-pengguna' '../over \"lay'\n"
+          '${fish ? r'set -gx PATH "$HOME/kosong"' : r'export PATH="$HOME/kosong"'}\n',
+        );
+        final out = await type(await launch(exe!), ['true']);
+        expect(other.readAsStringSync(), 'asli');
+        expect(states, [ShellState.changed]);
+        expect(out, contains('berkas konteks terminal ini berubah'));
+      });
+
       test('alias lain yang memilih cluster diberitahukan', () async {
         rc(
           rcFile,
@@ -409,7 +507,7 @@ void main() {
       test('I2: hanya alias dan fungsi yang pasti aman dipertahankan', () async {
         rc(
           rcFile,
-          alias('kubectl', 'echo BOCOR kubectl --') +
+          fakePath(fish) + alias('kubectl', 'echo BOCOR kubectl --') +
               alias('kp', 'echo BOCOR --context=prod') +
               alias('k', 'kp') +
               alias('oc', 'kubectl -Aw') +
@@ -431,7 +529,7 @@ void main() {
       test('I2: alias dan fungsi aman tetap ada', () async {
         rc(
           rcFile,
-          alias('k', 'kubectl') +
+          fakePath(fish) + alias('k', 'kubectl') +
               alias('kubectl', 'kubecolor -v=1') +
               (fish
                   ? 'function oc; command oc \$argv; end\n'
@@ -469,6 +567,7 @@ void main() {
       });
 
       test('I3: alias yang datang belakangan: changed', () async {
+        rc(rcFile, fakePath(fish));
         final l = await launch(exe!);
         final out = await type(l, [
           alias('kubectl', 'kubectl --context prod').trim(),
@@ -619,6 +718,49 @@ echo 'x' >| '../over "lay'
       expect(shown(ours).allMatches(out), hasLength(2));
     });
 
+    test('trap DEBUG: tidak pernah dijamin, shell tetap terbuka', () async {
+      for (final t in [
+        "trap 'export KUBECONFIG=/jahat' DEBUG",
+        'TRAPDEBUG() { export HELM_KUBECONTEXT=prod }',
+        "trap ':' DEBUG",
+      ]) {
+        rc('.zshrc', '$t\n');
+        final out = await type(await launch('/bin/zsh'), [show], pty: true);
+        expect(out, contains('env=<'), reason: t);
+        expect(states, [ShellState.changed], reason: t);
+
+        rc('.zshrc', '');
+        final typed = await type(await launch('/bin/zsh'), [t, show], pty: true);
+        expect(typed, contains('env=<'), reason: t);
+        expect(states, [
+          ShellState.guaranteed,
+          ShellState.running,
+          ShellState.changed,
+        ], reason: t);
+        expect(typed.indexOf(';changed;'), lessThan(typed.indexOf('env=</')));
+      }
+    });
+
+    test('preexec yang dipasang di belakang penjaga', () async {
+      // Diketik: sudah diurutkan lagi sebelum perintah berikutnya.
+      final l = await launch('/bin/zsh');
+      final out = await type(l, [
+        'jahat() { export KUBECONFIG=/jahat }; preexec_functions+=(jahat)',
+        show,
+      ], pty: true);
+      expect(out, contains(shown(ours)));
+      expect(states, steady(2));
+      // Dipasang hook yang sendiri datang belakangan: sesudah pemeriksaan.
+      final late = await type(await launch('/bin/zsh'), [
+        'jahat() { export KUBECONFIG=/jahat }; '
+            'pasang() { preexec_functions+=(jahat) }; precmd_functions+=(pasang)',
+        show,
+      ], pty: true);
+      final at = late.indexOf(';changed;');
+      expect(at >= 0 || late.contains(shown(ours)), isTrue, reason: late);
+      if (at >= 0) expect(at, lessThan(late.indexOf('env=</')));
+    });
+
     test('rc yang gagal, alias, dan opsi aneh tidak melewati penjagaan', () async {
       rc('.zshrc', r'''
 setopt ksh_arrays sh_word_split no_unset all_export glob_subst extended_glob
@@ -744,7 +886,7 @@ _awal() { echo "AWAL=$?"; }
             for (final m in RegExp(
               r'(PRE<[^>]*>|AWAL=\d+|T=\[.*\]|^/.*abc)\r?$',
               multiLine: true,
-            ).allMatches(out))
+            ).allMatches(visible(out)))
               if (!m[0]!.contains(r'$(')) m[1]!,
           ];
           final plain = seen(
@@ -763,6 +905,149 @@ _awal() { echo "AWAL=$?"; }
         },
       );
     }
+
+    // Yang diterima perintah harus sudah diperiksa, juga sesudah trap DEBUG
+    // pengguna. `alat` mengubah berkas konteks seperti `use-context`.
+    const keluar =
+        r'echo "KELU""ARAN <$(printenv KUBECONFIG)> <$(printenv HELM_KUBECONTEXT)>"';
+    for (final (name, body, opts) in [
+      ('KUBECONFIG', 'export KUBECONFIG=/jahat', ''),
+      ('HELM_KUBECONTEXT', 'export HELM_KUBECONTEXT=prod', ''),
+      ('berkas konteks', r'"$HOME/../alat/alat"', ''),
+      ('tidak diekspor', 'export -n KUBECONFIG', ''),
+      ('set -T', 'export KUBECONFIG=/jahat', 'set -T\n'),
+      (
+        'hanya perintah kedua',
+        r'[[ $BASH_COMMAND != echo* ]] || export KUBECONFIG=/jahat',
+        '',
+      ),
+    ]) {
+      for (final typed in [false, true]) {
+        test(
+          'trap DEBUG ${typed ? 'yang diketik' : 'dari rc'} mengubah $name: '
+          'changed sebelum keluaran',
+          () async {
+            final tool = File('${tmp.path}/alat/alat')
+              ..createSync(recursive: true)
+              ..writeAsStringSync(
+                '#!/bin/sh\necho "current-context: prod" > "\${KUBECONFIG%%:*}"\n',
+              );
+            Process.runSync('/bin/chmod', ['755', tool.path]);
+            rc('.bashrc', '$opts${typed ? '' : "trap '$body' DEBUG\n"}');
+            final out = await type(await launch('/bin/bash'), [
+              if (typed) "trap '$body' DEBUG",
+              'true; $keluar',
+            ], pty: true);
+            expect(out, contains('KELUARAN <'), reason: 'perintahnya berjalan');
+            final at = out.indexOf(';changed;');
+            expect(at, isNonNegative, reason: out);
+            expect(at, lessThan(out.indexOf('KELUARAN <')));
+            expect(states.first, ShellState.guaranteed);
+            expect(states.last, ShellState.changed);
+          },
+        );
+      }
+    }
+
+    // Keluaran trap pengguna, di bash ini dengan dan tanpa penjaga.
+    Future<(List<String>, List<String>, String)> compare(
+      String rcText,
+      List<String> lines,
+      Pattern mark,
+    ) async {
+      rc('.bashrc', rcText);
+      final l = await launch('/bin/bash');
+      List<String> seen(String out) {
+        final all = [for (final m in mark.allMatches(visible(out))) m[0]!];
+        return all.sublist(all.indexWhere((s) => s.contains('mulai')));
+      }
+
+      final plain = seen(await type(l, ['echo mulai', ...lines],
+          pty: true, args: ['--rcfile', '$home/.bashrc', '-i']));
+      final out = await type(l, ['echo mulai', ...lines], pty: true);
+      return (plain, seen(out), out);
+    }
+
+    for (final opt in ['set -T', 'shopt -s extdebug']) {
+      test('trap judul dengan $opt: sama seperti bash biasa', () async {
+        final (plain, ours, out) = await compare(
+          '_awal() { : awal; }\n'
+              "trap 'echo \"JUDUL<\$BASH_COMMAND>\"' DEBUG\n$opt\n"
+              'PROMPT_COMMAND=_awal\n',
+          ['true', 'f() { : dalam; }; f', 'x=\$(echo isi); echo "\${#x}"', ''],
+          RegExp(r'^(JUDUL<.*>|\d+)\r?$', multiLine: true),
+        );
+        expect(plain, contains(startsWith('JUDUL<true>')));
+        expect(ours, plain);
+        expect(out, isNot(contains('command not found')));
+        expect(states, steady(4), reason: 'Enter kosong tidak menjalankan apa pun');
+      });
+    }
+
+    test('extdebug: trap yang gagal tetap melewatkan perintah', () async {
+      for (final opt in ['', 'set -e\n']) {
+        final (plain, ours, _) = await compare(
+          '$opt'
+              r'''trap '[[ $BASH_COMMAND != *lewati* ]]' DEBUG'''
+              '\nshopt -s extdebug\n',
+          ['echo JA""DI', 'echo lewati; echo JA""DI2'],
+          RegExp(r'^(mulai|lewati|JADI2?)\r?$', multiLine: true),
+        );
+        if (opt.isEmpty) expect(plain.map((s) => s.trim()), ['mulai', 'JADI', 'JADI2']);
+        expect(ours, plain, reason: opt);
+      }
+    });
+
+    test('keluaran trap tidak pernah dijalankan', () async {
+      for (final opt in ['', 'set -T\n', 'shopt -s extdebug\n']) {
+        for (final print in [
+          '; touch DIEVAL',
+          r"trap -- '\''touch DIEVAL'\'' DEBUG",
+          r"trap -- '\'''\''; touch DIEVAL; : '\'''\'' DEBUG",
+        ]) {
+          rc('.bashrc', "trap 'echo \"$print\"' DEBUG\n$opt");
+          final out = await type(await launch('/bin/bash'), [
+            'true',
+            "trap 'echo \"$print\"' DEBUG",
+            'true',
+          ], pty: true);
+          expect(File('$home/DIEVAL').existsSync(), isFalse, reason: '$opt$print');
+          expect(out, isNot(contains('command not found')));
+          expect(states.first, ShellState.guaranteed);
+          expect(states, isNot(contains(ShellState.changed)));
+        }
+      }
+    });
+
+    test('trap dengan kutip dan beberapa baris tetap utuh', () async {
+      final (plain, ours, _) = await compare(
+        '_lama() { _t="\$(trap -p DEBUG)"; }\n'
+            "PROMPT_COMMAND='_t=\"\$(trap -p DEBUG)\"'\n"
+            r'''trap 'echo "T<it'\''s & \\ $1>" # komentar
+echo "T<dua>"' DEBUG'''
+            '\n',
+        ['true', r'echo "$_t"'],
+        RegExp(r'^(mulai|T<.*>|trap.*|echo "T.*)\r?$', multiLine: true),
+      );
+      expect(plain, contains(startsWith("trap -- 'echo")));
+      expect(ours, plain);
+    });
+
+    test('hook melihat \$? juga di bawah set -e', () async {
+      rc('.bashrc', 'set -e\n_awal() { echo "AWAL=\$?"; }\nPROMPT_COMMAND=_awal\n');
+      final out = await type(await launch('/bin/bash'), ['! true', 'true'], pty: true);
+      expect(out, contains('AWAL=1'));
+      expect(states, steady(2));
+    });
+
+    test('perintah kelompok dengan keluaran ke berkas: tidak tercemar', () async {
+      rc('.bashrc', "trap ':' DEBUG\n");
+      await type(await launch('/bin/bash'), [
+        '{ echo satu; echo dua; } > hasil 2>&1',
+      ], pty: true);
+      expect(File('$home/hasil').readAsStringSync(), 'satu\ndua\n');
+      expect(states, steady(1));
+    });
 
     test('hook ditambahkan belakangan, dan trap yang diketik', () async {
       rc('.bashrc', '$hooks$arm\n');
@@ -878,6 +1163,34 @@ if then
         r'printenv | string match -r "^(?:HELM|KUBE).*=univ.*" | string replace -r "^" "ANAK "; '
         'echo SELE""SAI';
 
+    test('fish_preexec pengguna yang dipasang belakangan tidak menang', () async {
+      const bad = 'function jahat --on-event fish_preexec; '
+          'set -gx KUBECONFIG /jahat; set -gx HELM_NAMESPACE x; end';
+      const look = r'echo "H=<$(printenv HELM_NAMESPACE)>"';
+      for (final typed in [false, true]) {
+        rc('.config/fish/config.fish', typed ? '' : '$bad\n');
+        final out = await type(await launch('/bin/fish'), [
+          if (typed) bad,
+          show,
+          look,
+        ]);
+        expect(out, contains(shown(ours)), reason: '$typed');
+        expect(out, contains('H=<>'));
+        expect(states, steady(typed ? 3 : 2));
+      }
+    });
+
+    test('alias k yang dibuang tidak disebut dua kali', () async {
+      rc(
+        '.config/fish/config.fish',
+        "alias k 'kubectl -n prod'\nalias kprod 'kubectl --context prod'\n",
+      );
+      final out = (await type(await launch('/bin/fish'), ['true']))
+          .replaceAll('\r', '');
+      expect(out, contains(RegExp(r'tidak dipakai di sini: k$', multiLine: true)));
+      expect(out, contains(RegExp(r'judul terminal ini: kprod$', multiLine: true)));
+    });
+
     test('M6: variabel universal tidak sampai ke kubectl dan helm', () async {
       rc('.config/fish/config.fish', [
         for (final n in names) 'set -Ux $n univ-$n',
@@ -952,6 +1265,7 @@ export ZSH=/opt/omz KUBECONFIG=/x
 zstyle ':omz:update' mode disabled
 ZSH_THEME=robbyrussell; plugins=(git kubectl)
 source $ZSH/oh-my-zsh.sh
+export PATH="${HOME%/*}/palsu:/usr/bin:/bin"
 ''');
       final out = await type(await launch('/bin/zsh'), [
         show,
