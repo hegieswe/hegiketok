@@ -299,6 +299,11 @@ class KubeClient {
   /// lepas dari HttpClient, jadi menutup transport saja tidak memutusnya.
   final _streams = <void Function()>{};
 
+  /// Permintaan yang batas waktunya masih berjalan. [close] mengakhirinya
+  /// sendiri: yang koneksinya masih dibuka tidak ikut putus bersama HttpClient
+  /// dan akan bertahan sampai batas waktunya habis.
+  final _pending = <_Deadline>{};
+
   static KubeFailure get _closedFailure => KubeFailure(
     KubeFailureKind.other,
     'Sambungan ke cluster ini sudah ditutup.',
@@ -1157,6 +1162,9 @@ class KubeClient {
       stop();
     }
     _streams.clear();
+    for (final d in _pending.toList()) {
+      d._expire(const HttpException('Connection closed'));
+    }
     transport.close();
   }
 
@@ -1267,7 +1275,7 @@ class KubeClient {
       // Sertifikat klien dari plugin exec bisa dirotasi (terdeteksi lewat 401
       // → invalidate → kredensial baru): transport membangun ulang TLS-nya.
       transport.useCredential(cred);
-      final d = _Deadline(timeout, cap: cap);
+      final d = _Deadline(timeout, _pending, cap: cap);
       onDeadline?.call(d);
       abort?.attach(d);
       // Dibatalkan selagi menunggu kredensial: jangan membuka koneksi.
@@ -1499,9 +1507,13 @@ class KubeTicket {
 /// Dengan [cap], [limit] dihitung ulang tiap kali data body datang, dan
 /// [cap] membatasi seluruhnya.
 class _Deadline {
-  _Deadline(this.limit, {this.cap}) {
+  _Deadline(this.limit, this._running, {this.cap}) {
     _timer = Timer(limit, _expire);
+    _running.add(this);
   }
+
+  /// Semua yang pengatur waktunya masih berjalan, termasuk ini.
+  final Set<_Deadline> _running;
 
   final Duration limit;
   final Duration? cap;
@@ -1524,11 +1536,14 @@ class _Deadline {
   final _waiters = <void Function()>{};
   bool expired = false;
 
-  TimeoutException get error =>
-      TimeoutException('Permintaan melewati batas waktu', limit);
+  Exception get error =>
+      _reason ?? TimeoutException('Permintaan melewati batas waktu', limit);
+  Exception? _reason;
 
-  void _expire() {
-    _timer.cancel();
+  /// Waktu habis, atau diakhiri lebih awal karena [reason].
+  void _expire([Exception? reason]) {
+    cancel();
+    _reason ??= reason;
     expired = true;
     _req?.abort(error);
     for (final w in List.of(_waiters)) {
@@ -1609,7 +1624,10 @@ class _Deadline {
   }
 
   /// Selesai (atau diserahkan ke pengelola stream): hentikan pengatur waktu.
-  void cancel() => _timer.cancel();
+  void cancel() {
+    _timer.cancel();
+    _running.remove(this);
+  }
 }
 
 /// Turunkan verb RBAC + resource/namespace/nama dari permintaan, untuk pesan

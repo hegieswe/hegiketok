@@ -432,6 +432,36 @@ $more
     });
   });
 
+  test('kapan pod yang terus gagal dimulai ulang', () {
+    final end = DateTime.utc(2026, 1, 1, 12);
+    Map<String, dynamic> pod(String state, int restarts, [String? reason]) => {
+      'status': {
+        'containerStatuses': [
+          {
+            'restartCount': restarts,
+            'ready': state == 'running',
+            'state': {
+              state: {'reason': ?reason},
+            },
+            'lastState': {
+              'terminated': {'finishedAt': end.toIso8601String()},
+            },
+          },
+        ],
+      },
+    };
+    Duration? left(Map<String, dynamic> p) =>
+        labRestartsIn(p, end.add(const Duration(seconds: 5)));
+    const crash = 'CrashLoopBackOff';
+    expect(left(pod('waiting', 1, crash)), const Duration(seconds: 5));
+    expect(left(pod('waiting', 3, crash)), const Duration(seconds: 35));
+    expect(left(pod('waiting', 6, crash)), const Duration(seconds: 295));
+    expect(left(pod('waiting', 400, crash)), const Duration(seconds: 295));
+    expect(left(pod('running', 400)), isNull);
+    expect(left(pod('terminated', 400, 'Error')), isNull);
+    expect(left({'status': <String, dynamic>{}}), isNull);
+  });
+
   test('pod uji: hanya milik sendiri dan sisa lama yang boleh dihapus', () {
     final now = DateTime(2026, 1, 1, 12);
     final own = newLabProbeName(now);

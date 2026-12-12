@@ -120,6 +120,56 @@ void main() {
     await api.close();
   });
 
+  for (final (phase, dialing) in [
+    ('koneksinya masih dibuka', true),
+    ('jawabannya masih ditunggu', false),
+  ]) {
+    test('close() mengakhiri permintaan selagi $phase seketika, tanpa '
+        'menunggu jaringan atau batas waktu', () async {
+      final timers = <Timer>[];
+      await runZoned(
+        () async {
+          var dialed = false;
+          api.latency = const Duration(milliseconds: 200);
+          final c = client(
+            requestTimeout: const Duration(seconds: 47),
+            dial: (host, port) {
+              dialed = true;
+              return dialing
+                  ? Completer<Socket>().future
+                  : directDialer()(host, port);
+            },
+          );
+          Object? error;
+          unawaited(
+            c.getJson('/api/v1/pods').then(
+              (_) {},
+              onError: (Object e) => error = e,
+            ),
+          );
+          await _until(
+            () => dialed && (dialing || api.requestCount('/api/v1/pods') == 1),
+          );
+          expect(timers.where((t) => t.isActive), hasLength(1));
+          c.close();
+          expect(timers.where((t) => t.isActive), isEmpty);
+          await pumpEventQueue(times: 1);
+          expect(
+            (error! as KubeFailure).message,
+            contains('terputus'),
+          );
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, d, f) {
+            final t = parent.createTimer(zone, d, f);
+            if (d == const Duration(seconds: 47)) timers.add(t);
+            return t;
+          },
+        ),
+      );
+    });
+  }
+
   group('KubeResourceType', () {
     test('apiPath core vs grup', () {
       expect(FakeKubeApi.pods.apiPath, '/api/v1');

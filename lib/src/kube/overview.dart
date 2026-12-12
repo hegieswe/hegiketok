@@ -776,10 +776,11 @@ class OverviewController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Pengguna meminta: perbarui semua kartu (diabaikan selagi masih memuat).
+  /// Pengguna meminta: perbarui semua kartu. Yang sedang memuat dibiarkan
+  /// selesai; kartu lain tidak menunggunya.
   void refresh() {
-    if (_disposed || !_active || loading) return;
-    _slots.forEach(_start);
+    if (_disposed || !_active) return;
+    _slots.where((s) => !s.loading).forEach(_start);
     notifyListeners();
   }
 

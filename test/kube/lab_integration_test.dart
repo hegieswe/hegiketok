@@ -4,8 +4,9 @@
 //
 // Pemilihan server dijaga oleh ../support/kube_lab.dart.
 //
-// Batas waktu di atas jumlah semua penantian _until (30 dtk) di satu tes.
-@Timeout(Duration(minutes: 4))
+// Batas waktu di atas jumlah semua penantian di satu tes: _until (30 dtk)
+// dan awaitCalmLab (3 menit).
+@Timeout(Duration(minutes: 5))
 library;
 
 import 'dart:convert';
@@ -262,6 +263,7 @@ Future<void> main() async {
     });
 
     test('kesehatan: node, pod bermasalah, peringatan, pemakaian', () async {
+      await awaitCalmLab({'crasher', 'hungry'});
       final s = labSession();
       await _connect(s);
       final h = await computeHealth(s);
@@ -297,7 +299,13 @@ Future<void> main() async {
       });
 
       final teamA = await computeHealth(s, namespaces: {'team-a'});
-      expect(teamA.problemPods.map(namespaceOf).toSet(), isEmpty);
+      // Pod uji tes lab lain boleh sedang dibuat atau dihapus di sini.
+      expect(
+        teamA.problemPods
+            .map(nameOf)
+            .where((n) => !n.startsWith(labProbePrefix)),
+        isEmpty,
+      );
       expect(teamA.nodesTotal, 3);
     });
 
