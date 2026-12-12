@@ -134,7 +134,7 @@ class ClusterView extends StatefulWidget {
   final ClusterSession session;
   final ClusterSettings settings;
 
-  /// Mode hanya-baca global (berlaku seperti tingkat Hanya-baca).
+  /// Mode hanya-baca global (hanya memperketat tingkat cluster).
   final bool globalReadOnly;
 
   /// Buka dialog pengaturan cluster (tingkat perlindungan, bastion).

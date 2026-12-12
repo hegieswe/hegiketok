@@ -122,6 +122,57 @@ void main() {
       });
     }
 
+    // Mode hanya-baca global × tingkat × aksi: y = langsung, ? = satu
+    // konfirmasi, - = ditolak. Urutan aksinya seperti [_interactive].
+    const tables = {
+      (false, ProtectionLevel.readOnly): 'yy--',
+      (false, ProtectionLevel.careful): 'yyyy',
+      (false, ProtectionLevel.production): 'y???',
+      (true, ProtectionLevel.readOnly): 'yy--',
+      (true, ProtectionLevel.careful): 'yy--',
+      (true, ProtectionLevel.production): 'y?--',
+    };
+    tables.forEach((state, row) {
+      for (final (i, a) in _interactive.indexed) {
+        test('mode global ${state.$1}, ${state.$2.name}, ${a.name}: '
+            '${row[i]}', () async {
+          (global, level) = state;
+          final g = await ask(a);
+          expect(asked, hasLength(row[i] == '?' ? 1 : 0));
+          expect(g, row[i] == '-' ? isNull : isNotNull);
+          if (g == null) return;
+          final lease = g.lease(a);
+          g.recheck();
+          lease.issue()
+            ..consume(a)
+            ..recheck();
+          asked.clear();
+          if (row[i] == '?') expect(await ask(a, answer: false), isNull);
+        });
+      }
+    });
+
+    test('mode global menyala atau mati: port-forward Produksi yang sudah '
+        'disetujui tetap berlaku, yang baru ditanya lagi', () async {
+      const a = KubeAction.portForward;
+      level = ProtectionLevel.production;
+      for (final on in [true, false]) {
+        global = !on;
+        asked.clear();
+        final g = await grant(a);
+        final lease = g.lease(a);
+        global = on;
+        access.refresh();
+        g.recheck();
+        lease.issue().consume(a);
+        expect(lease.expired, isFalse);
+        expect(access.inputAllowed(a), isTrue);
+        expect(asked, hasLength(1));
+        expect(await ask(a), isNotNull);
+        expect(asked, hasLength(2));
+      }
+    });
+
     test('ketik nama: tidak pernah memberi izin, tidak bertanya', () async {
       level = ProtectionLevel.production;
       for (final a in [KubeAction.mutate, KubeAction.destructive]) {
