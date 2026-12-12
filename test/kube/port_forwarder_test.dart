@@ -1681,6 +1681,7 @@ void main() {
             if (from.any(
               (l) =>
                   l.contains('kube/port_forwarder.dart') ||
+                  l.contains('kube/forward_target.dart') ||
                   l.contains('kube/kube_channel.dart') ||
                   l.contains('kube/resource_store.dart'),
             )) {
