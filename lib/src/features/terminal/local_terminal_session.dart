@@ -7,6 +7,7 @@ import 'package:flutter_pty/flutter_pty.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../session/pty_command.dart';
+import '../../session/terminal_output_queue.dart';
 import '../../session/terminal_session.dart';
 
 export '../../session/pty_command.dart';
@@ -141,6 +142,7 @@ class LocalTerminalSession implements TerminalSession {
 
   // --- Shell dari [launch] --------------------------------------------------
 
+  TerminalOutputQueue? _output;
   Future<void>? _exited;
   bool _running = false;
   bool _closed = false;
@@ -174,10 +176,13 @@ class LocalTerminalSession implements TerminalSession {
     }
     _pty = pty;
     _running = true;
+    // Isinya bisa dari mana saja (mis. `kubectl logs`), dan xterm bisa
+    // membeku karena satu urutan escape.
+    final output = _output = TerminalOutputQueue(terminal);
     pty.output
         .cast<List<int>>()
         .transform(const Utf8Decoder(allowMalformed: true))
-        .listen(terminal.write);
+        .listen(output.add, onDone: output.finish);
     terminal.onOutput = _launchInput;
     _exited = pty.exitCode.then((code) {
       _running = false;
@@ -207,6 +212,7 @@ class LocalTerminalSession implements TerminalSession {
   @override
   void dispose() {
     if (launch != null) {
+      _output?.dispose();
       unawaited(close());
       _connected.value = false;
       return;
