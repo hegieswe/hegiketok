@@ -168,7 +168,9 @@ usage history, a relation map, and Helm.
 
 `kubectl` is only needed for the kubectl terminal, and for shells and port
 forwards on servers that do not accept WebSocket connections. The old
-`auth-provider` logins are not supported; use an `exec` plugin instead.
+`auth-provider` logins are not supported; use an `exec` plugin instead. Contexts
+that use impersonation (`as`) or only a username and password are refused with a
+reason.
 
 ### Kubeconfig files
 
@@ -230,6 +232,7 @@ The line above the terminal tells you what you can rely on:
 | --- | --- |
 | *kubectl mengarah ke cluster/namespace* (guaranteed, *dijamin*) | The shell has just checked this prompt: `kubectl` and `helm` commands typed here go to that cluster and namespace. Your kubeconfig files are compared right after that |
 | *Tujuan kubectl belum dipastikan* | The shell is still starting, so nothing is promised yet |
+| *Tujuan belum dipastikan, tekan Enter di prompt kosong* | Only in bash older than 4.4, see below |
 | *Program berjalan* | A command is running. The check is repeated at the next prompt |
 | *Tidak dijamin lagi* | The guarantee is gone for good in this terminal. Open a new one |
 | *Konfigurasi lama* | The tab or the kubeconfig now points elsewhere. Typing is locked; open a new terminal |
@@ -247,11 +250,18 @@ It does **not** cover:
 - another shell, `tmux`, or `ssh` started inside the terminal;
 - a kubeconfig file or login that changes while a prompt is open. The next
   command can already use the new target; HegiKetok notices only at the prompt
-  after it;
-- one known gap in bash older than 4.4, including the 3.2 that comes with macOS:
-  if you type `(zsh)`, in parentheses, while another command is still running,
-  the nested shell is not noticed and the line can still say the target is
-  guaranteed.
+  after it.
+
+**bash older than 4.4**, including the 3.2 that comes with macOS, does not report
+a nested shell such as `(zsh)`. If you press Enter before the prompt appears, or
+paste several lines, HegiKetok withholds the guarantee until you press Enter once
+at an empty prompt. One rare gap remains: several lines in parentheses typed
+ahead, followed by another Enter while the first one runs.
+
+**Large pastes**: a program that does not read its input, such as
+`kubectl logs -f`, leaves room for only about 1 KB. More than that would freeze
+the app until the program ends, so the kubectl terminal asks first. The ordinary
+local terminal has the same limit but does not ask.
 
 ### Known limits
 

@@ -408,7 +408,13 @@ diperbaiki ada di §12.
 - macOS menolak sertifikat server yang berlaku lebih dari 825 hari. Cluster
   seperti itu belum bisa dibuka; app hanya menjelaskan sebabnya.
 - Tiap namespace yang dipilih memakai satu koneksi watch. Pilihan yang sangat
-  banyak bisa mencapai batas berkas terbuka macOS; pemilih hanya memperingatkan.
+  banyak bisa mencapai batas berkas terbuka macOS (256); pemilih hanya
+  memperingatkan. Koneksi HTTPS langsung memakai tiga berkas, bukan satu, supaya
+  soketnya selalu bisa dilepas.
+- Konteks yang login-nya hanya nama dan sandi (basic auth), atau yang memakai
+  impersonation (`as`, `as-uid`, `as-groups`, `as-user-extra`), ditolak sebelum
+  permintaan pertama, dengan alasannya. Kubernetes sudah membuang basic auth
+  sejak 1.19.
 - Jendela yang disembunyikan dengan tab cluster terpilih tetap memegang watch
   tabelnya. Yang dijeda hanya tab yang tidak tampil.
 - Ringkasan memeriksa paling banyak 5.000 pod, 2.000 event, dan 2.000 node, dan
@@ -461,6 +467,8 @@ diperbaiki ada di §12.
 - Shell yang sudah terbuka tetap terbuka bila tingkatnya naik ke Produksi; ia
   hanya menjadi merah.
 - Ketikan selama menyambung dibuang, supaya tidak masuk ke tempat yang salah.
+- Shell atau log yang baru jadi setelah fokus atau isi dock berganti hanya
+  ditambahkan ke dock, dengan pemberitahuan. Ia tidak ditampilkan sendiri.
 - Program yang tidak membaca masukannya tidak bisa dihentikan dengan Ctrl+C bila
   sudah banyak masukan yang menunggu. Menutup shell selalu bisa.
 - Setelah Ctrl+C pada keluaran yang deras, sisa yang sudah di jalan tetap tampil
@@ -546,12 +554,22 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
   dibiarkan berhari-hari. kubectl di sana lalu gagal, tidak pindah cluster.
 - Konteks ditolak bila penggunanya memakai impersonation atau lebih dari satu
   cara login, atau bila path kubeconfig memuat titik dua.
-- **bash di bawah 4.4, termasuk 3.2 bawaan macOS: celah yang belum ditutup.**
-  Bash tidak menjalankan trap DEBUG untuk `( … )`, dan laporan lewat PS0 baru ada
-  sejak 4.4. Bila `(zsh)`, dengan
-  kurung, diketik selagi perintah lain masih berjalan, shell bersarang terbuka
-  sementara app tetap menulis "dijamin". rc shell itu bisa memilih cluster lain.
-  Pengetikan biasa di prompt tidak terkena.
+- **bash di bawah 4.4, termasuk 3.2 bawaan macOS.** Bash ini tidak melaporkan
+  `( … )`, jadi `(zsh)` yang diketik sebelum prompt muncul membuka shell
+  bersarang tanpa diketahui. Karena itu Enter yang dikirim sebelum prompt, atau
+  beberapa sekaligus (tempelan beberapa baris, atau jawaban di pager), menahan
+  jaminannya: tampil "Tujuan belum dipastikan, tekan Enter di prompt kosong", dan
+  satu Enter di sana memulihkannya. Sisa celahnya: beberapa baris `( … )` yang
+  diketik lebih dulu, lalu satu Enter lagi selagi yang pertama berjalan, masih
+  bisa tampil "dijamin" di shell bersarang yang terakhir.
+- **Tempelan ke program yang tidak membaca masukan**, seperti `kubectl logs -f`
+  atau `sleep`. Antrean terminal macOS menampung 1.022 byte; lebih dari itu
+  seluruh app macet sampai programnya membaca atau berhenti. Di terminal kubectl,
+  app bertanya dulu bila tempelan sejak prompt terakhir melebihi 900 byte.
+  Program yang meminta bracketed paste (prompt zsh, fish, dan bash 5.1, atau vim)
+  tidak ditanya. Yang tidak tertangani: tombol yang ditahan lama, dan di bash
+  lama, tempelan beberapa baris di prompt yang salah satu perintahnya lama.
+  **Terminal lokal biasa punya batas yang sama, tanpa pertanyaan.**
 - **bash.** Trap DEBUG pengguna bersama fungsi bernama kubectl, k, oc, atau helm:
   tanpa jaminan. Baris `( … )` baru diperiksa di prompt berikutnya. Pada
   `trap '…' DEBUG; kubectl …` di satu baris, kubectl berjalan sebelum trap itu
@@ -605,7 +623,7 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 
 | Pertanyaan | Berkas |
 | --- | --- |
-| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Shell ke container disaring, tetapi terminal SSH dan lokal tidak. Pasang saringan yang sama, atau perbaiki paketnya? | `session/terminal_output_filter.dart`, `features/terminal/`, `features/ssh/` |
+| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Shell ke container dan terminal kubectl disaring, tetapi terminal SSH dan terminal lokal biasa tidak. Pasang saringan yang sama, atau perbaiki paketnya? | `session/terminal_output_filter.dart`, `features/terminal/`, `features/ssh/` |
 | Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SSH dan SFTP biasa; chacha20 sekitar sepuluh kali lebih cepat. Dengan bastion tanpa strict key exchange, chacha20 rentan terhadap Terrapin | `ssh/ssh_connector.dart` |
 | Menutup tab terminal lokal biasa kemungkinan besar meninggalkan shell-nya sampai app ditutup, karena shell interaktif mengabaikan SIGTERM | `features/terminal/local_terminal_session.dart` |
 | Sertifikat di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | `kube/kube_transport.dart` |
@@ -633,6 +651,7 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | Bagian `users` atau `clusters` yang YAML-nya sah tetapi bentuknya salah dianggap kosong, jadi berkas berikutnya dipakai | `kube/kubeconfig.dart` |
 | Satu endpoint yang selalu menjawab 401 bisa menghentikan semua permintaan pengguna plugin `exec` sampai "Coba lagi" | `kube/kube_credentials.dart` |
 | `~` menjadi `/` bila HOME tidak ada | `kube/kubeconfig.dart` |
+| Impersonation belum didukung: header `Impersonate-User`, `-Uid`, `-Group`, dan `-Extra-*` di setiap permintaan, termasuk WebSocket; terminal kubectl harus memakai identitas yang sama | `kube/kube_credentials.dart`, `kube/kube_client.dart` |
 | `KUBERNETES_EXEC_INFO` tidak memuat `spec.cluster` (`provideClusterInfo`) | `kube/kube_credentials.dart` |
 
 ### Tabel, detail, dan ringkasan
@@ -677,7 +696,8 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 
 | Titipan | Berkas |
 | --- | --- |
-| Celah `(zsh)` di bash di bawah 4.4 (§11) | `kube/shell_launch.dart` |
+| Menulis ke PTY memblokir seluruh app bila programnya tidak membaca (§11). Perbaikan sebenarnya: utas penulis atau antrean di `flutter_pty`, juga untuk terminal lokal biasa; pertanyaan di terminal kubectl lalu bisa dihapus | `flutter_pty`, `features/terminal/local_terminal_session.dart`, `features/kube/kubectl_terminal.dart` |
+| Sisa celah `( … )` yang diketik lebih dulu di bash di bawah 4.4 (§11) | `kube/shell_launch.dart` |
 | fish di bawah 3.4 tidak mengenal `set -qf`: pesan galat di tiap pemeriksaan, tanpa jaminan | `kube/shell_launch.dart` |
 | `shopt -s nocasematch` membuat perbandingan di bash mengabaikan huruf besar-kecil, jadi `KUBECONFIG` atau berkas konteks yang hanya berbeda besar-kecil hurufnya bisa lolos sebagai "dijamin"; nameref yang diekspor pada nama `HELM_*` belum diperiksa | `kube/shell_launch.dart` |
 | `readonly IFS` atau daftar hook yang readonly menghilangkan jaminan dengan penjelasan yang keliru (bash dan zsh) | `kube/shell_launch.dart` |
