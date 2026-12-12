@@ -100,6 +100,9 @@ class LogLine {
   /// Perkiraan byte di memori.
   final int cost;
 
+  /// Mungkin berisi huruf selebar dua kolom (CJK, emoji).
+  bool get wide => cost >= text.length * 2 + _lineOverhead;
+
   /// Nomor urut di penyangga, naik terus: kunci stabil untuk daftar dan
   /// pilihan baris walau yang tertua dibuang.
   int get seq => _seq;

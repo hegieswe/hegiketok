@@ -570,47 +570,50 @@ class PanelMessage extends StatelessWidget {
       color: AppTheme.bg,
       alignment: Alignment.center,
       padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              color: (iconColor ?? AppTheme.textFaint).withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(AppTheme.rLg),
-            ),
-            child: Icon(icon, size: 26, color: iconColor ?? AppTheme.textFaint),
-          ),
-          const SizedBox(height: 14),
-          if (title != null) ...[
-            Text(title!,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                    color: AppTheme.textPrimary,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600)),
-            const SizedBox(height: 6),
-          ],
-          SizedBox(
-            width: 360,
-            child: Text(message,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 13)),
-          ),
-          if (onAction != null) ...[
-            const SizedBox(height: 16),
-            OutlinedButton.icon(
-              onPressed: onAction,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: AppTheme.textPrimary,
-                side: BorderSide(color: AppTheme.border),
+      // Di area pendek (mis. di atas dock) pesannya digulir, bukan meluber.
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: (iconColor ?? AppTheme.textFaint).withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(AppTheme.rLg),
               ),
-              icon: const Icon(Icons.refresh_rounded, size: 15),
-              label: Text(actionLabel ?? 'Coba lagi'),
+              child: Icon(icon, size: 26, color: iconColor ?? AppTheme.textFaint),
             ),
+            const SizedBox(height: 14),
+            if (title != null) ...[
+              Text(title!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: AppTheme.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+            ],
+            SizedBox(
+              width: 360,
+              child: Text(message,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppTheme.textMuted, fontSize: 13)),
+            ),
+            if (onAction != null) ...[
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: onAction,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.textPrimary,
+                  side: BorderSide(color: AppTheme.border),
+                ),
+                icon: const Icon(Icons.refresh_rounded, size: 15),
+                label: Text(actionLabel ?? 'Coba lagi'),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

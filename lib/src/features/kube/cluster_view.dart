@@ -9,6 +9,7 @@ import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kubeconfig.dart' show isUnencrypted;
 import '../../kube/list_permissions.dart';
+import '../../kube/log_session.dart' show LogSession;
 import '../../kube/overview.dart';
 import '../../kube/protection.dart';
 import '../../kube/relations.dart';
@@ -17,8 +18,10 @@ import '../../kube/resource_store.dart';
 import '../../ssh/handshake_stepper.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'cluster_dock.dart';
 import 'cluster_overview.dart';
 import 'cluster_settings_dialog.dart' show kubeServerLabel;
+import 'log_launcher.dart';
 import 'namespace_picker.dart';
 import 'protection_banner.dart';
 import 'resource_detail.dart';
@@ -116,6 +119,8 @@ class ClusterView extends StatefulWidget {
     this.globalReadOnly = false,
     this.onOpenSettings,
     this.hiddenPauseAfter = kHiddenPauseAfter,
+    this.dock,
+    this.logs,
   });
 
   final ClusterSession session;
@@ -129,6 +134,10 @@ class ClusterView extends StatefulWidget {
 
   /// Lama tersembunyi sebelum watch dijeda (dipersingkat di tes).
   final Duration hiddenPauseAfter;
+
+  /// Dock bawah dan pembuka log, milik tab; null = tidak ada.
+  final DockController? dock;
+  final LogLauncher? logs;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -186,6 +195,7 @@ class _ClusterViewState extends State<ClusterView> {
   @override
   void initState() {
     super.initState();
+    widget.dock?.suspend(false); // tampilan sebelumnya mungkin dijeda
     _session.addListener(_onSession);
     HardwareKeyboard.instance.addHandler(_onKey);
     _onSession();
@@ -217,6 +227,7 @@ class _ClusterViewState extends State<ClusterView> {
     _hiddenTimer = null;
     if (visible) {
       _paused.value = false;
+      widget.dock?.suspend(false);
       _store?.resume();
     } else {
       // Tab tidak tampil lama: hentikan watch (koneksi ditutup), objek
@@ -224,6 +235,7 @@ class _ClusterViewState extends State<ClusterView> {
       _hiddenTimer = Timer(widget.hiddenPauseAfter, () {
         _hiddenTimer = null;
         _store?.pause();
+        widget.dock?.suspend(true);
         setState(() => _paused.value = true);
       });
     }
@@ -601,6 +613,15 @@ class _ClusterViewState extends State<ClusterView> {
       replaced: d.replaced,
       onReopen: d.replacement == null ? null : _reopen,
       paused: _paused,
+      actions: [
+        if (widget.logs case final logs? when LogSession.supports(d.entry.type))
+          LogButton(
+            launcher: logs,
+            type: d.entry.type,
+            object: o,
+            deleted: d.deleted,
+          ),
+      ],
     );
   }
 
@@ -667,6 +688,10 @@ class _ClusterViewState extends State<ClusterView> {
   bool _onKey(KeyEvent e) {
     if (e is! KeyDownEvent) return false;
     if (!mounted || !_visible) return false;
+    // Papan ketik milik isi dock (mis. "/" dan Esc di shell), atau tabelnya
+    // sedang tertutup dock.
+    final dock = widget.dock;
+    if (dock != null && (dock.hasFocus || dock.maximized)) return false;
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
     // Laci (mis. pengaturan) terbuka di atas tab ini: tombolnya milik laci.
     final scaffold = Scaffold.maybeOf(context);
@@ -732,7 +757,16 @@ class _ClusterViewState extends State<ClusterView> {
         children: [
           ?banner,
           ?_insecure(),
-          Expanded(child: _content()),
+          Expanded(
+            child: switch (widget.dock) {
+              null => _content(),
+              final dock => ClusterDock(
+                controller: dock,
+                onLeave: _tableFocus.requestFocus,
+                child: _content(),
+              ),
+            },
+          ),
         ],
       ),
     );
@@ -866,95 +900,98 @@ class _ClusterViewState extends State<ClusterView> {
       color: AppTheme.bg,
       alignment: Alignment.center,
       padding: const EdgeInsets.all(24),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: AppTheme.danger.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(AppTheme.rMd),
-                  ),
-                  child: Icon(
-                    Icons.link_off_rounded,
-                    size: 18,
-                    color: AppTheme.danger,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Flexible(
-                  child: Text(
-                    lost
-                        ? 'Koneksi ke ${_session.context.name} terputus'
-                        : 'Gagal tersambung ke ${_session.context.name}',
-                    style: TextStyle(
-                      color: AppTheme.textPrimary,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
+      // Area pendek (mis. di atas dock): digulir, bukan meluber.
+      child: SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: AppTheme.danger.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(AppTheme.rMd),
+                    ),
+                    child: Icon(
+                      Icons.link_off_rounded,
+                      size: 18,
+                      color: AppTheme.danger,
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            if (_session.progress.steps.isNotEmpty) ...[
-              HandshakeStepper(
-                progress: _session.progress,
-                showFailureDetail: false,
-              ),
-              const SizedBox(height: 14),
-            ],
-            Text(
-              f.message,
-              style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
-            ),
-            if (f.hint != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                f.hint!,
-                style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
-              ),
-            ],
-            if (auto != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                auto,
-                key: const Key('kube.autoRetry'),
-                style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
-              ),
-            ],
-            const SizedBox(height: 18),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: _reconnect,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: AppTheme.textPrimary,
-                    side: BorderSide(color: AppTheme.border),
-                  ),
-                  icon: const Icon(Icons.refresh_rounded, size: 15),
-                  label: Text(lost ? 'Sambungkan ulang' : 'Coba lagi'),
-                ),
-                if (widget.onOpenSettings != null)
-                  TextButton.icon(
-                    onPressed: widget.onOpenSettings,
-                    style: TextButton.styleFrom(
-                      foregroundColor: AppTheme.textMuted,
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Text(
+                      lost
+                          ? 'Koneksi ke ${_session.context.name} terputus'
+                          : 'Gagal tersambung ke ${_session.context.name}',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                    icon: const Icon(Icons.tune_rounded, size: 15),
-                    label: const Text('Pengaturan cluster'),
                   ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (_session.progress.steps.isNotEmpty) ...[
+                HandshakeStepper(
+                  progress: _session.progress,
+                  showFailureDetail: false,
+                ),
+                const SizedBox(height: 14),
               ],
-            ),
-          ],
+              Text(
+                f.message,
+                style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
+              ),
+              if (f.hint != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  f.hint!,
+                  style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
+                ),
+              ],
+              if (auto != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  auto,
+                  key: const Key('kube.autoRetry'),
+                  style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
+                ),
+              ],
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _reconnect,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppTheme.textPrimary,
+                      side: BorderSide(color: AppTheme.border),
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 15),
+                    label: Text(lost ? 'Sambungkan ulang' : 'Coba lagi'),
+                  ),
+                  if (widget.onOpenSettings != null)
+                    TextButton.icon(
+                      onPressed: widget.onOpenSettings,
+                      style: TextButton.styleFrom(
+                        foregroundColor: AppTheme.textMuted,
+                      ),
+                      icon: const Icon(Icons.tune_rounded, size: 15),
+                      label: const Text('Pengaturan cluster'),
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1419,6 +1456,11 @@ class _ClusterViewState extends State<ClusterView> {
       selectedKey: _selectedKey,
       onHighlight: (key) => setState(() => _selectedKey = key),
       onSelect: _openDetail,
+      onLog: switch (widget.logs) {
+        final logs? when LogSession.supports(type) =>
+          (o) => unawaited(logs.open(context, type, o)),
+        _ => null,
+      },
       focusNode: _tableFocus,
     );
   }

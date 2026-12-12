@@ -35,6 +35,7 @@ import '../support/app_harness.dart';
 import '../support/demo_panels.dart';
 import '../support/demo_sessions.dart';
 import '../support/fake_kube_api.dart';
+import '../support/fake_pod_logs.dart';
 import '../support/kube_view_fixtures.dart';
 import '../support/silent_ssh.dart';
 import '../support/visual.dart';
@@ -798,6 +799,136 @@ void main() {
     await pumpCluster(tester, theme, api,
         name: 'acme-prod', width: 800, height: 520);
     await shoot(tester, 'kube-cluster-min-$theme');
+    await closeCluster(tester, api);
+  });
+
+  // ── Dock log ───────────────────────────────────────────────────────────
+  /// Deployment `web` dengan tiga pod yang menulis log, plus [extra] pod.
+  FakePodLogs seedLogs(FakeKubeApi api, {int extra = 0}) {
+    seedDetail(api);
+    final logs = FakePodLogs(api)
+      ..clock =
+          DateTime.now()
+                  .subtract(const Duration(minutes: 2))
+                  .microsecondsSinceEpoch *
+              1000;
+    void put(String name, String uid, {Map<String, Map<String, dynamic>> states = const {}}) =>
+        api.emit(
+          FakeKubeApi.pods,
+          fakePod(logs, name,
+              uid: uid,
+              ns: 'default',
+              owner: 'rs-1',
+              labels: const {'app': 'web'},
+              containers: const ['app', 'proxy'],
+              states: states),
+        );
+    const pods = ['web-1-a', 'web-1-b', 'web-layanan-pembayaran-7d9f8b6c5-x2x4z'];
+    const lines = [
+      'INFO  permintaan selesai method=GET path=/api/pesanan status=200 ms=12',
+      'INFO  permintaan selesai method=POST path=/api/keranjang status=201 ms=48',
+      'WARN  antrean hampir penuh kedalaman=870 batas=1000',
+      '{"level":"error","pesan":"gagal menghubungi gudang","percobaan":3,"rincian":"waktu tunggu 5 detik habis saat membaca balasan; permintaan akan diulang dengan jeda yang makin panjang sampai lima kali","layanan":"pembayaran"}',
+      'DEBUG tembolok kena kunci=produk:1042',
+    ];
+    for (var i = 0; i < 90; i++) {
+      logs.clock += 731000000;
+      logs.write(pods[i % 3], lines[i % lines.length],
+          container: i % 7 == 3 ? 'proxy' : 'app');
+    }
+    put(pods[0], 'pod-a');
+    put(pods[1], 'pod-b', states: {
+      'proxy': {
+        'waiting': {'reason': 'ImagePullBackOff'},
+      },
+    });
+    put(pods[2], 'pod-c');
+    for (var i = 0; i < extra; i++) {
+      logs.write('web-1-tambahan-$i', lines[i % lines.length]);
+      put('web-1-tambahan-$i', 'pod-x$i');
+    }
+    return logs;
+  }
+
+  Future<void> openWebLog(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('kube.nav.apps/deployments')));
+    final cell = find.descendant(
+        of: find.byKey(const Key('kube.table')), matching: find.text('web'));
+    await pumpUntil(tester, () => cell.evaluate().isNotEmpty,
+        reason: 'deployment web');
+    await tester.tap(cell);
+    await pumpReal(tester, 8);
+    await tester.tap(find.byKey(const Key('kube.detail.log')));
+    await pumpUntil(tester,
+        () => find.textContaining('tembolok').evaluate().isNotEmpty,
+        reason: 'baris log');
+    await pumpReal(tester, 20);
+  }
+
+  Future<void> tapLog(WidgetTester tester, String id) async {
+    await tester.tap(find.byKey(Key('kube.log.$id')));
+    await pumpReal(tester, 25);
+  }
+
+  scene('kube log', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    await pumpCluster(tester, theme, api, width: 1440, height: 900);
+    await openWebLog(tester);
+    await shoot(tester, 'kube-log-$theme');
+    await tapLog(tester, 'time');
+    await tapLog(tester, 'sources');
+    await tester.tap(find.textContaining('antrean hampir penuh').last);
+    await pumpReal(tester, 15);
+    await shoot(tester, 'kube-log-sources-$theme');
+    await tapLog(tester, 'wrap');
+    await tapLog(tester, 'regex');
+    await tester.enterText(find.byKey(const Key('kube.log.filter')), '(error');
+    await tester.tap(find.byKey(const Key('kube.dock.maximize')));
+    await pumpReal(tester, 15);
+    await shoot(tester, 'kube-log-max-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube log banyak sumber', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api, extra: 40);
+    await pumpCluster(tester, theme, api, waitRows: false);
+    await pumpUntil(tester, () => find.text('web-1-a').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await openWebLog(tester);
+    await tapLog(tester, 'sources');
+    await tapLog(tester, 'pause');
+    await shoot(tester, 'kube-log-many-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube log tanpa izin', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    api.accessPolicy = (a) => a['subresource'] != 'log';
+    await pumpCluster(tester, theme, api);
+    await tester.tap(find.text('web-1-a'));
+    await pumpReal(tester, 20);
+    await shoot(tester, 'kube-log-denied-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube log jendela terkecil', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    await pumpCluster(tester, theme, api,
+        namespace: 'default', width: 800, height: 520, waitRows: false);
+    await pumpUntil(tester, () => find.text('web-1-b').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await openWebLog(tester);
+    await shoot(tester, 'kube-log-min-$theme');
+    await tapLog(tester, 'sources');
+    await shoot(tester, 'kube-log-min-sources-$theme');
+    await tapLog(tester, 'sources');
+    await tester.tap(find.byKey(const Key('kube.dock.maximize')));
+    await tapLog(tester, 'previous');
+    await shoot(tester, 'kube-log-min-max-$theme');
     await closeCluster(tester, api);
   });
 

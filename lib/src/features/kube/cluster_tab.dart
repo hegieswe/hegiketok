@@ -9,8 +9,10 @@ import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
+import 'cluster_dock.dart';
 import 'cluster_settings_dialog.dart';
 import 'cluster_view.dart';
+import 'log_launcher.dart';
 
 /// Tab workspace untuk satu konteks Kubernetes. Menyambung saat dibuat (yaitu
 /// saat pengguna membuka cluster), memutus semuanya saat ditutup.
@@ -32,6 +34,16 @@ class ClusterTab implements WorkspaceTab {
         .protection,
     globalReadOnly: () => _container?.read(globalReadOnlyProvider) ?? true,
     routeIdentity: () => session.routeIdentity,
+  );
+
+  /// Log, shell, port-forward, dan terminal tab ini; hidup selama tab.
+  final dock = DockController();
+
+  late final logs = LogLauncher(
+    session: session,
+    access: access,
+    dock: dock,
+    settings: () => _container?.read(clusterSettingsRepositoryProvider),
   );
 
   ProviderContainer? _container;
@@ -91,6 +103,8 @@ class ClusterTab implements WorkspaceTab {
           session: session,
           settings: settings.forContext(session.context),
           globalReadOnly: globalReadOnly,
+          dock: dock,
+          logs: logs,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
         ),
@@ -100,6 +114,8 @@ class ClusterTab implements WorkspaceTab {
 
   @override
   void dispose() {
+    logs.dispose();
+    dock.dispose(); // isinya memakai sesi
     _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
     session.removeListener(access.refresh);
     access.dispose();
