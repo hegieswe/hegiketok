@@ -45,6 +45,7 @@ void main() {
       'Jaringan',
       'Cluster',
       'Custom Resources',
+      'Lainnya',
     ]);
     expect(_sec(nav, 'Workloads').entries.map((e) => e.label).toList(), [
       'Pods',
@@ -69,7 +70,35 @@ void main() {
     expect(all, isNot(contains('bindings')));
   });
 
-  test('metrics tidak muncul; CRD dikelompokkan per grup terurut', () {
+  test('tipe bawaan tanpa tempat tampil di "Lainnya", tidak ada yang hilang '
+      'atau ganda', () {
+    final d = KubeDiscovery(
+      types: [
+        ..._core().types,
+        _t('storage.k8s.io', 'csidrivers', kind: 'CSIDriver'),
+        _t('', 'replicationcontrollers', kind: 'ReplicationController'),
+        _t('', 'events', kind: 'Event'),
+        _t('events.k8s.io', 'events', kind: 'Event'),
+        _t('flowcontrol.apiserver.k8s.io', 'flowschemas', kind: 'FlowSchema'),
+      ],
+    );
+    final nav = buildNavigation(d);
+    expect(
+      _sec(nav, 'Lainnya').entries.map((e) => e.label),
+      containsAllInOrder(['CSIDriver', 'FlowSchema', 'ReplicationController']),
+    );
+    expect(nav.last.title, 'Lainnya');
+    final shown = [for (final s in nav) ...s.entries.map((e) => e.type)];
+    expect(shown.toSet(), hasLength(shown.length), reason: 'tidak ganda');
+    expect(shown.where((t) => t.plural == 'events'), hasLength(1));
+    final missing = d.types.where(
+      (t) =>
+          t.supports('list') && t.plural != 'events' && !shown.contains(t),
+    );
+    expect(missing, isEmpty);
+  });
+
+  test('metrik bukan Custom Resource; CRD dikelompokkan per grup terurut', () {
     final cr = _sec(buildNavigation(_core()), 'Custom Resources');
     expect(cr.entries.map((e) => e.type.group).toList(), [
       'a.example.com',

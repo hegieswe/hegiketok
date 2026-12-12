@@ -63,6 +63,9 @@ class _Feed {
   Timer? retryTimer;
   Completer<void>? listDone;
 
+  /// Giliran LIST ([KubeClient.listGate]) yang dipegang atau ditunggu.
+  KubeTicket? ticket;
+
   /// Percobaan beruntun (sambung ulang watch / LIST ulang karena 410) yang
   /// tidak menghasilkan watch sehat. Hanya watch sehat atau [retry] yang
   /// mengembalikannya ke 0.
@@ -84,6 +87,7 @@ class _Feed {
     // cancel(); abaikan agar tidak jadi galat async tak tertangani.
     listSub?.cancel().ignore();
     watchSub?.cancel().ignore();
+    releaseTurn();
     watching = false;
     listSub = null;
     watchSub = null;
@@ -91,6 +95,12 @@ class _Feed {
     retryTimer = null;
     loading = false;
     _finishList();
+  }
+
+  void releaseTurn() {
+    final t = ticket;
+    ticket = null;
+    t?.release();
   }
 
   void _finishList() {
@@ -107,11 +117,14 @@ class ResourceStore extends ChangeNotifier {
     Set<String> namespaces = const {},
     this.fieldSelector,
     this.pageSize = 500,
+    this.pollInterval = const Duration(minutes: 1),
     this.notifyInterval = const Duration(milliseconds: 50),
     Duration Function(int attempt)? backoff,
     DateTime Function()? now,
   }) : _backoff = backoff ?? defaultWatchBackoff,
-       _now = now ?? DateTime.now {
+       _now = now ?? DateTime.now,
+       // Verb tidak diumumkan sama sekali: anggap bisa di-watch.
+       _polled = type.verbs.isNotEmpty && !type.supports('watch') {
     final scoped = type.namespaced && namespaces.isNotEmpty;
     _feeds = [
       if (scoped)
@@ -129,6 +142,18 @@ class ResourceStore extends ChangeNotifier {
 
   /// Jumlah objek per halaman LIST.
   final int pageSize;
+
+  /// Selang LIST ulang untuk tipe yang tidak bisa di-watch ([polled]).
+  final Duration pollInterval;
+
+  /// Tipe ini tidak mendukung `watch`: [items] disegarkan tiap
+  /// [pollInterval] atau lewat [retry], tidak pernah [live].
+  bool get polled => _polled;
+  bool _polled;
+
+  /// Kapan LIST terakhir selesai utuh.
+  DateTime? get listedAt => _listedAt;
+  DateTime? _listedAt;
 
   /// Jarak minimum antar-notifikasi listener.
   final Duration notifyInterval;
@@ -280,6 +305,11 @@ class ResourceStore extends ChangeNotifier {
       ..loading = true
       ..complete = false;
     _updateLive();
+    f.ticket = client.listGate.enter(() => _startList(f, gen, done));
+    return done.future;
+  }
+
+  void _startList(_Feed f, int gen, Completer<void> done) {
     final seen = <String>{};
     f.listSub = client
         .listPages(
@@ -315,8 +345,13 @@ class ResourceStore extends ChangeNotifier {
                 ..goneStreak = 0
                 ..listedAt = (Stopwatch()..start())
                 ..listSub = null;
-              f._finishList();
-              if (page.resourceVersion.isEmpty) {
+              _listedAt = _now();
+              f
+                ..releaseTurn()
+                .._finishList();
+              if (_polled) {
+                _poll(f);
+              } else if (page.resourceVersion.isEmpty) {
                 // Tanpa resourceVersion, watch akan mulai "dari sekarang"
                 // dan diam-diam melewatkan perubahan.
                 f.failure = KubeFailure(
@@ -336,7 +371,9 @@ class ResourceStore extends ChangeNotifier {
           onError: (Object e) {
             if (_stale(f, gen)) return;
             final failure = describeKubeError(e, context: client.context);
-            f.listSub = null;
+            f
+              ..listSub = null
+              ..releaseTurn();
             if (failure.kind == KubeFailureKind.gone &&
                 f.goneStreak < _maxGoneRelists) {
               // Token `continue` kedaluwarsa: mulai dari awal, tetap
@@ -356,11 +393,31 @@ class ResourceStore extends ChangeNotifier {
               ..loading = false
               ..failure = failure;
             f._finishList();
+            if (_polled && !_permanent(failure)) _poll(f);
             _changed();
           },
           cancelOnError: true,
         );
-    return done.future;
+  }
+
+  /// Tidak akan pulih sendiri: tunggu [retry] dari pengguna.
+  static bool _permanent(KubeFailure f) => switch (f.kind) {
+    KubeFailureKind.auth ||
+    KubeFailureKind.forbidden ||
+    KubeFailureKind.notFound ||
+    KubeFailureKind.tooOld => true,
+    _ => false,
+  };
+
+  /// Jadwalkan LIST berikutnya untuk tipe tanpa `watch`.
+  void _poll(_Feed f) {
+    final gen = f.generation;
+    f.retryTimer?.cancel();
+    f.retryTimer = Timer(pollInterval, () {
+      if (_stale(f, gen) || _paused) return;
+      f.retryTimer = null;
+      unawaited(_list(f));
+    });
   }
 
   bool _stale(_Feed f, int gen) => _disposed || f.generation != gen;
@@ -412,18 +469,18 @@ class ResourceStore extends ChangeNotifier {
               ..watching = false;
             _updateLive();
             final failure = describeKubeError(e, context: client.context);
-            switch (failure.kind) {
-              case KubeFailureKind.gone:
-                _gone(f, gen);
-              case KubeFailureKind.auth ||
-                  KubeFailureKind.forbidden ||
-                  KubeFailureKind.notFound ||
-                  KubeFailureKind.tooOld:
-                // Tidak akan pulih sendiri; tunggu retry().
-                f.failure = failure;
-                _changed();
-              default:
-                _reconnect(f, gen);
+            if (failure.status == 405) {
+              // Diumumkan bisa, ternyata tidak.
+              _polled = true;
+              _poll(f);
+              _changed();
+            } else if (failure.kind == KubeFailureKind.gone) {
+              _gone(f, gen);
+            } else if (_permanent(failure)) {
+              f.failure = failure;
+              _changed();
+            } else {
+              _reconnect(f, gen);
             }
           },
           onDone: () {

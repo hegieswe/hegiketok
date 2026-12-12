@@ -12,6 +12,10 @@ String namespaceSelectionLabel(Set<String> selected) {
       : '${sorted.first} +${sorted.length - 1}';
 }
 
+/// Di atas ini pemilih memperingatkan: tiap namespace memakai satu koneksi
+/// pantauan sendiri.
+const kManyNamespaces = 20;
+
 final _dnsLabel = RegExp(r'^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$');
 
 /// Tombol pemilih namespace (multi). Klik nama = pilih hanya namespace itu;
@@ -269,6 +273,17 @@ class _NamespacePopoverState extends State<_NamespacePopover> {
               ),
             ),
             Divider(height: 1, color: AppTheme.border),
+            if (_draft.length > kManyNamespaces)
+              Padding(
+                key: const Key('kube.ns.many'),
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+                child: Text(
+                  '${_draft.length} namespace dicentang. Masing-masing dipantau '
+                  'lewat koneksi sendiri, jadi memuatnya lebih lama.'
+                  '${widget.canListAll ? ' "Semua namespace" lebih ringan.' : ''}',
+                  style: TextStyle(color: AppTheme.warning, fontSize: 11.5),
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
               child: Row(

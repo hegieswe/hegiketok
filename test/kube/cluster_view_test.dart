@@ -267,8 +267,11 @@ void main() {
       () => find.text('api-0').evaluate().isEmpty,
       reason: 'team-a hilang',
     );
-    await pumpUntil(tester, () => api.activeWatches == 1, reason: '1 watch');
-    expect(find.text('db-0'), findsOneWidget);
+    await pumpUntil(
+      tester,
+      () => api.activeWatches == 1 && find.text('db-0').evaluate().isNotEmpty,
+      reason: '1 watch, team-b tampil',
+    );
 
     // "Semua namespace".
     await tester.tap(find.byKey(const Key('kube.ns-picker')));

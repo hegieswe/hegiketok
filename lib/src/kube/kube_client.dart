@@ -228,6 +228,21 @@ class KubeClient {
   /// Batas waktu per group-version saat discovery jalur lama.
   static const groupDiscoveryTimeout = Duration(seconds: 10);
 
+  /// Permintaan discovery jalur lama yang berjalan serentak, dan batas waktu
+  /// seluruhnya (sisanya dilaporkan tidak tersedia).
+  static const discoveryConcurrency = 8;
+  static const discoveryBudget = Duration(seconds: 60);
+
+  /// Batas waktu satu halaman LIST yang datanya masih terus mengalir.
+  static const listPageCap = Duration(minutes: 5);
+
+  /// Halaman LIST tidak diperkecil di bawah ini.
+  static const _minPageSize = 50;
+
+  /// Giliran LIST awal untuk store (satu per namespace): memilih puluhan
+  /// namespace tidak membuka puluhan LIST sekaligus.
+  final listGate = KubeGate(6);
+
   /// Batas waktu memperoleh kredensial (plugin exec 120 dtk + cadangan).
   static const credentialTimeout = Duration(seconds: 130);
 
@@ -299,6 +314,9 @@ class KubeClient {
     }
   }
 
+  /// Jenis resource server ini: satu entri per (grup, plural). Grup yang
+  /// melayani beberapa versi digabung — versi pilihan server didahulukan,
+  /// versi lain hanya untuk tipe yang tidak ada di sana.
   Future<KubeDiscovery> discover() => _parsing(() async {
     final core = await _json('GET', '/api', accept: _aggregatedAccept);
     if (core['kind'] == 'APIGroupDiscoveryList') {
@@ -313,12 +331,22 @@ class KubeClient {
       if (groups?['kind'] == 'APIGroupDiscoveryList') {
         final types = <KubeResourceType>[];
         final names = <String>{};
+        final unavailable = <String>[];
         for (final list in [core, groups!]) {
           for (final g in (list['items'] as List? ?? const [])) {
-            _parseAggregated(g as Map<String, dynamic>, types, names);
+            _parseAggregated(
+              g as Map<String, dynamic>,
+              types,
+              names,
+              unavailable,
+            );
           }
         }
-        return KubeDiscovery(types: types, groups: names);
+        return KubeDiscovery(
+          types: types,
+          groups: names,
+          unavailable: unavailable,
+        );
       }
     }
     return _discoverLegacy();
@@ -328,68 +356,122 @@ class KubeClient {
     Map<String, dynamic> g,
     List<KubeResourceType> out,
     Set<String> names,
+    List<String> unavailable,
   ) {
     final group = (g['metadata']?['name'] as String?) ?? '';
     names.add(group);
-    final versions = g['versions'] as List? ?? const [];
-    if (versions.isEmpty) return;
-    // Versi pertama adalah versi pilihan (preferred).
-    final v = versions.first as Map<String, dynamic>;
-    final version = v['version'] as String? ?? '';
-    for (final r in (v['resources'] as List? ?? const [])) {
-      final m = r as Map<String, dynamic>;
-      final plural = m['resource'] as String? ?? '';
-      if (plural.isEmpty || plural.contains('/')) continue;
-      out.add(
-        KubeResourceType(
-          group: group,
-          version: version,
-          kind: (m['responseKind']?['kind'] as String?) ?? '',
-          plural: plural,
-          namespaced: m['scope'] == 'Namespaced',
-          verbs: [...?(m['verbs'] as List?)?.cast<String>()],
-        ),
-      );
+    final seen = <String>{};
+    // Urutan versi dari server = urutan pilihan (preferred dulu).
+    for (final x in (g['versions'] as List? ?? const [])) {
+      final v = x as Map<String, dynamic>;
+      final version = v['version'] as String? ?? '';
+      if (v['freshness'] == 'Stale') {
+        // Server agregasinya tidak menjawab: isinya (bila ada) sudah basi.
+        unavailable.add(group.isEmpty ? version : '$group/$version');
+        continue;
+      }
+      for (final r in (v['resources'] as List? ?? const [])) {
+        final m = r as Map<String, dynamic>;
+        final plural = m['resource'] as String? ?? '';
+        if (plural.isEmpty || plural.contains('/') || !seen.add(plural)) {
+          continue;
+        }
+        out.add(
+          KubeResourceType(
+            group: group,
+            version: version,
+            kind: (m['responseKind']?['kind'] as String?) ?? '',
+            plural: plural,
+            namespaced: m['scope'] == 'Namespaced',
+            verbs: [...?(m['verbs'] as List?)?.cast<String>()],
+          ),
+        );
+      }
     }
   }
 
+  /// Discovery satu permintaan per group-version (server lama, atau proxy yang
+  /// menghalangi bentuk aggregated). Cluster OpenShift bisa punya ±90 grup:
+  /// permintaannya dibatasi [discoveryConcurrency] agar tidak membuka puluhan
+  /// koneksi sekaligus.
   Future<KubeDiscovery> _discoverLegacy() async {
     final core = await _json('GET', '/api/v1');
     final apis = await _json('GET', '/apis');
-    final types = <KubeResourceType>[..._parseResourceList('', 'v1', core)];
     final names = <String>{''};
-    final preferred = <(String, String)>[];
+    // (grup, versi) per grup, versi pilihan dulu.
+    final wanted = <List<(String, String)>>[];
     for (final g in (apis['groups'] as List? ?? const [])) {
       final m = g as Map<String, dynamic>;
       final name = m['name'] as String? ?? '';
       names.add(name);
-      final pv =
-          m['preferredVersion']?['version'] as String? ??
-          ((m['versions'] as List?)?.firstOrNull?['version'] as String?);
-      if (pv != null) preferred.add((name, pv));
+      final preferred = m['preferredVersion']?['version'] as String?;
+      wanted.add([
+        for (final v in {
+          ?preferred,
+          for (final v in (m['versions'] as List? ?? const []))
+            ?(v as Map<String, dynamic>)['version'] as String?,
+        })
+          (name, v),
+      ]);
     }
-    final unavailable = <String>[];
-    final lists = await Future.wait([
-      for (final (g, v) in preferred)
-        _json(
-          'GET',
-          '/apis/$g/$v',
-          timeout: groupDiscoveryTimeout,
-        ).then<Map<String, dynamic>?>(
-          (j) => j,
-          onError: (Object e) {
+
+    final results = <(String, String), Map<String, dynamic>>{};
+    final clock = Stopwatch()..start();
+    Future<List<(String, String)>> load(List<(String, String)> jobs) async {
+      final again = <(String, String)>[];
+      var next = 0;
+      Future<void> worker() async {
+        while (next < jobs.length && clock.elapsed < discoveryBudget) {
+          final job = jobs[next++];
+          try {
+            results[job] = await _json(
+              'GET',
+              '/apis/${job.$1}/${job.$2}',
+              timeout: groupDiscoveryTimeout,
+            );
+          } on KubeFailure catch (e) {
             // API agregasi yang mati (mis. metrics-server) tidak boleh
             // menggagalkan seluruh discovery; galat auth tetap dilempar.
-            if (e is KubeFailure && e.kind == KubeFailureKind.auth) throw e;
-            unavailable.add('$g/$v');
-            return null;
-          },
-        ),
+            if (e.kind == KubeFailureKind.auth) {
+              next = jobs.length;
+              rethrow;
+            }
+            if (e.kind != KubeFailureKind.forbidden &&
+                e.kind != KubeFailureKind.notFound) {
+              again.add(job);
+            }
+          }
+        }
+      }
+
+      await Future.wait([
+        for (var i = 0; i < discoveryConcurrency; i++) worker(),
+      ]);
+      return again;
+    }
+
+    // Versi pilihan semua grup dulu: bila waktunya habis, yang terlewat
+    // hanyalah versi tambahan.
+    final again = await load([
+      for (final g in wanted) ...g.take(1),
+      for (final g in wanted) ...g.skip(1),
     ]);
-    for (var i = 0; i < preferred.length; i++) {
-      final j = lists[i];
-      if (j == null) continue;
-      types.addAll(_parseResourceList(preferred[i].$1, preferred[i].$2, j));
+    if (again.isNotEmpty) await load(again);
+
+    final types = <KubeResourceType>[..._parseResourceList('', 'v1', core)];
+    final unavailable = <String>[];
+    for (final g in wanted) {
+      final seen = <String>{};
+      for (final job in g) {
+        final j = results[job];
+        if (j == null) {
+          unavailable.add('${job.$1}/${job.$2}');
+          continue;
+        }
+        for (final t in _parseResourceList(job.$1, job.$2, j)) {
+          if (seen.add(t.plural)) types.add(t);
+        }
+      }
     }
     return KubeDiscovery(types: types, groups: names, unavailable: unavailable);
   }
@@ -447,34 +529,86 @@ class KubeClient {
   /// LIST bertahap: satu [KubeListPage] per halaman ([limit] objek), hingga
   /// halaman terakhir. Body besar di-decode di isolate. Galat dilempar ke
   /// stream sebagai [KubeFailure] (410 = token `continue` kedaluwarsa →
-  /// mulai LIST dari awal). Membatalkan langganan menghentikan halaman
-  /// berikutnya; permintaan yang sedang berjalan dibiarkan selesai.
+  /// mulai LIST dari awal).
+  ///
+  /// Batas waktunya [requestTimeout] TANPA DATA, bukan untuk seluruh body:
+  /// halaman besar di link lambat boleh lama selama terus mengalir (paling
+  /// lama [listPageCap]). Halaman yang macet diminta lagi dengan [limit]
+  /// separuhnya. Membatalkan langganan memutus permintaan yang berjalan.
   Stream<KubeListPage> listPages(
     KubeResourceType type, {
     String? namespace,
     int limit = 500,
     String? labelSelector,
     String? fieldSelector,
+  }) {
+    final abort = _Abort();
+    late StreamSubscription<KubeListPage> sub;
+    late final StreamController<KubeListPage> c;
+    c = StreamController(
+      onListen: () => sub = _listPages(
+        type,
+        abort,
+        namespace: namespace,
+        limit: limit,
+        labelSelector: labelSelector,
+        fieldSelector: fieldSelector,
+      ).listen(c.add, onError: c.addError, onDone: c.close),
+      onPause: () => sub.pause(),
+      onResume: () => sub.resume(),
+      onCancel: () {
+        abort.fire();
+        return sub.cancel().then((_) {}, onError: (_) {});
+      },
+    );
+    return c.stream;
+  }
+
+  Stream<KubeListPage> _listPages(
+    KubeResourceType type,
+    _Abort abort, {
+    required String? namespace,
+    required int limit,
+    required String? labelSelector,
+    required String? fieldSelector,
   }) async* {
+    var size = limit;
     String? cont;
     do {
-      final j = await _json(
-        'GET',
-        type.path(namespace: namespace),
-        query: {
-          'limit': '$limit',
-          'continue': ?cont,
-          'labelSelector': ?labelSelector,
-          'fieldSelector': ?fieldSelector,
-        },
-      );
+      Map<String, dynamic>? j;
+      for (var stalls = 0; j == null;) {
+        try {
+          j = await _json(
+            'GET',
+            type.path(namespace: namespace),
+            query: {
+              'limit': '$size',
+              'continue': ?cont,
+              'labelSelector': ?labelSelector,
+              'fieldSelector': ?fieldSelector,
+            },
+            cap: listPageCap,
+            abort: abort,
+          );
+        } on _Stalled catch (e) {
+          // Server yang diam sama sekali cukup dicoba sekali lagi; yang macet
+          // di tengah body biasanya terbantu halaman lebih kecil.
+          final smaller = max(size ~/ 2, _minPageSize);
+          if (smaller >= size || stalls >= (e.partial ? 3 : 1)) {
+            throw _fail(e.error);
+          }
+          stalls++;
+          size = smaller;
+        }
+      }
+      final list = j;
       final page = await _parsing(() async {
-        final meta = j['metadata'] as Map<String, dynamic>? ?? const {};
+        final meta = list['metadata'] as Map<String, dynamic>? ?? const {};
         final next = meta['continue'] as String?;
         cont = next == null || next.isEmpty ? null : next;
         return KubeListPage(
           items: [
-            for (final o in (j['items'] as List? ?? const []))
+            for (final o in (list['items'] as List? ?? const []))
               o as Map<String, dynamic>,
           ],
           resourceVersion: meta['resourceVersion'] as String? ?? '',
@@ -638,6 +772,8 @@ class KubeClient {
     List<int>? body,
     String accept = 'application/json',
     Duration? timeout,
+    Duration? cap,
+    _Abort? abort,
   }) async {
     _Deadline? deadline;
     try {
@@ -648,8 +784,10 @@ class KubeClient {
         body: body,
         accept: accept,
         timeout: timeout ?? requestTimeout,
+        cap: cap,
+        abort: abort,
+        onDeadline: (d) => deadline = d,
       );
-      deadline = d;
       final bytes = await d.readBody(res);
       d.cancel();
       final j = await decodeKubeJson(bytes);
@@ -658,7 +796,13 @@ class KubeClient {
       }
       return j;
     } catch (e) {
-      deadline?.cancel();
+      final d = deadline;
+      d?.cancel();
+      // Pembatalan bukan gangguan jaringan: tidak dilaporkan.
+      if (abort?.fired ?? false) throw describeKubeError(e, context: context);
+      if (cap != null && d != null && e is TimeoutException) {
+        throw _Stalled(e, partial: d.received);
+      }
       throw _fail(e);
     }
   }
@@ -710,6 +854,9 @@ class KubeClient {
     String accept = 'application/json',
     String contentType = 'application/json',
     required Duration timeout,
+    Duration? cap,
+    _Abort? abort,
+    void Function(_Deadline d)? onDeadline,
   }) async {
     final uri = _uri(path, query);
     for (var attempt = 0; ; attempt++) {
@@ -717,7 +864,9 @@ class KubeClient {
       // Sertifikat klien dari plugin exec bisa dirotasi (terdeteksi lewat 401
       // → invalidate → kredensial baru): transport membangun ulang TLS-nya.
       transport.useCredential(cred);
-      final d = _Deadline(timeout);
+      final d = _Deadline(timeout, cap: cap);
+      onDeadline?.call(d);
+      abort?.attach(d);
       final HttpClientResponse res;
       try {
         res = await d.guard(
@@ -825,16 +974,104 @@ class KubeClient {
   }
 }
 
+/// Permintaan LIST yang macet (tidak ada data selama batas waktu).
+class _Stalled implements Exception {
+  _Stalled(this.error, {required this.partial});
+  final TimeoutException error;
+
+  /// Sebagian body sempat diterima.
+  final bool partial;
+}
+
+/// Pembatalan dari luar untuk satu rangkaian permintaan.
+class _Abort {
+  bool fired = false;
+  _Deadline? _current;
+
+  void attach(_Deadline d) {
+    _current = d;
+    if (fired) d._expire();
+  }
+
+  void fire() {
+    fired = true;
+    _current?._expire();
+  }
+}
+
+/// Pembatas sederhana: paling banyak [limit] pemegang giliran sekaligus,
+/// urut kedatangan.
+class KubeGate {
+  KubeGate(this.limit);
+
+  final int limit;
+  int _held = 0;
+  final _waiting = <KubeTicket>[];
+
+  /// Minta giliran; [onTurn] dipanggil (bisa langsung) saat tiba.
+  KubeTicket enter(void Function() onTurn) {
+    final t = KubeTicket._(this, onTurn);
+    _waiting.add(t);
+    _next();
+    return t;
+  }
+
+  void _next() {
+    while (_held < limit && _waiting.isNotEmpty) {
+      _held++;
+      (_waiting.removeAt(0).._has = true)._onTurn();
+    }
+  }
+}
+
+class KubeTicket {
+  KubeTicket._(this._gate, this._onTurn);
+
+  final KubeGate _gate;
+  final void Function() _onTurn;
+  bool _has = false;
+
+  /// Selesai, atau batal selagi menunggu. Boleh dipanggil berulang.
+  void release() {
+    if (!_has) {
+      _gate._waiting.remove(this);
+      return;
+    }
+    _has = false;
+    _gate
+      .._held -= 1
+      .._next();
+  }
+}
+
 /// Batas waktu satu percobaan permintaan. Saat habis: permintaan yang
 /// terpasang di-abort, dan permintaan yang baru terbuka sesudahnya langsung
 /// di-abort ([attach] → false) sehingga tidak ada yang terkirim terlambat.
+///
+/// Dengan [cap], [limit] dihitung ulang tiap kali data body datang, dan
+/// [cap] membatasi seluruhnya.
 class _Deadline {
-  _Deadline(this.limit) {
+  _Deadline(this.limit, {this.cap}) {
     _timer = Timer(limit, _expire);
   }
 
   final Duration limit;
-  late final Timer _timer;
+  final Duration? cap;
+  late Timer _timer;
+  final _age = Stopwatch()..start();
+
+  /// Sebagian body sudah diterima.
+  bool received = false;
+
+  void _progress() {
+    received = true;
+    final cap = this.cap;
+    if (cap == null || expired || !_timer.isActive) return;
+    final left = cap - _age.elapsed;
+    _timer.cancel();
+    _timer = Timer(left < limit ? left : limit, _expire);
+  }
+
   HttpClientRequest? _req;
   final _waiters = <void Function()>{};
   bool expired = false;
@@ -843,6 +1080,7 @@ class _Deadline {
       TimeoutException('Permintaan melewati batas waktu', limit);
 
   void _expire() {
+    _timer.cancel();
     expired = true;
     _req?.abort(error);
     for (final w in List.of(_waiters)) {
@@ -900,7 +1138,10 @@ class _Deadline {
     }
 
     sub = res.listen(
-      b.add,
+      (chunk) {
+        b.add(chunk);
+        _progress();
+      },
       onDone: () {
         _waiters.remove(stop);
         if (!c.isCompleted) c.complete(b.takeBytes());
