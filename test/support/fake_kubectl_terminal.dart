@@ -16,6 +16,7 @@ import 'package:nexus_term/src/kube/kubectl_context.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 
 import 'fake_kube_api.dart';
+import 'temp_dir.dart';
 
 class FakePty implements Pty {
   FakePty(
@@ -220,10 +221,19 @@ users:
     for (final e in work.listSync()) e.path.split('/').last,
   ];
 
+  /// Foldernya dihapus juga bila ada yang tertinggal.
   void dispose() {
-    expect(leftovers, isEmpty, reason: 'berkas sementara tertinggal');
-    expect(ptys.where((p) => !p.dead), isEmpty, reason: 'shell tertinggal');
-    expect(kubectlRan.existsSync(), isFalse, reason: 'kubectl dijalankan');
-    root.deleteSync(recursive: true);
+    var passed = false;
+    try {
+      expect(leftovers, isEmpty, reason: 'berkas sementara tertinggal');
+      expect(ptys.where((p) => !p.dead), isEmpty, reason: 'shell tertinggal');
+      expect(kubectlRan.existsSync(), isFalse, reason: 'kubectl dijalankan');
+      passed = true;
+    } finally {
+      delete(quiet: !passed);
+    }
   }
+
+  /// Hanya menghapus foldernya, untuk tes yang gagal sebelum [dispose].
+  void delete({bool quiet = false}) => deleteTemp(root, quiet: quiet);
 }

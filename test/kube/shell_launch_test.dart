@@ -13,6 +13,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/private_temp_dir.dart';
 import 'package:nexus_term/src/kube/shell_launch.dart';
 
+import '../support/temp_dir.dart';
+
 final _image = Platform.environment['HEGI_SHELL_IMAGE'];
 
 String _sh(String s) => "'${s.replaceAll("'", r"'\''")}'";
@@ -42,15 +44,17 @@ void main() {
     File(overlay).writeAsStringSync(text);
     ours = '$overlay:${tmp.path}/asli \$(touch DIJALANKAN) `id`';
   });
-  tearDown(() async {
-    for (final l in launches) {
-      await l.dispose();
-      for (final p in l.cleanup) {
-        expect(FileSystemEntity.typeSync(p), FileSystemEntityType.notFound);
-      }
-    }
+  tearDown(() {
+    final opened = [...launches];
     launches.clear();
-    tmp.deleteSync(recursive: true);
+    return thenDelete(tmp, () async {
+      for (final l in opened) {
+        await l.dispose();
+        for (final p in l.cleanup) {
+          expect(FileSystemEntity.typeSync(p), FileSystemEntityType.notFound);
+        }
+      }
+    });
   });
 
   /// Folder berisi kubectl, helm, oc, dan k palsu (hanya menggemakan

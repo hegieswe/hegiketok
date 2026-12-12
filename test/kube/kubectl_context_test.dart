@@ -19,6 +19,7 @@ import 'package:nexus_term/src/ssh/ssh_connector.dart';
 
 import '../support/fake_kube_api.dart';
 import '../support/silent_ssh.dart';
+import '../support/temp_dir.dart';
 
 /// kubectl sungguhan, hanya bila diminta: `HEGI_REAL_KUBECTL` berisi path lengkapnya.
 /// Suite biasa tidak pernah menjalankannya. Pemakainya di sini selalu memberi
@@ -125,21 +126,22 @@ void main() {
     level = ProtectionLevel.careful;
     dialed.clear();
   });
-  tearDown(() async {
-    for (final c in made) {
-      await c.dispose();
-    }
-    made.clear();
-    for (final s in sessions) {
-      if (!s.disposed) s.dispose();
-    }
-    sessions.clear();
-    ssh.clear();
-    expect(work.listSync(), isEmpty, reason: 'berkas sementara tertinggal');
-    await echo.close();
-    await api.close();
-    tmp.deleteSync(recursive: true);
-  });
+  tearDown(
+    () => thenDelete(tmp, () async {
+      for (final c in made) {
+        await c.dispose();
+      }
+      made.clear();
+      for (final s in sessions) {
+        if (!s.disposed) s.dispose();
+      }
+      sessions.clear();
+      ssh.clear();
+      expect(work.listSync(), isEmpty, reason: 'berkas sementara tertinggal');
+      await echo.close();
+      await api.close();
+    }),
+  );
 
   File file(String name, String text) => File('${tmp.path}/$name')
     ..createSync(recursive: true)

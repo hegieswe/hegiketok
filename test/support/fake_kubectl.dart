@@ -313,6 +313,17 @@ extension FakeKubectlLab on KubectlLab {
     }
   }
 
+  /// Hentikan paksa kubectl palsu milik lab ini yang masih berjalan, untuk tes
+  /// yang gagal sebelum menutupnya.
+  void killFakes() {
+    for (final pid in [for (final c in calls) c.pid, ?childPid]) {
+      final r = Process.runSync('/bin/ps', ['-o', 'command=', '-p', '$pid']);
+      if ('${r.stdout}'.contains(root.path)) {
+        Process.killPid(pid, ProcessSignal.sigkill);
+      }
+    }
+  }
+
   /// Untuk `kubectlHostProvider`: kubectl palsu ini dijalankan dari app.
   KubectlHost get fakeHost => KubectlHost(
     createContext: host.createContext,
