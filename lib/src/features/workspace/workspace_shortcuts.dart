@@ -60,6 +60,10 @@ const Map<WorkspaceCommand, String> kShortcutLabels = {
   WorkspaceCommand.find: '⌘F',
 };
 
+/// Berpindah antara dock dan tabel di tab cluster. Ditangani dock-nya sendiri,
+/// bukan [matchWorkspaceShortcut].
+const kDockSwitchShortcut = '⌘J';
+
 /// Tempelkan petunjuk pintasan ke sebuah label, mis. `Pengaturan (⌘,)`.
 String withShortcut(String label, WorkspaceCommand command) {
   final hint = kShortcutLabels[command];

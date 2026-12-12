@@ -24,7 +24,8 @@ final class AccessGrant {
   AccessGrant._(this._access, this.action, this.target, this._epoch, this._lease)
     : _issuedAt = _access._clock();
 
-  static const _lifetime = Duration(seconds: 30);
+  /// Umur izin yang belum dipakai.
+  static const lifetime = Duration(seconds: 30);
 
   final KubeAccess _access;
   final KubeAction action;
@@ -44,7 +45,7 @@ final class AccessGrant {
     }
     if (_used ||
         (_lease?._revoked ?? false) ||
-        _access._clock() - _issuedAt > _lifetime) {
+        _access._clock() - _issuedAt > lifetime) {
       throw const AccessDenied(_expired);
     }
     _access._ensure(action, target, _epoch);

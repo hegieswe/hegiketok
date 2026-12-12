@@ -288,7 +288,10 @@ class _ShortcutList extends StatelessWidget {
       ),
       child: Column(
         children: [
-          for (final (label, command) in _rows)
+          for (final (label, keys) in [
+            for (final (l, c) in _rows) (l, kShortcutLabels[c]!),
+            ('Pindah antara dock dan tabel cluster', kDockSwitchShortcut),
+          ])
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 5),
               child: Row(
@@ -314,7 +317,7 @@ class _ShortcutList extends StatelessWidget {
                       border: Border.all(color: AppTheme.border),
                     ),
                     child: Text(
-                      kShortcutLabels[command]!,
+                      keys,
                       style: TextStyle(
                         color: AppTheme.textMuted,
                         fontSize: 11,

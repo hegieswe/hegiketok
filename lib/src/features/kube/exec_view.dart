@@ -14,7 +14,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../terminal/session_view.dart';
 import 'cluster_dock.dart';
-import 'log_launcher.dart' show KubeActionButton;
+import 'kube_action_button.dart';
 import 'log_list.dart' show readableColor;
 
 enum ShellPhase {
@@ -27,7 +27,7 @@ enum ShellPhase {
 }
 
 class ShellDockItem extends ChangeNotifier implements DockItem {
-  /// [grant] dipakai seketika. [confirmed]: pengguna menyetujui dialog
+  /// Lihat [ExecSession] untuk [grant]. [confirmed]: pengguna menyetujui dialog
   /// Produksi untuk shell ini.
   ShellDockItem({
     required KubeClient client,
@@ -77,6 +77,7 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
       namespace: namespace,
       pod: pod,
       container: container,
+      uid: uid,
     )..start();
     for (final n in _signals(s)) {
       n.addListener(_changed);

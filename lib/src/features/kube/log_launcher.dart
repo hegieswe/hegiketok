@@ -10,8 +10,8 @@ import '../../kube/kube_access.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/log_session.dart';
 import '../../kube/protection.dart';
-import '../../theme/app_theme.dart';
 import 'cluster_dock.dart';
+import 'kube_action_button.dart';
 import 'log_dock_item.dart';
 import 'pod_permission.dart';
 import 'resource_summary.dart' show kubeToast;
@@ -49,9 +49,17 @@ class LogLauncher extends ChangeNotifier {
     return _permission.denied(type, object) ? _permission.reason(object) : null;
   }
 
+  /// Ditolak karena izin RBAC, yang bisa diperiksa lagi dengan [open].
+  bool canRecheck(KubeResourceType type, Map<String, dynamic> object) =>
+      access.check(KubeAction.viewLogs) is! Denied &&
+      _permission.denied(type, object);
+
   /// Boleh membaca log [object]? Lihat [PodPermission.check].
-  Future<bool> check(KubeResourceType type, Map<String, dynamic> object) =>
-      _permission.check(type, object);
+  Future<bool> check(
+    KubeResourceType type,
+    Map<String, dynamic> object, {
+    bool again = false,
+  }) => _permission.check(type, object, again: again);
 
   bool _show(String identity) {
     for (final i in dock.items) {
@@ -74,7 +82,7 @@ class LogLauncher extends ChangeNotifier {
     if (!LogSession.supports(type)) return;
     final identity = LogDockItem.identityOf(type, object);
     if (_show(identity)) return;
-    final allowed = await check(type, object);
+    final allowed = await check(type, object, again: true);
     if (_disposed) return;
     final meta = metaOf(object);
     final grant = allowed
@@ -147,7 +155,9 @@ class _LogButtonState extends State<LogButton> {
   @override
   void initState() {
     super.initState();
-    unawaited(widget.launcher.check(widget.type, widget.object));
+    unawaited(
+      widget.launcher.check(widget.type, widget.object, again: true),
+    );
   }
 
   @override
@@ -161,70 +171,12 @@ class _LogButtonState extends State<LogButton> {
       deniedReason: widget.deleted
           ? 'Objek ini sudah dihapus dari cluster.'
           : widget.launcher.denied(widget.type, widget.object),
+      canRecheck:
+          !widget.deleted &&
+          widget.launcher.canRecheck(widget.type, widget.object),
       onTap: () => unawaited(
         widget.launcher.open(context, widget.type, widget.object),
       ),
     ),
   );
-}
-
-/// Tombol aksi di panel detail. Yang tidak boleh tetap terlihat, nonaktif,
-/// dengan [deniedReason] sebagai penjelasan.
-class KubeActionButton extends StatelessWidget {
-  const KubeActionButton({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.tooltip,
-    required this.onTap,
-    this.deniedReason,
-  });
-
-  final IconData icon;
-  final String label;
-  final String tooltip;
-  final VoidCallback onTap;
-  final String? deniedReason;
-
-  @override
-  Widget build(BuildContext context) {
-    final denied = deniedReason != null;
-    final color = denied ? AppTheme.textFaint : AppTheme.textPrimary;
-    return Tooltip(
-      message: deniedReason ?? tooltip,
-      child: Semantics(
-        button: true,
-        enabled: !denied,
-        child: Material(
-          color: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            side: BorderSide(color: AppTheme.border),
-          ),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(AppTheme.rSm),
-            mouseCursor: denied
-                ? SystemMouseCursors.forbidden
-                : SystemMouseCursors.click,
-            onTap: denied ? null : onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    denied ? Icons.lock_outline_rounded : icon,
-                    size: 14,
-                    color: denied ? color : AppTheme.textMuted,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(label, style: TextStyle(color: color, fontSize: 12)),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

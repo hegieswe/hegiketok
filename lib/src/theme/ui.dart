@@ -8,6 +8,20 @@ import 'app_theme.dart';
 /// Panel cukup menyusun komponen ini agar tampilan seragam di seluruh app
 /// dan otomatis benar di mode gelap & terang.
 
+/// [base] dengan garis tegas di sekeliling tombol yang sedang terfokus, agar
+/// jelas tombol mana yang ditekan oleh Enter.
+ButtonStyle withFocusRing(ButtonStyle base) => base.copyWith(
+  side: WidgetStateProperty.resolveWith(
+    (states) => states.contains(WidgetState.focused)
+        ? BorderSide(
+            color: AppTheme.textPrimary,
+            width: 2,
+            strokeAlign: BorderSide.strokeAlignOutside,
+          )
+        : BorderSide.none,
+  ),
+);
+
 /// Kartu permukaan standar: sudut membulat, border halus, bayangan lembut.
 class AppCard extends StatefulWidget {
   const AppCard({

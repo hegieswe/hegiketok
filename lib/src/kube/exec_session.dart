@@ -99,7 +99,8 @@ class ExecEnd {
 
 class ExecSession implements TerminalSession {
   /// [grant] dari [access], untuk `execTarget(namespace, pod, container)`.
-  /// Dipakai saat [start].
+  /// Ditukar setelah [start], begitu ukuran terminal diketahui; bila itu lebih
+  /// lama dari umur izinnya, shell tidak dibuka.
   ExecSession({
     required this._client,
     required this._access,
@@ -107,6 +108,7 @@ class ExecSession implements TerminalSession {
     required this.namespace,
     required this.pod,
     required this.container,
+    required this.uid,
   }) {
     // Dipasang sejak awal: terminal bisa di-layout sebelum [start].
     terminal
@@ -120,6 +122,14 @@ class ExecSession implements TerminalSession {
   final String namespace;
   final String pod;
   final String container;
+
+  /// Pod yang disetujui pengguna. Nama yang sama bisa dipakai lagi oleh pod
+  /// lain, dan API exec tidak menerima uid; lihat [_samePod].
+  final String uid;
+
+  /// Batas memastikan podnya masih yang sama.
+  @visibleForTesting
+  Duration identityTimeout = const Duration(seconds: 10);
 
   @override
   final Terminal terminal = Terminal(maxLines: 10000);
@@ -163,6 +173,7 @@ class ExecSession implements TerminalSession {
   AccessLease? _lease;
   KubeChannel? _channel;
   StreamSubscription<(int, Uint8List)>? _frames;
+  Timer? _sizeTimer;
   bool _started = false;
   bool _opening = false;
   bool _disposed = false;
@@ -175,23 +186,38 @@ class ExecSession implements TerminalSession {
   void start() {
     if (_started || _disposed) return;
     _started = true;
+    // Tanpa bingkai (jendela tersembunyi) ukurannya bisa tidak pernah datang,
+    // dan persetujuan lama tidak boleh dipakai jauh sesudahnya.
+    _sizeTimer = Timer(
+      AccessGrant.lifetime,
+      () => _finish(
+        const ExecEnd(
+          reason:
+              'Shell tidak jadi dibuka: tampilannya belum siap dalam 30 detik '
+              'sejak diminta, jadi izinnya tidak berlaku lagi. Buka lagi bila '
+              'masih diperlukan.',
+        ),
+      ),
+    );
+    _openOnce();
+  }
+
+  void _openOnce() {
+    if (!_started || _opening || _stopped || _size == null) return;
+    _opening = true;
+    _sizeTimer?.cancel();
+    final AccessLease lease;
     try {
-      _lease = _grant.lease(KubeAction.shell);
+      lease = _lease = _grant.lease(KubeAction.shell);
     } on AccessDenied catch (e) {
       _finish(ExecEnd(reason: e.reason));
       return;
     }
     _access.addListener(_checkLock);
-    _openOnce();
+    unawaited(_open(lease));
   }
 
-  void _openOnce() {
-    if (_opening || _stopped || _lease == null || _size == null) return;
-    _opening = true;
-    unawaited(_open());
-  }
-
-  Future<void> _open() async {
+  Future<void> _open(AccessLease lease) async {
     final KubeChannel channel;
     try {
       channel = await _client.openExec(
@@ -199,14 +225,15 @@ class ExecSession implements TerminalSession {
         pod: pod,
         container: container,
         command: _command,
-        grant: _lease!.issue(),
+        grant: lease.issue(),
       );
     } on AccessDenied catch (e) {
       return _finish(ExecEnd(reason: e.reason));
     } on ChannelRejected catch (e) {
       // Satu-satunya galat yang menjamin perintahnya belum berjalan adalah
       // `websocketUnsupported`; di sinilah jalur lain boleh dicoba, dengan
-      // `_lease!.issue()` yang baru, sebelum [_finish] mengakhiri sewanya.
+      // `lease.issue()` yang baru, sebelum [_finish] mengakhiri sewanya. Jalur
+      // itu juga wajib lulus [_samePod] sebelum dipakai.
       return _finish(
         ExecEnd(
           reason: e.failure.full,
@@ -220,11 +247,61 @@ class ExecSession implements TerminalSession {
       unawaited(channel.close());
       return;
     }
+    // Belum didengarkan dan belum menjadi [_channel]: sampai podnya dipastikan,
+    // keluarannya tidak terbaca dan masukan tidak punya tujuan.
+    _unverified = channel;
+    var refusal = await _samePod();
+    if (_stopped) return; // [_release] sudah menutup kanalnya
+    try {
+      lease.issue(); // aksesnya bisa berubah selagi menunggu
+    } on AccessDenied catch (e) {
+      refusal ??= e.reason;
+    }
+    if (refusal != null) return _finish(ExecEnd(reason: refusal));
+    _unverified = null;
     _channel = channel;
     _frames = channel.frames.listen(_onFrame, onDone: _complete);
     unawaited(_pump());
     _connected.value = true;
   }
+
+  /// Kanal yang podnya belum dipastikan.
+  KubeChannel? _unverified;
+
+  /// null bila [pod] masih pod ber-[uid] yang disetujui; selain itu alasan
+  /// untuk pengguna, termasuk bila tidak bisa dipastikan.
+  ///
+  /// Harus dibaca SESUDAH shell dibuka: uid yang masih sama sesudahnya berarti
+  /// podnya tidak pernah diganti sejak disetujui. Sebelumnya saja tidak cukup.
+  Future<String?> _samePod() async {
+    final Object? now;
+    try {
+      final json = await _client
+          .getJson(
+            '/api/v1/namespaces/${kubeSegment(namespace)}/pods/'
+            '${kubeSegment(pod)}',
+          )
+          .timeout(identityTimeout);
+      final meta = json['metadata'];
+      now = meta is Map ? meta['uid'] : null;
+    } catch (e) {
+      final f = describeKubeError(e);
+      return f.kind == KubeFailureKind.notFound
+          ? 'Pod $pod sudah tidak ada, jadi shell ditutup sebelum dipakai.'
+          : '$_unsure ${e is TimeoutException ? 'Server tidak menjawab. Coba '
+                    'buka lagi.' : f.full}';
+    }
+    if (now is! String || now.isEmpty) return _unsure;
+    return now == uid
+        ? null
+        : 'Pod $pod sudah diganti pod baru bernama sama, jadi shell ditutup '
+              'sebelum dipakai. Buka lagi dari tabel bila pod yang baru yang '
+              'dimaksud.';
+  }
+
+  String get _unsure =>
+      'Pod $pod tidak bisa dipastikan masih yang tadi dipilih, jadi shell '
+      'ditutup sebelum dipakai.';
 
   // --- Ukuran -------------------------------------------------------------
 
@@ -575,6 +652,7 @@ class ExecSession implements TerminalSession {
     _dropInput();
     _lease?.revoke();
     _access.removeListener(_checkLock);
+    _sizeTimer?.cancel();
     _resizeTimer?.cancel();
     _connected.value = false;
   }
@@ -593,6 +671,7 @@ class ExecSession implements TerminalSession {
     _frames?.cancel().ignore();
     _frames = null;
     _channel?.close().ignore();
+    _unverified?.close().ignore();
   }
 
   void _report() {
