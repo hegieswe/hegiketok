@@ -329,6 +329,7 @@ class _HostEditorDialogState extends ConsumerState<_HostEditorDialog> {
     _passphrase.clear();
     setState(() {
       _loadedKey = key.privatePem;
+      _loadedPath = null; // path yang sama diketik lagi: berkasnya dimuat lagi
       _publicKey = key.public;
       _publicKeyError = null;
       _keyStatus =
