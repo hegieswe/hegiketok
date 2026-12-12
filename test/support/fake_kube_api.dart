@@ -321,6 +321,9 @@ class FakeKubeApi {
         })
       >{};
 
+  /// Batalkan [override] untuk [path].
+  void restore(String path) => _overrides.remove(path);
+
   /// Jumlah koneksi `stall` yang sudah diputus klien.
   int stalledConnectionsClosed = 0;
 
@@ -371,6 +374,9 @@ class FakeKubeApi {
   /// `plural` yang LIST dan WATCH-nya dijawab 403, sedangkan GET satu objek
   /// dan subresource-nya tetap boleh.
   final forbiddenLists = <String>{};
+
+  /// `plural` yang WATCH-nya dijawab dengan status ini; LIST-nya tetap boleh.
+  final failWatches = <String, int>{};
 
   /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
   bool breakAggregatedApis = false;
@@ -1032,6 +1038,11 @@ class FakeKubeApi {
     }
     if (forbiddenLists.contains(p.type.plural)) return _forbid(req);
     if (_isWatch(_uriOf(req))) {
+      final status = failWatches[p.type.plural];
+      if (status == 403) return _forbid(req);
+      if (status != null) {
+        return _status(req.response, status, 'InternalError', 'galat (tes)');
+      }
       if (!p.type.supports('watch') || rejectWatch.contains(p.type.plural)) {
         return _status(
           req.response,
