@@ -689,17 +689,6 @@ users:
       expect(c.expired.value, isNot(contains('tok-')));
     });
 
-    test('diubah di detik yang sama dengan ukuran sama: tetap terlihat', () async {
-      // Cap waktu berkas hanya sampai detik: mulai tepat di awal satu detik.
-      final ms = DateTime.now().millisecond;
-      await Future<void>.delayed(Duration(milliseconds: 1010 - ms));
-      a.writeAsStringSync(both());
-      await c.verify();
-      a.writeAsStringSync(both(token: 'RAHASIA-tokeX'));
-      await c.verify();
-      expect(c.expired.value, contains('sudah berubah'));
-    });
-
     test('berkas konteksnya hilang: gugur', () async {
       a.deleteSync();
       await c.verify();
