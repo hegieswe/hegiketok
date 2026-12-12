@@ -1,6 +1,7 @@
 # Dashboard Kubernetes di HegiKetok — Rancangan
 
-Tanggal: 12 Desember 2026 · Status: tahap 1 selesai (fondasi & jelajah, hanya-baca); tahap 2–4 belum dikerjakan
+Tanggal: 12 Desember 2026 · Status (13 Desember 2026): tahap 1 dan 2 selesai; tahap 3 dan 4 belum dimulai.
+Mulai tahap 3 dari §8, §11, dan §12.
 
 ## 1. Maksud dan alasan
 
@@ -178,7 +179,7 @@ didapat dengan klien native.
      (hapus, drain, scale ke 0, rollback) minta konfirmasi tegas.
    - **Produksi** — seperti Hati-hati, tetapi aksi pengubah minta **mengetik
      nama resource/namespace**; bingkai dan pita merah di seluruh tab;
-     shell ke container ditandai merah.
+     shell ke container dan terminal kubectl ditandai merah.
    - Konteks yang nama/server-nya mengandung `prod`, `prd`, `production`, atau
      `live` otomatis disarankan sebagai Produksi saat pertama dibuka; pengguna
      bisa mengubah.
@@ -191,7 +192,12 @@ didapat dengan klien native.
      | Produksi | ✓ | ✓ konfirmasi 1 klik | ✓ konfirmasi 1 klik, jendela bertanda merah | ✓ konfirmasi 1 klik, bertanda merah | ketik nama resource/namespace |
 
      Mengetik nama hanya untuk aksi yang mengubah objek. Mode hanya-baca
-     global berlaku sama dengan tingkat Hanya-baca untuk semua cluster.
+     global berlaku sama dengan tingkat Hanya-baca untuk semua cluster, jadi
+     port-forward ke cluster Produksi tidak minta konfirmasi selama mode itu
+     menyala. Tabel ini ditegakkan di `KubeAccess`, bukan di tombol: satu
+     persetujuan berlaku untuk satu shell, satu terminal, atau satu pendengar
+     port-forward, di server dan jalur (bastion) yang sama. Shell dan
+     port-forward ke Pod hanya untuk pod ber-uid yang disetujui.
 3. **Mode hanya-baca global** — satu sakelar di bilah atas yang menonaktifkan
    semua aksi pengubah di semua cluster.
 4. **Diff dan dry-run sebelum menyimpan.** Setiap edit YAML / perubahan
@@ -240,12 +246,17 @@ didapat dengan klien native.
   Pending, Error, OOMKilled), event peringatan terbaru, pemakaian sumber daya.
 - **Log**: dock bawah, banyak sumber sekaligus (satu pod, semua pod sebuah
   workload, satu/semua container), warna per pod, ikuti, cari, filter teks,
-  `--previous`, timestamp, batas baris; pengaturan diingat per workload.
+  `--previous`, timestamp, batas baris; pengaturan diingat per workload, kecuali
+  teks saringan (bisa memuat token), `--previous`, dan "Ikuti".
 - **Shell**: membuka exec di terminal HegiKetok yang sudah ada (xterm), pilih
-  container, coba `bash` lalu `sh`; container debug ephemeral bila image tak
-  punya shell (aksi pengubah → ikut aturan perlindungan).
-- **Port-forward**: dari Pod/Service, port lokal otomatis, daftar aktif di
-  tab, berhenti saat tab ditutup.
+  container, coba `bash` lalu `sh`. Container debug ephemeral bila image tak
+  punya shell masuk **tahap 3**: ia mengubah pod, jadi butuh konfirmasi dan
+  catatan aksi yang dibangun di sana.
+- **Port-forward**: dari Pod, Service, atau workload, port lokal otomatis atau
+  dipilih, daftar aktif di tab, berhenti saat tab ditutup.
+- **Dock**: log, shell, port-forward, dan terminal kubectl tampil di satu dock
+  bawah pada tab cluster dan berakhir bersama tab itu. `⌘J` berpindah antara
+  tabel dan dock.
 - **Aksi**: restart rollout, scale, hapus, cordon/uncordon, drain (dengan
   penjelasan pod yang akan dievakuasi), suspend/resume CronJob, jalankan Job
   dari CronJob, rollback Deployment/Helm — semua lewat 7.2.
@@ -272,13 +283,36 @@ didapat dengan klien native.
 
 ### 7.4 Terminal kubectl siap pakai
 
-Tombol "Terminal" di tab cluster membuka terminal lokal (PTY) dengan
-`KUBECONFIG=<berkas-konteks-app>:<berkas kubeconfig asli>`. Berkas konteks app
-hanya berisi `current-context` (dan namespace bila dipilih) — **tanpa
-kredensial** — sehingga kubectl/helm/oc pengguna langsung menunjuk cluster yang
-benar tanpa menyalin rahasia. Bila cluster dicapai lewat bastion, terminal
-memakai terowongan app (`--server` lokal tidak dipakai karena TLS; builder
-menentukan cara aman, lihat §9).
+Tombol "Terminal" di tab cluster membuka shell login pengguna (zsh, bash, atau
+fish; shell lain ditolak) di PTY lokal, dengan `KUBECONFIG` berisi, berurutan:
+
+1. berkas konteks app: `current-context`, konteks bernama sama, dan namespace,
+   **tanpa kredensial**, satu per terminal, dihapus saat terminal ditutup;
+2. berkas penutup app: hanya `current-context` yang tidak ada. Bila berkas 1
+   hilang, kubectl gagal dan tidak diam-diam memakai konteks milik pengguna;
+3. berkas asal konteksnya, lalu berkas `KUBECONFIG` pengguna yang lain.
+
+kubectl, helm, dan oc langsung menunjuk cluster yang benar tanpa rahasia yang
+disalin. Bila cluster dicapai lewat bastion, berkas konteks memuat entri cluster
+yang menunjuk ke terowongan app di `127.0.0.1` dengan `tls-server-name`, jadi
+TLS tetap diverifikasi terhadap nama server aslinya.
+
+**`KUBECONFIG` dikunci setelah rc shell dibaca**, karena `export KUBECONFIG=…`
+di `.zshrc` akan memindahkan kubectl ke cluster lain. rc tetap dijalankan. Yang
+diubah oleh rc atau hook dikembalikan; yang diubah pengguna dengan sengaja
+dihormati dan diberitahukan.
+
+Jaminannya berlaku per prompt. Hanya `dijamin` yang boleh tampil sebagai
+"kubectl mengarah ke …":
+
+| Keadaan (`ShellState`) | Arti |
+| --- | --- |
+| belum dipastikan (`starting`) | rc masih berjalan, atau shell-nya diganti |
+| dijamin (`guaranteed`) | Prompt ini baru diperiksa: kubectl dan helm yang diketik langsung memakai cluster dan namespace tab |
+| berjalan (`running`) | Sebuah perintah berjalan, bisa juga shell lain |
+| berubah (`changed`) | Kubeconfig, konteks, atau perintah kubectl berubah. Final; buka terminal baru |
+
+Yang tidak dicakup jaminan ini ada di §11.
 
 ### 7.5 Performa
 
@@ -294,15 +328,35 @@ menentukan cara aman, lihat §9).
 
 Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
 
-1. **Fondasi & jelajah (hanya-baca)** — kubeconfig, auth (token, sertifikat,
+1. **[Selesai, 13 Des 2026] Fondasi & jelajah (hanya-baca)** — kubeconfig,
+   auth (token, sertifikat,
    exec), transport + jump host SSH, discovery, daftar & detail semua tipe
    (termasuk CRD), watch, ringkasan, event, tingkat perlindungan + mode
    hanya-baca (sudah ada sejak awal walau belum ada aksi), lab Kubernetes.
-2. **Log, shell, terminal, port-forward.**
-3. **Aksi dengan pengaman** — konfirmasi bertingkat, diff, dry-run, RBAC,
-   catatan aksi, edit YAML, restart/scale/hapus/cordon/drain/CronJob.
-4. **Metrik, peta relasi, Helm (baca + rollback), notifikasi, perintah
+2. **[Selesai, 13 Des 2026] Log, shell, terminal, port-forward** — termasuk
+   lewat bastion, dan cadangan lewat kubectl untuk server yang menolak
+   WebSocket.
+3. **[Belum dimulai] Aksi dengan pengaman** — konfirmasi bertingkat, diff,
+   dry-run, RBAC, catatan aksi, edit YAML,
+   restart/scale/hapus/cordon/drain/CronJob, container debug ephemeral.
+4. **[Belum dimulai] Metrik, peta relasi, Helm (baca + rollback), notifikasi,
+   perintah
    keyboard lengkap.**
+
+### Keputusan selama tahap 2
+
+| Keputusan | Alasan |
+| --- | --- |
+| Container debug ephemeral pindah ke tahap 3 | Mengubah pod; konfirmasi ketik nama dan catatan aksi baru ada di sana |
+| `KUBECONFIG` dikunci setelah rc; jaminan per prompt, bukan sekali di awal | rc bisa memindahkan cluster, dan shell bersarang tidak bisa dijamin |
+| Shell yang tidak bisa dijamin tidak pernah tampil seolah dijamin | Salah cluster adalah akibat terburuk fitur ini |
+| Izin berlaku untuk server **dan** jalurnya | Alamat privat yang sama lewat bastion lain bisa berarti cluster lain |
+| Persetujuan port-forward ke Service atau workload mencakup pod siap mana pun di belakangnya; ke Pod hanya pod ber-uid itu | Sesuai yang dilihat pengguna saat menyetujui |
+| Menutup shell tidak mengirim Ctrl+D; dialognya menyarankan `exit` | Ctrl+D bisa menjalankan ketikan yang setengah jadi |
+| Setelah tempelan terpotong, Enter ditahan sampai Ctrl+C atau "Izinkan Enter" | Separuh perintah bisa lebih merusak daripada perintah utuhnya |
+| Saringan log memakai mesin ekspresi sendiri (`log_filter.dart`) | `RegExp` Dart tidak bisa dihentikan di tengah jalan dan bisa membekukan app |
+| Menutup tab cluster atau item dock yang masih dipakai minta konfirmasi; keluar dari app tidak | Sama dengan terminal SSH yang sudah ada |
+| Cadangan lewat kubectl hanya bila server menolak WebSocket, tidak untuk 401, 403, 404, atau jaringan putus | Galat lain tidak sembuh dengan kubectl |
 
 ## 9. Diserahkan ke builder
 
@@ -317,10 +371,12 @@ Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
   menolak WebSocket untuk exec atau port-forward (cluster lama), app jatuh
   otomatis ke `kubectl exec` / `kubectl port-forward` lokal bila kubectl
   terpasang, memakai berkas konteks app (7.4), tetap lewat gerbang
-  perlindungan, dengan label kecil "lewat kubectl". Tanpa kubectl: pesan jelas
-  versi minimum. SPDY tidak ditulis ulang.
-- Cara terminal kubectl bekerja untuk cluster lewat bastion (mis. terowongan
-  lokal + `tls-server-name`).
+  perlindungan, dengan label kecil "lewat kubectl". Tanpa kubectl: pesan yang
+  menyebut **sebab dan jalan keluarnya** (server atau proxy menolak WebSocket;
+  pasang kubectl). Versi minimum server tidak disebut karena tidak diketahui.
+  SPDY tidak ditulis ulang.
+- Cara terminal kubectl bekerja untuk cluster lewat bastion: terowongan lokal +
+  `tls-server-name` (§7.4).
 - Tata letak rinci layar, mengikuti gaya & pola komponen HegiKetok yang ada.
 
 ## 10. Pengujian dan keselamatan selama pembangunan
@@ -340,3 +396,292 @@ Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
   (server tiruan), aturan perlindungan; uji widget untuk konfirmasi bertingkat
   dan tombol nonaktif-dengan-alasan; uji integrasi ke lab; tinjauan visual
   lewat harness render (`test/visual/`).
+
+## 11. Batas yang diketahui
+
+Berlaku per 13 Desember 2026 dan diterima untuk tahap 1 dan 2. Yang masih ingin
+diperbaiki ada di §12.
+
+### Koneksi dan jelajah
+
+- macOS menolak sertifikat server yang berlaku lebih dari 825 hari. Cluster
+  seperti itu belum bisa dibuka; app hanya menjelaskan sebabnya.
+- Tiap namespace yang dipilih memakai satu koneksi watch. Pilihan yang sangat
+  banyak bisa mencapai batas berkas terbuka macOS; pemilih hanya memperingatkan.
+- Jendela yang disembunyikan dengan tab cluster terpilih tetap memegang watch
+  tabelnya. Yang dijeda hanya tab yang tidak tampil.
+- Ringkasan memeriksa paling banyak 5.000 pod, 2.000 event, dan 2.000 node, dan
+  mengatakannya bila terpotong. Selama terbuka, ia membaca ulang tiap menit.
+- Kolom khusus CRD tidak ditampilkan: tabelnya hanya Nama, Namespace, dan Umur.
+- Menyambung ulang menutup panel detail yang terbuka.
+- Berkas token atau sertifikat yang isinya berubah di path yang sama tidak
+  dianggap sebagai perubahan konteks.
+- Potongan teks galat plugin `exec` ditampilkan apa adanya. Plugin yang mencetak
+  rahasia ke stderr akan terlihat di sana.
+
+### Izin dan perlindungan
+
+- Tingkat perlindungan membatasi yang dibuka lewat app, bukan perintah yang
+  diketik di shell atau terminal kubectl.
+- Izin RBAC yang sudah diberikan diingat sampai tersambung ulang. Bila dicabut di
+  tengah jalan, yang tampil adalah galat server. Penolakan log, shell, dan
+  port-forward bisa ditanyakan lagi dengan menekan tombolnya.
+- Masukan yang sudah diserahkan ke jaringan atau ke kubectl tidak bisa ditarik
+  saat izin dicabut: paling banyak satu potongan (32 KB lewat WebSocket, 512 byte
+  lewat kubectl) ditambah yang masih di jalan.
+- Login lewat browser bisa memakan waktu lebih dari 30 detik umur izin. Umurnya
+  dihitung saat mulai membuka; aturan dan jalurnya diperiksa lagi sebelum
+  permintaan dikirim.
+
+### Log
+
+- Paling banyak 50 container sekaligus, 5.000 baris atau 32 MB; yang tertua
+  dibuang dan jumlahnya disebut. Baris di atas 16 KB dipotong.
+- Saringan tidak mengenal lookaround dan backreference. Ekspresi yang sangat
+  berat pada log deras bisa tertinggal; app tetap responsif dan mengatakan bahwa
+  ia masih mencari.
+- Pod yang dihapus selagi log-nya terputus kehilangan baris terakhirnya, dan
+  satu baris penanda menyebutkannya. Baris yang dilewati kubelet sendiri selagi
+  mengikuti tidak bisa diketahui.
+- Jam node yang mundur selagi terputus bisa menyembunyikan beberapa baris.
+- Koneksi mati yang tidak bersuara baru ketahuan setelah sekitar 90 detik. Di
+  belakang proxy, hanya bagian sampai proxy itu yang diperiksa.
+- Di jendela terkecil hanya beberapa baris yang tampak; maksimalkan dock-nya.
+
+### Shell ke container
+
+- Menutup tanpa `exit` bisa meninggalkan shell dan programnya di container, sama
+  dengan `kubectl exec`.
+- Bila pod diganti tepat saat dibuka, shell sempat dimulai di pod pengganti
+  sebelum uid-nya diperiksa. Ia tidak menerima masukan apa pun dan koneksinya
+  ditutup, tetapi proses diamnya bisa tertinggal.
+- Butuh izin `get pods`, untuk memeriksa uid dan container. Akun yang hanya
+  punya `pods/exec` ditolak dengan alasan.
+- Shell yang sudah terbuka tetap terbuka bila tingkatnya naik ke Produksi; ia
+  hanya menjadi merah.
+- Ketikan selama menyambung dibuang, supaya tidak masuk ke tempat yang salah.
+- Program yang tidak membaca masukannya tidak bisa dihentikan dengan Ctrl+C bila
+  sudah banyak masukan yang menunggu. Menutup shell selalu bisa.
+- Setelah Ctrl+C pada keluaran yang deras, sisa yang sudah di jalan tetap tampil
+  (sampai sekitar 10 detik di lab).
+- Tempelan besar ke program yang tidak menggemakan masukannya dilambatkan.
+- Setelah tempelan terpotong, Enter, Ctrl+J/M/O/D/X, dan tempelan berisi baris
+  baru ditahan. Tombol lain tidak, jadi pelengkapan (Tab di zsh, Esc Ctrl+E di
+  bash) masih bisa menjalankan `$(…)` di baris sisa itu, dan `v` di mode vi masih
+  membuka editor.
+
+### Port-forward
+
+- Pendengarnya hanya di `127.0.0.1`, tetapi semua program dan pengguna di
+  komputer ini bisa memakainya.
+- Paling banyak 64 koneksi per forward, dan hanya TCP. Saat penuh, koneksi yang
+  kliennya sudah selesai mengirim dan paling lama diam (2 detik atau lebih)
+  ditutup lebih awal.
+- Koneksi yang putus di tengah jalan tampak seperti akhir biasa bagi program
+  lokal; sebabnya hanya tampil di dock.
+- Protokolnya tidak mengenal setengah-tutup. Bila sisi pod berhenti mengirim,
+  seluruh koneksi berakhir sekitar satu detik kemudian.
+- Bila lebih dari 64 KB masih menunggu dibaca pod, klien yang sudah pergi baru
+  ketahuan setelah pod membaca lagi.
+- Forward ke Service atau workload memegang dua sampai tiga watch, juga saat
+  diam. Pod yang baru keluar dari Service masih bisa mendapat satu koneksi.
+- Forward ke Pod menambah satu permintaan per koneksi untuk memeriksa uid.
+- Lewat bastion sekitar 1,6 MB/dtk (§12).
+
+### Cadangan lewat kubectl
+
+- Port acak milik kubectl di `127.0.0.1` terbuka untuk program lain di komputer
+  ini, juga sebelum uid pod-nya diperiksa. Hanya koneksi dari app yang menunggu.
+- kubectl berhenti setelah satu koneksi gagal, sehingga koneksi lain di proses
+  itu ikut putus. Koneksi berikutnya memulai kubectl baru.
+- Kubeconfig yang diubah lalu dikembalikan selagi kubectl mulai tidak ketahuan.
+- Setelah shell terbuka, pesan galat kubectl muncul di dalam terminalnya.
+- Keluaran terakhir saat berakhir bisa hilang. Bila kubectl tidak menjelaskan
+  kode keluarnya, app menyebut dua kemungkinan: sambungan putus, atau kode dari
+  shell-nya sendiri.
+- Tempelan dikirim per 512 byte. Baris yang lebih panjang bisa terpotong di
+  tengah bila izinnya dicabut.
+- 4 MB masukan tanpa keluaran apa pun menutup shell dengan alasan.
+- kubectl menulis cache biasanya di folder home pengguna.
+- App yang dimatikan paksa bisa meninggalkan kubectl port-forward sampai ia
+  menulis lagi. Bila `ps` gagal, anak proses kubectl bisa tertinggal.
+- Folder PATH yang relatif atau memuat `=` tidak dicari.
+
+### Terminal kubectl
+
+Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
+
+- **Semua shell.** Tidak dicakup: `--context`, `--kubeconfig`, skrip yang
+  menyetel `KUBECONFIG`, alias lain seperti `kprod`, dan `kubectl` di PATH yang
+  berupa skrip. Dua yang terakhir hanya diberitahukan saat terminal dibuka.
+  Program kubectl yang berbeda tidak dikenali. Shell bersarang, `exec zsh`, tmux,
+  dan ssh tidak pernah dijamin.
+- Kubeconfig, server, atau login yang berubah selagi prompt terbuka baru
+  ketahuan saat perintah berikutnya dimulai atau di prompt berikutnya. Proses
+  latar yang mengubah sesuatu di antara pemeriksaan dan perintah tidak bisa
+  dicegah.
+- rc yang mengunci `KUBECONFIG` (readonly) membuat terminal ditutup dengan
+  alasannya. `oc login` di terminal mengunci terminal itu; tekan "Sambungkan
+  ulang", lalu buka terminal baru.
+- `kubectl config set-credentials` untuk pengguna yang sudah ada menulis ke
+  kubeconfig milik pengguna, seperti kubectl biasa. App sendiri tidak pernah
+  menulisnya.
+- Konteks ditolak bila penggunanya memakai impersonation atau lebih dari satu
+  cara login, atau bila path kubeconfig memuat titik dua.
+- **bash 3.2 (bawaan macOS): celah yang belum ditutup.** Bila `(zsh)`, dengan
+  kurung, diketik selagi perintah lain masih berjalan, shell bersarang terbuka
+  sementara app tetap menulis "dijamin". rc shell itu bisa memilih cluster lain.
+  Pengetikan biasa di prompt tidak terkena.
+- **bash.** Trap DEBUG pengguna bersama fungsi bernama kubectl, k, oc, atau helm:
+  tanpa jaminan. Baris `( … )` baru diperiksa di prompt berikutnya. Pada
+  `trap '…' DEBUG; kubectl …` di satu baris, kubectl berjalan sebelum trap itu
+  diketahui. Fungsi untuk nama-nama itu yang ditulis sebaris dengan perintah lain
+  mengakhiri jaminan walau aman. Hook yang dipasang di belakang milik app tidak
+  dikembalikan: perintah berikutnya memakai nilainya, lalu jaminan berakhir.
+- bash, yang terlihat pengguna: `trap -p DEBUG` menampilkan trap app;
+  `kill %1; wait %1` dengan trap DEBUG bisa memberi 127; `builtin trap` di
+  `PROMPT_COMMAND` bisa menghilangkan satu panggilan preexec; hook teks di
+  `PROMPT_COMMAND` hanya melihat `PIPESTATUS` terakhir.
+- **zsh.** Trap DEBUG atau `TRAPDEBUG` apa pun, atau hook preexec yang berada di
+  belakang milik app: tanpa jaminan. Fungsi `precmd` biasa milik pengguna
+  diganti namanya, jadi memanggilnya sendiri gagal.
+- **fish.** Abbreviation tidak diperiksa. Pemberitahuan alias hanya untuk yang
+  dibuat dengan `alias`. Hook `cd` yang mengubah `KUBECONFIG` dianggap perubahan
+  pengguna. `set -Ux HELM_…` tidak berpengaruh di terminal ini, tanpa
+  pemberitahuan. Memindahkan `KUBECONFIG` ke variabel universal atau lokal
+  mengakhiri jaminan.
+- Nama yang diawali `_hegiketok_` milik app. rc yang sengaja mengubahnya bisa
+  membatalkan pemeriksaan tanpa ketahuan.
+- Satu berkas kecil hanya-baca tanpa kredensial (berkas penutup, §7.4) tetap ada
+  di folder data app.
+
+### Menutup app
+
+- Keluar dari app tidak minta konfirmasi. Port-forward, terminal kubectl, dan
+  kubectl cadangan dihentikan dulu, paling lama 4 detik.
+
+## 12. Titipan untuk tahap 3 dan 4
+
+Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
+
+### Yang harus dibangun lebih dulu di tahap 3
+
+| Titipan | Berkas |
+| --- | --- |
+| Konfirmasi ketik nama belum ada: `request` selalu mengembalikan null dan dialognya selalu menolak untuk `NeedsTypedName` | `kube/kube_access.dart`, `features/kube/access_dialog.dart` |
+| Yang harus diketik kini sama dengan seluruh target izin. Putuskan apakah cukup nama objeknya | `kube/kube_access.dart`, `kube/protection.dart` |
+| Aksi pengubah dan destruktif di Hati-hati sama-sama satu klik; "konfirmasi tegas" (§7.2) belum dibedakan | `kube/protection.dart` |
+| Klien belum punya PATCH, PUT, DELETE, dan dry-run. Setiap metode baru harus meminta `AccessGrant` dan mencocokkan targetnya, seperti `openExec` | `kube/kube_client.dart` |
+| Izin yang sudah diambil di Hati-hati gugur saat tingkatnya naik ke Produksi. Pertahankan ini untuk aksi pengubah | `kube/kube_access.dart` |
+| Catatan aksi lokal (§7.2 butir 7) belum ada | baru |
+| Container debug ephemeral, termasuk tawaran saat image tidak punya shell | `features/kube/exec_launcher.dart`, `kube/exec_session.dart` |
+
+### Keputusan pemilik yang ditunggu
+
+| Pertanyaan | Berkas |
+| --- | --- |
+| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Shell ke container disaring, tetapi terminal SSH dan lokal tidak. Pasang saringan yang sama, atau perbaiki paketnya? | `session/terminal_output_filter.dart`, `features/terminal/`, `features/ssh/` |
+| Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SSH dan SFTP biasa; chacha20 sekitar sepuluh kali lebih cepat. Dengan bastion tanpa strict key exchange, chacha20 rentan terhadap Terrapin | `ssh/ssh_connector.dart` |
+| Menutup tab terminal lokal biasa kemungkinan besar meninggalkan shell-nya sampai app ditutup, karena shell interaktif mengabaikan SIGTERM | `features/terminal/local_terminal_session.dart` |
+| Sertifikat di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | `kube/kube_transport.dart` |
+
+### Izin, sesi, dan klien
+
+| Titipan | Berkas |
+| --- | --- |
+| Mengubah alamat atau jump host milik bastion tersimpan tidak dianggap sebagai jalur baru; yang dibandingkan hanya id host-nya | `kube/cluster_session.dart` |
+| Umur izin memakai `Stopwatch`, yang mungkin berhenti selama Mac tidur | `kube/kube_access.dart` |
+| `KubeAccess` yang dipakai tanpa pendengar dari tab bisa melewatkan perpindahan server A→B→A | `kube/kube_access.dart` |
+| Pengulangan setelah 401 yang gagal menyambung tidak dilaporkan sebagai gangguan koneksi; penanda terkirim tidak disetel ulang per percobaan | `kube/kube_client.dart` |
+| Perintah exec disembunyikan dari pesan server dengan tebakan; server yang menggemakannya dalam bentuk lain tidak tertangani | `kube/kube_client.dart` |
+| API server yang diam setelah permintaan terkirim dilaporkan sebagai masalah node | `kube/kube_client.dart` |
+| Satu pemeriksaan izin per tipe per namespace. `SelfSubjectRulesReview` lebih ringan untuk banyak namespace | `kube/list_permissions.dart` |
+| Pemeriksaan izin yang gagal diingat sebagai "boleh" sampai tersambung ulang | `kube/list_permissions.dart` |
+| Transport lama ditutup paksa setelah empat kali pergantian sertifikat, walau masih ada stream di atasnya | `kube/kube_transport.dart` |
+| `SshConnection.close()` tidak memutus soket yang sudah login tetapi diam | `ssh/ssh_connector.dart` |
+
+### Kubeconfig dan plugin login
+
+| Titipan | Berkas |
+| --- | --- |
+| Nama ganda dalam satu berkas: app memakai yang terakhir, kubectl yang pertama | `kube/kubeconfig.dart` |
+| Bagian `users` atau `clusters` yang YAML-nya sah tetapi bentuknya salah dianggap kosong, jadi berkas berikutnya dipakai | `kube/kubeconfig.dart` |
+| `~` menjadi `/` bila HOME tidak ada | `kube/kubeconfig.dart` |
+| `KUBERNETES_EXEC_INFO` tidak memuat `spec.cluster` (`provideClusterInfo`) | `kube/kube_credentials.dart` |
+
+### Tabel, detail, dan ringkasan
+
+| Titipan | Berkas |
+| --- | --- |
+| Kolom `additionalPrinterColumns` untuk CRD (tahap 4) | `kube/resource_columns.dart` |
+| metrics-server yang dipasang belakangan baru dikenali setelah tersambung ulang (tahap 4) | `kube/overview.dart` |
+| Taint node tidak ditampilkan; perlu sebelum cordon dan drain | `kube/overview.dart`, `features/kube/resource_summary.dart` |
+| Umur di tabel dan detail memakai jam Mac, bukan jam server | `kube/resource_columns.dart` |
+| Relasi Service → Pod basi sampai disegarkan (penting untuk peta relasi) | `kube/relations.dart`, `features/kube/resource_detail.dart` |
+| Objek CRD bernama `Secret` di grup API lain tidak disamarkan; perlu sebelum edit YAML | `kube/kube_yaml.dart` |
+| Jumlah di atas tabel tetap jumlah semua objek walau disaring | `features/kube/cluster_view.dart` |
+| Hanya server yang terakhir ditinjau yang diingat per konteks | `kube/cluster_settings.dart` |
+
+### Log
+
+| Titipan | Berkas |
+| --- | --- |
+| Berkasnya sudah di atas 1.600 baris; pisahkan status sumber dan penggabungan barisnya | `kube/log_session.dart` |
+| Jeda sambung ulang naik sampai 30 detik setelah beberapa kali putus karena diam | `kube/log_session.dart` |
+| Daftar warna dan uid pemilik tidak pernah dibersihkan selama log terbuka | `kube/log_session.dart` |
+| Log tidak dibuka lagi setelah putus bila proxy tidak pernah meloloskan WATCH | `kube/log_session.dart` |
+| Penanda "mungkin hilang" bisa muncul setelah jeda lalu pod dihapus, walau semua baris sudah terbaca | `kube/log_session.dart` |
+| Huruf CJK dan emoji lebih lebar daripada perkiraan, jadi hasil cari bisa berada di luar tepi kanan | `features/kube/log_list.dart` |
+| Beberapa pasangan huruf langka menyorot seluruh baris, bukan kata yang cocok | `kube/log_filter.dart` |
+| Guliran oleh app membatalkan Enter yang menunggu di pencarian; menghapus saringan lama kemudian bisa kembali ke hasil lama | `features/kube/log_list.dart`, `features/kube/log_view.dart` |
+
+### Shell dan port-forward
+
+| Titipan | Berkas |
+| --- | --- |
+| Penyangga terminal yang rusak dicoba ulang berdasarkan jumlah, bukan waktu: tersendat sekitar 20 ms | `kube/exec_session.dart` |
+| OSC 52 yang macet di tengah tampil sebagai teks base64 | `session/terminal_output_filter.dart` |
+| zsh bisa menyisakan `~` di prompt setelah tempelan terpotong | `kube/exec_session.dart` |
+| Kode keluar `open` diabaikan, jadi "Browser tidak bisa dibuka" jarang muncul | `util/open_external.dart` |
+| Membuang daftar forward bisa memberi tahu pendengarnya selagi layar dilepas (assert di debug, jarang) | `features/kube/forward_view.dart` |
+| Tab yang ditutup tepat saat forward sedang terbuka tidak bertanya; forward-nya tetap dihentikan | `features/kube/forward_launcher.dart` |
+
+### Terminal kubectl dan palet
+
+| Titipan | Berkas |
+| --- | --- |
+| Celah `(zsh)` di bash 3.2 (§11) | `kube/shell_launch.dart` |
+| fish di bawah 3.4 tidak mengenal `set -qf`: pesan galat di tiap pemeriksaan, tanpa jaminan | `kube/shell_launch.dart` |
+| `shopt -s nocasematch` membuat perbandingan di bash mengabaikan huruf besar-kecil; nameref yang diekspor pada nama `HELM_*` belum diperiksa | `kube/shell_launch.dart` |
+| `readonly IFS` atau daftar hook yang readonly menghilangkan jaminan dengan penjelasan yang keliru (bash dan zsh) | `kube/shell_launch.dart` |
+| Alias global zsh pada subperintah tidak diperiksa | `kube/shell_launch.dart` |
+| Baris kubectl di palet bergeser di bawah mouse yang diam saat daftar cluster datang | `features/command_palette/command_palette.dart` |
+| Enter di palet tidak menyelesaikan dulu teks yang sedang disusun (IME) | `features/command_palette/command_palette.dart` |
+| Pita di dock bisa meluber di bawah sekitar 112 px; tinggi dock terendah 160 px | `features/kube/exec_view.dart` |
+
+### Tahap 4: Helm
+
+| Titipan | Berkas |
+| --- | --- |
+| `KubectlContext.create` hanya menerima izin terminal, shell, dan port-forward. Rollback lewat CLI `helm` butuh izin aksi pengubah di sana | `kube/kubectl_context.dart` |
+
+### Pembaruan app
+
+| Titipan | Berkas |
+| --- | --- |
+| Alamat unduhan pemasang hanya diperiksa untuk https di github.com, belum untuk repositori app ini (halaman rilisnya sudah) | `features/updates/update_checker.dart` |
+
+### Kombinasi yang belum diuji
+
+| Yang belum | Catatan |
+| --- | --- |
+| App sungguhan dengan `flutter_pty` | Rantai terminal kubectl dan shell lewat kubectl diuji di `flutter test` dengan pustaka PTY yang sama. Periksa di app: buka terminal kubectl, lalu ⌘Q selagi terbuka, dan ⌘J (macOS memakainya untuk "Jump to Selection") |
+| Linux | `env -u`, keluar app saat jendela ditutup, dan pemeriksaan port lokal. Periksa sebelum merilis versi Linux |
+| Windows | Terminal kubectl dan cadangan kubectl bergantung pada shell Unix, `/usr/bin/env`, dan `ps` |
+| Shell | fish di macOS, fish 3, bash 4.3, 5.0, dan 5.1. Sudah diuji: zsh 5.9, bash 3.2, 4.2, 4.4, 5.2, 5.3, dan fish 4 (di container) |
+| bash-preexec | Pustaka aslinya belum dicoba; yang diuji hanya tiruannya |
+| fish, hook terlambat | Handler yang dipasang dari `fish_prompt` yang datang belakangan bisa berjalan setelah pemeriksaan |
+| Server yang benar-benar menolak WebSocket | Di lab hanya ditirukan di sisi app |
+| Pod di belakang Service diganti selagi forward terbuka | Hanya dengan server tiruan; tes lab memakai target Pod |
+| Sertifikat klien berganti selagi log terbuka | Belum ada tes |
+| `KubectlContext.sweep()` di `main()` | Fungsinya diuji, pemanggilannya tidak (`lib/main.dart`) |
