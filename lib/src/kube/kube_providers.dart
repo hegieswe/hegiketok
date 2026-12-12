@@ -77,13 +77,7 @@ final kubeconfigLoaderProvider = Provider<KubeconfigLoader>((ref) {
     } catch (_) {
       shellEnv = const {};
     }
-    String? pick(String k) {
-      final v = shellEnv[k];
-      return (v != null && v.isNotEmpty) ? v : Platform.environment[k];
-    }
-
-    final home = pick('HOME') ?? '';
-    final env = pick('KUBECONFIG');
+    final (:home, kubeconfig: env) = kubeconfigLocation(shellEnv);
     final load = await loadKubeconfigs(
       home: home,
       kubeconfigEnv: env,
