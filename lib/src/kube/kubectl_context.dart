@@ -360,10 +360,7 @@ class KubectlContext {
       );
       return;
     }
-    // Cap waktunya hanya sampai detik: berkas yang baru saja diubah bisa
-    // berubah lagi tanpa terlihat, jadi yang itu dibaca lagi lain kali.
-    final settled = DateTime.now().subtract(const Duration(seconds: 2));
-    _stamp = stats.every((s) => s.changed.isBefore(settled)) ? stamp : null;
+    _stamp = stamp;
   }
 
   void _expire(String why) {
