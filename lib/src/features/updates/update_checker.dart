@@ -138,7 +138,7 @@ UpdateResult parseLatestRelease(
 
 /// Pilih paket macOS dari daftar `assets` rilis: `.dmg` diutamakan, lalu
 /// `.zip` yang namanya menyebut mac/darwin/osx. Aset dengan URL di luar
-/// github.com diabaikan.
+/// repositori [kUpdateRepo] diabaikan (lihat [releasePageUri]).
 ReleaseAsset? pickMacAsset(Object? assets) {
   if (assets is! List) return null;
   ReleaseAsset? dmg;
@@ -147,7 +147,7 @@ ReleaseAsset? pickMacAsset(Object? assets) {
     if (a is! Map) continue;
     final name = (a['name'] as String?) ?? '';
     final url = (a['browser_download_url'] as String?) ?? '';
-    if (name.isEmpty || !_isGithubHttps(url)) continue;
+    if (name.isEmpty || releasePageUri(url) == null) continue;
     final lower = name.toLowerCase();
     final asset = ReleaseAsset(
       name: name,
@@ -175,8 +175,8 @@ String? _sha256Of(Object? digest) {
   return RegExp(r'^[0-9a-f]{64}$').hasMatch(hex) ? hex : null;
 }
 
-/// Alamat halaman rilis yang boleh dibuka di browser, atau null: hanya https
-/// di github.com, di dalam repositori [repo].
+/// Alamat rilis yang boleh dibuka di browser atau diunduh, atau null: hanya
+/// https di github.com, di dalam repositori [repo].
 Uri? releasePageUri(String url, {String repo = kUpdateRepo}) {
   final u = Uri.tryParse(url);
   if (u == null ||
@@ -193,16 +193,16 @@ Uri? releasePageUri(String url, {String repo = kUpdateRepo}) {
     return null;
   }
   final want = repo.toLowerCase().split('/');
-  final path = u.pathSegments;
+  final List<String> path;
+  try {
+    path = u.pathSegments;
+  } on FormatException {
+    return null; // mis. `%ff`: bukan UTF-8
+  }
   for (var i = 0; i < want.length; i++) {
     if (i >= path.length || path[i].toLowerCase() != want[i]) return null;
   }
   return u;
-}
-
-bool _isGithubHttps(String url) {
-  final u = Uri.tryParse(url);
-  return u != null && u.scheme == 'https' && u.host == 'github.com';
 }
 
 /// Bandingkan versi semver sederhana (x.y.z). true bila [a] > [b].
