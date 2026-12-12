@@ -398,9 +398,14 @@ class _KubeCardState extends State<_KubeCard> {
                               ),
                             ),
                             const SizedBox(height: 3),
-                            _line(Icons.dns_outlined,
-                                kubeServerLabel(ctx.cluster.server),
-                                AppTheme.textMuted),
+                            // Dua alamat panjang bisa terpotong sama.
+                            Tooltip(
+                              message: 'Server: '
+                                  '${kubeServerLabel(ctx.cluster.server)}',
+                              child: _line(Icons.dns_outlined,
+                                  kubeServerLabel(ctx.cluster.server),
+                                  AppTheme.textMuted),
+                            ),
                             const SizedBox(height: 2),
                             _line(Icons.description_outlined, meta,
                                 AppTheme.textFaint),

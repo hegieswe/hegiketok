@@ -5,6 +5,8 @@
 // diperiksa SEBELUM koneksi apa pun dibuka, proxy dan plugin login ditolak
 // (keduanya bisa membawa tes keluar dari mesin ini), dan sesi tes hanya bisa
 // men-dial alamat lab itu. Alasan penolakan tidak pernah memuat isi berkas.
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,8 +14,10 @@ import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
 import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
+import 'package:nexus_term/src/kube/shell_env.dart' show runKilling;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/ssh/known_hosts.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
@@ -50,7 +54,18 @@ String? nonLoopbackReason(Uri server) {
             'memakai lab lokal.';
 }
 
-/// Baca kubeconfig lab di [path]. Tepat satu hasil yang terisi.
+/// Lab ada dan menjawab, tetapi klien kita gagal memakainya. Ini BUKAN "lab
+/// mati": tes harus gagal, bukan dilewati.
+class LabClientBroken implements Exception {
+  LabClientBroken(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// Baca kubeconfig lab di [path]. Tepat satu hasil yang terisi. Berkas yang
+/// ada tetapi tidak terbaca parser kita → [LabClientBroken].
 ({KubeContext? context, String? reason}) _read(
   String path,
   String? Function(Uri server) serverReason,
@@ -64,7 +79,13 @@ String? nonLoopbackReason(Uri server) {
     return no('$path tidak ada; jalankan ./testlab/lab.sh k8s-up.');
   }
   final load = parseKubeconfig(text, sourcePath: path);
-  if (load.contexts.length != 1 || load.problems.isNotEmpty) {
+  if (load.contexts.isEmpty || load.problems.isNotEmpty) {
+    throw LabClientBroken(
+      '$path ada tetapi tidak terbaca: '
+      '${load.problems.map((p) => p.message).join(' ')}',
+    );
+  }
+  if (load.contexts.length != 1) {
     return no('$path bukan kubeconfig lab (harus berisi tepat satu konteks).');
   }
   final c = load.contexts.single;
@@ -115,9 +136,30 @@ RawDialer _onlyTo(KubeContext context, RawDialer dial) => (host, port) {
   return dial(host, port);
 };
 
-/// null bila lab siap dipakai; selain itu alasan untuk melewati tes.
-/// [dial] dan [path] bisa diganti agar alasan-alasannya bisa diuji tanpa
-/// mematikan lab.
+/// Catat apakah kegagalan terjadi saat membuka TCP (= tidak terjangkau).
+class _Reach {
+  _Reach(this._dial);
+  final RawDialer _dial;
+  bool unreachable = false;
+
+  Future<Socket> call(String host, int port) async {
+    try {
+      return await _dial(host, port);
+    } on SocketException {
+      unreachable = true;
+      rethrow;
+    } on TimeoutException {
+      unreachable = true;
+      rethrow;
+    }
+  }
+}
+
+/// null bila lab menjawab; alasan untuk melewati tes bila lab tidak ada,
+/// tidak terjangkau, atau diam. Server yang menjawab tetapi TLS, kredensial,
+/// atau balasannya gagal kita olah → melempar [LabClientBroken].
+/// [dial] dan [path] bisa diganti agar semuanya bisa diuji tanpa mematikan
+/// lab.
 Future<String?> kubeLabSkipReason({
   String path = labAdminConfig,
   RawDialer? dial,
@@ -128,6 +170,11 @@ Future<String?> kubeLabSkipReason({
   if (context == null) return r.reason;
   final server = context.cluster.server;
   final where = '${server.host}:${server.port}';
+  final off =
+      'Lab Kubernetes ($where) tidak menjawab; jalankan '
+      './testlab/lab.sh k8s-up.';
+  final rawDial = _onlyTo(context, dial ?? directDialer(timeout: timeout));
+  final reach = _Reach(rawDial);
   KubeClient? client;
   try {
     final credentials = KubeCredentialProvider(
@@ -140,17 +187,44 @@ Future<String?> kubeLabSkipReason({
       requestTimeout: timeout,
       transport: KubeTransport(
         cluster: context.cluster,
-        dial: _onlyTo(context, dial ?? directDialer(timeout: timeout)),
+        dial: reach.call,
         credential: await credentials.get(),
       ),
     );
     await client.version().timeout(timeout);
     return null;
-  } catch (_) {
-    return 'Lab Kubernetes ($where) tidak menjawab; jalankan '
-        './testlab/lab.sh k8s-up.';
+  } catch (e) {
+    if (reach.unreachable) return off;
+    final f = describeKubeError(e, context: context);
+    // Batas waktu: server yang diam, atau klien kita yang macet? Tanyakan
+    // lewat jalur yang tidak memakai klien.
+    final timedOut =
+        e is TimeoutException || f.kind == KubeFailureKind.unreachable;
+    if (timedOut && !await _answersTls(rawDial, server, timeout)) return off;
+    throw LabClientBroken(
+      'Lab Kubernetes ($where) menjawab, tetapi klien gagal: ${f.full}',
+    );
   } finally {
     client?.close();
+  }
+}
+
+/// Apakah [server] menyelesaikan jabat tangan TLS? Tanpa kredensial dan tanpa
+/// memeriksa sertifikat: hanya untuk membedakan server diam dari klien rusak.
+Future<bool> _answersTls(RawDialer dial, Uri server, Duration timeout) async {
+  Socket? raw;
+  try {
+    raw = await dial(server.host, server.port).timeout(timeout);
+    final tls = await SecureSocket.secure(
+      raw,
+      onBadCertificate: (_) => true,
+    ).timeout(timeout);
+    tls.destroy();
+    return true;
+  } on Exception {
+    return false;
+  } finally {
+    raw?.destroy();
   }
 }
 
@@ -167,6 +241,9 @@ Future<String?> kubeLabBastionSkipReason({
   if (!File(keyPath).existsSync()) {
     return 'Key SSH lab tidak ada; jalankan ./testlab/lab.sh up.';
   }
+  const off =
+      'Bastion SSH lab ($labSshHost:$labSshPort) tidak menjawab; '
+      'jalankan ./testlab/lab.sh up.';
   try {
     final s = await (dial ?? directDialer(timeout: timeout))(
       labSshHost,
@@ -174,11 +251,123 @@ Future<String?> kubeLabBastionSkipReason({
     ).timeout(timeout);
     s.destroy();
     return null;
-  } catch (_) {
-    return 'Bastion SSH lab ($labSshHost:$labSshPort) tidak menjawab; '
-        'jalankan ./testlab/lab.sh up.';
+  } on SocketException {
+    return off;
+  } on TimeoutException {
+    return off;
   }
 }
+
+// ───────────────────────────── Kesiapan isi lab ─────────────────────────────
+
+/// Bagian isi contoh lab yang belum siap, dari keluaran
+/// `kubectl get pods,jobs,events -A -o json` ([items]) dan jumlah node yang
+/// sudah punya metrik. Kosong = siap. Padanan `pending` di
+/// testlab/k8s/cluster.sh (dipakai `lab.sh k8s-wait`); ubah keduanya.
+List<String> labPending(List<Object?> items, {required int nodesWithMetrics}) {
+  final objects = items.cast<Map<String, dynamic>>();
+  Map<String, dynamic> meta(Map<String, dynamic> o) =>
+      o['metadata'] as Map<String, dynamic>;
+  Iterable<Map<String, dynamic>> pods(String ns, String app) => objects.where(
+    (o) =>
+        o['kind'] == 'Pod' &&
+        meta(o)['namespace'] == ns &&
+        (meta(o)['labels'] as Map?)?['app'] == app,
+  );
+  List<dynamic> containers(Map<String, dynamic> pod) =>
+      (pod['status'] as Map)['containerStatuses'] as List? ?? const [];
+  bool ready(Map<String, dynamic> pod) =>
+      containers(pod).isNotEmpty &&
+      containers(pod).every((c) => (c as Map)['ready'] == true);
+  bool container(String app, bool Function(Map<dynamic, dynamic>) test) =>
+      pods('shop', app).expand(containers).any((c) => test(c as Map));
+  bool oom(Object? state) =>
+      ((state as Map?)?['terminated'] as Map?)?['reason'] == 'OOMKilled';
+  bool backOff(String app) => objects.any(
+    (o) =>
+        o['kind'] == 'Event' &&
+        o['reason'] == 'BackOff' &&
+        '${(o['involvedObject'] as Map)['name']}'.startsWith('$app-') &&
+        (o['count'] as int? ?? 0) > 1,
+  );
+
+  final out = <String>[];
+  for (final (ns, app, want) in [
+    ('shop', 'api', 3),
+    ('shop', 'web', 2),
+    ('batch', 'db', 2),
+    ('batch', 'node-agent', 3),
+    ('team-a', 'sample', 1),
+    ('load', 'pause', 500),
+  ]) {
+    final n = pods(ns, app).where(ready).length;
+    if (n < want) out.add('pod $ns/$app siap $n/$want');
+  }
+  if (!container('crasher', (c) => (c['restartCount'] as int) > 0) ||
+      !backOff('crasher')) {
+    out.add('crasher belum CrashLoopBackOff');
+  }
+  if (!container('hungry', (c) => oom(c['state']) || oom(c['lastState']))) {
+    out.add('hungry belum OOMKilled');
+  }
+  if (!container(
+    'worker',
+    (c) => const {
+      'ImagePullBackOff',
+      'ErrImagePull',
+    }.contains(((c['state'] as Map)['waiting'] as Map?)?['reason']),
+  )) {
+    out.add('worker belum ImagePullBackOff');
+  }
+  if (pods('shop', 'pending').isEmpty) out.add('pod shop/pending belum ada');
+  if (!objects.any(
+    (o) =>
+        o['kind'] == 'Job' &&
+        '${meta(o)['name']}'.startsWith('tick-') &&
+        ((o['status'] as Map)['conditions'] as List? ?? const []).any(
+          (c) => (c as Map)['type'] == 'Complete' && c['status'] == 'True',
+        ),
+  )) {
+    out.add('CronJob batch/tick belum selesai sekali');
+  }
+  if (nodesWithMetrics < 3) out.add('metrik node $nodesWithMetrics/3');
+  return out;
+}
+
+/// Gagalkan tes dengan pesan yang jelas bila isi lab belum siap (baru saja
+/// `k8s-up`). Diperiksa lewat kubectl, bukan klien yang sedang diuji. Dipakai
+/// sebagai `setUpAll`.
+Future<void> expectLabReady() async {
+  final String objects;
+  try {
+    objects = await labKubectl(['get', 'pods,jobs,events', '-A', '-o', 'json']);
+  } on ProcessException {
+    return; // kubectl tidak terpasang: tidak bisa diperiksa.
+  }
+  var nodes = 0;
+  try {
+    final m = await labKubectl([
+      'get',
+      '--raw',
+      '/apis/metrics.k8s.io/v1beta1/nodes',
+    ]);
+    nodes = ((jsonDecode(m) as Map)['items'] as List).length;
+  } on StateError {
+    // metrics-server belum melayani.
+  }
+  final pending = labPending(
+    (jsonDecode(objects) as Map)['items'] as List,
+    nodesWithMetrics: nodes,
+  );
+  if (pending.isNotEmpty) {
+    fail(
+      'lab masih menyiapkan: ${pending.join('; ')}. Jalankan '
+      './testlab/lab.sh k8s-wait, lalu ulangi tes.',
+    );
+  }
+}
+
+// ─────────────────────────────── Sesi & kubectl ──────────────────────────────
 
 /// Sesi langsung ke lab; ditutup di akhir tes. Tanpa shell, tanpa proxy.
 ClusterSession labSession([String path = labAdminConfig]) {
@@ -245,20 +434,25 @@ ClusterSession _tracked(ClusterSession s) {
 
 /// Jalankan kubectl terhadap lab (admin). kubeconfig selalu eksplisit, dan
 /// HOME diarahkan ke folder sementara karena kubectl menulis cache dan
-/// membaca `kuberc` di `~/.kube` walau diberi --kubeconfig.
-Future<String> labKubectl(List<String> args) async {
-  labContext(); // melempar bila bukan lab
+/// membaca `kuberc` di `~/.kube` walau diberi --kubeconfig. Bila [timeout]
+/// habis, prosesnya dihentikan dulu (tidak bisa menyusul bekerja nanti).
+Future<String> labKubectl(
+  List<String> args, {
+  Duration timeout = const Duration(seconds: 60),
+}) async {
+  final config = labContext().sourcePath; // melempar bila bukan lab
   final home = Directory.systemTemp.createTempSync('hegi-lab-home');
   try {
-    final r = await Process.run(
+    final r = await runKilling(
       'kubectl',
-      ['--kubeconfig', File(labAdminConfig).absolute.path, ...args],
+      ['--kubeconfig', File(config).absolute.path, ...args],
       includeParentEnvironment: false,
       environment: {
         'PATH': Platform.environment['PATH'] ?? '',
         'HOME': home.path,
       },
-    ).timeout(const Duration(seconds: 60));
+      timeout: timeout,
+    );
     if (r.exitCode != 0) {
       throw StateError('kubectl ${args.first} gagal: ${r.stderr}');
     }
@@ -266,4 +460,49 @@ Future<String> labKubectl(List<String> args) async {
   } finally {
     home.deleteSync(recursive: true);
   }
+}
+
+const labProbeNamespace = 'team-a';
+const labProbePrefix = 'hegi-probe-';
+const labProbeLabel = 'hegiketok-test=probe';
+
+/// Nama pod uji yang unik; memuat waktu pembuatannya (lihat
+/// [staleLabProbes]).
+String newLabProbeName([DateTime? now]) =>
+    '$labProbePrefix$pid-${(now ?? DateTime.now()).millisecondsSinceEpoch}';
+
+/// Dari [names] (pod berlabel [labProbeLabel]), yang boleh dihapus: [own] dan
+/// sisa tes lama. Pod tes lain yang mungkin sedang berjalan dibiarkan.
+List<String> staleLabProbes(
+  Iterable<String> names, {
+  required String own,
+  DateTime? now,
+}) {
+  final pattern = RegExp('^$labProbePrefix\\d+-(\\d{13})\$');
+  final limit = (now ?? DateTime.now())
+      .subtract(const Duration(minutes: 10))
+      .millisecondsSinceEpoch;
+  return [
+    for (final n in names)
+      if (pattern.firstMatch(n) case final m?)
+        if (n == own || int.parse(m[1]!) < limit) n,
+  ];
+}
+
+/// Hapus pod uji [own] dan sisa tes lama. Hanya menyentuh pod yang punya
+/// label DAN awalan nama milik tes ini.
+Future<void> deleteLabProbes(String own) async {
+  final out = await labKubectl([
+    'get', 'pods', '-n', labProbeNamespace, '-l', labProbeLabel, //
+    '-o', 'jsonpath={.items[*].metadata.name}',
+  ]);
+  final names = staleLabProbes(
+    out.split(RegExp(r'\s+')).where((s) => s.isNotEmpty),
+    own: own,
+  );
+  if (names.isEmpty) return;
+  await labKubectl([
+    'delete', 'pod', ...names, '-n', labProbeNamespace, //
+    '--ignore-not-found', '--grace-period=1',
+  ]);
 }

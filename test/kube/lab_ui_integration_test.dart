@@ -46,75 +46,83 @@ Future<void> main() async {
     return session;
   }
 
-  testWidgets('lab: tabel, detail crasher, event, relasi, Secret, Ringkasan', (
-    tester,
-  ) async {
-    await open(tester, labAdminConfig);
-    await waitFor(tester, find.byKey(const Key('kube.filter')), 'kotak saring');
-    await tester.enterText(find.byKey(const Key('kube.filter')), 'crasher');
-    final row = textOf(RegExp(r'^crasher-'));
-    await waitFor(tester, row, 'baris crasher');
-    await tester.tap(row.first);
-    await pumpReal(tester, 12);
-    expect(inPanel(textOf('CrashLoopBackOff')), findsWidgets);
+  group('lab', () {
+    setUpAll(expectLabReady);
 
-    await tap(tester, 'kube.detail.tab.event');
-    await waitFor(tester, inPanel(find.text('BackOff')), 'event BackOff');
-    await tap(tester, 'kube.detail.tab.relasi');
-    final owner = find.byWidgetPredicate(
-      (w) =>
-          w.key is ValueKey<String> &&
-          (w.key! as ValueKey<String>).value.startsWith(
-            'kube.rel.apps/replicasets/crasher-',
-          ),
-    );
-    await waitFor(tester, owner, 'pemilik');
-    await tester.tap(owner.first);
-    await waitFor(tester, inPanel(textOf('ReplicaSet')), 'ReplicaSet');
-    await tap(tester, 'kube.detail.close');
-
-    await tester.enterText(find.byKey(const Key('kube.filter')), '');
-    await tap(tester, 'kube.nav./secrets');
-    final secret = find.text('db-credentials');
-    await waitFor(tester, secret, 'Secret');
-    await tester.tap(secret.first);
-    await pumpReal(tester, 12);
-    const password = 'lab-only-not-a-real-password';
-    expect(inPanel(find.text('password')), findsOneWidget);
-    expect(textOf(password), findsNothing);
-    await tap(tester, 'kube.secret.show.password');
-    expect(inPanel(textOf(password)), findsOneWidget);
-    await tap(tester, 'kube.detail.tab.yaml');
-    expect(textOf(password), findsNothing);
-    await tap(tester, 'kube.detail.close');
-
-    // Navigasi sudah tergulir ke Secrets; kembali ke atas.
-    await tester.scrollUntilVisible(
-      find.byKey(const Key('kube.nav.overview')),
-      -200,
-      scrollable: find.ancestor(
-        of: find.byKey(const Key('kube.nav./secrets')),
-        matching: find.byType(Scrollable),
-      ),
-    );
-    await tap(tester, 'kube.nav.overview');
-    await waitFor(tester, textOf(RegExp(r'^crasher-')), 'pod bermasalah');
-    await pumpUntil(
+    testWidgets('tabel, detail crasher, event, relasi, Secret, Ringkasan', (
       tester,
-      () => find.text('Memuat…').evaluate().isEmpty,
-      reason: 'semua kartu',
-    );
-    await unmountWorkspace(tester);
-  }, skip: skip != null);
+    ) async {
+      await open(tester, labAdminConfig);
+      await waitFor(
+        tester,
+        find.byKey(const Key('kube.filter')),
+        'kotak saring',
+      );
+      await tester.enterText(find.byKey(const Key('kube.filter')), 'crasher');
+      final row = textOf(RegExp(r'^crasher-'));
+      await waitFor(tester, row, 'baris crasher');
+      await tester.tap(row.first);
+      await pumpReal(tester, 12);
+      expect(inPanel(textOf('CrashLoopBackOff')), findsWidgets);
 
-  testWidgets('lab: akun terbatas melihat team-a dan alasan per kartu', (
-    tester,
-  ) async {
-    await open(tester, labLimitedConfig);
-    await waitFor(tester, find.text('sample'), 'pod sample');
-    await tap(tester, 'kube.nav.overview');
-    await waitFor(tester, textOf('Tidak ada izin list nodes'), 'alasan node');
-    expect(textOf('Access Denied'), findsNothing);
-    await unmountWorkspace(tester);
-  }, skip: skip != null);
+      await tap(tester, 'kube.detail.tab.event');
+      await waitFor(tester, inPanel(find.text('BackOff')), 'event BackOff');
+      await tap(tester, 'kube.detail.tab.relasi');
+      final owner = find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith(
+              'kube.rel.apps/replicasets/crasher-',
+            ),
+      );
+      await waitFor(tester, owner, 'pemilik');
+      await tester.tap(owner.first);
+      await waitFor(tester, inPanel(textOf('ReplicaSet')), 'ReplicaSet');
+      await tap(tester, 'kube.detail.close');
+
+      await tester.enterText(find.byKey(const Key('kube.filter')), '');
+      await tap(tester, 'kube.nav./secrets');
+      final secret = find.text('db-credentials');
+      await waitFor(tester, secret, 'Secret');
+      await tester.tap(secret.first);
+      await pumpReal(tester, 12);
+      const password = 'lab-only-not-a-real-password';
+      expect(inPanel(find.text('password')), findsOneWidget);
+      expect(textOf(password), findsNothing);
+      await tap(tester, 'kube.secret.show.password');
+      expect(inPanel(textOf(password)), findsOneWidget);
+      await tap(tester, 'kube.detail.tab.yaml');
+      expect(textOf(password), findsNothing);
+      await tap(tester, 'kube.detail.close');
+
+      // Navigasi sudah tergulir ke Secrets; kembali ke atas.
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('kube.nav.overview')),
+        -200,
+        scrollable: find.ancestor(
+          of: find.byKey(const Key('kube.nav./secrets')),
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await tap(tester, 'kube.nav.overview');
+      await waitFor(tester, textOf(RegExp(r'^crasher-')), 'pod bermasalah');
+      await pumpUntil(
+        tester,
+        () => find.text('Memuat…').evaluate().isEmpty,
+        reason: 'semua kartu',
+      );
+      await unmountWorkspace(tester);
+    });
+
+    testWidgets('akun terbatas melihat team-a dan alasan per kartu', (
+      tester,
+    ) async {
+      await open(tester, labLimitedConfig);
+      await waitFor(tester, find.text('sample'), 'pod sample');
+      await tap(tester, 'kube.nav.overview');
+      await waitFor(tester, textOf('Tidak ada izin list nodes'), 'alasan node');
+      expect(textOf('Access Denied'), findsNothing);
+      await unmountWorkspace(tester);
+    });
+  }, skip: skip);
 }

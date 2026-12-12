@@ -436,6 +436,12 @@ void main() {
       // Yang tergambar boleh dipendekkan, tapi id cluster-nya tetap terbaca.
       expect(inCard(ctx, find.textContaining(RegExp(r'/c-xyz$'))),
           findsOneWidget);
+      expect(
+          inCard(
+              ctx,
+              find.byTooltip(
+                  'Server: rancher.example/k8s/clusters/c-xyz')),
+          findsOneWidget);
       await openSettings(tester, ctx);
       expect(
           find.textContaining('berubah dari rancher.example/k8s/clusters/c-abc '

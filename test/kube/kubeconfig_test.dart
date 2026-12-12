@@ -143,6 +143,153 @@ void main() {
       }
     });
 
+    group('isi berkas tidak bocor ke pesan', () {
+      const secret = 'TOKEN-PALSU';
+      // Kubeconfig sah; tiap isian bisa diganti nilai yang salah bentuk.
+      String file({
+        String clusterName = 'c',
+        String userName = 'u',
+        String contextName = 'x',
+        String server = 'https://a:6443',
+        String clusterMore = '',
+        String user = '{token: t}',
+        String cluster = 'c',
+        String ref = 'u',
+        String namespace = 'ns',
+      }) =>
+          '''
+clusters:
+- name: $clusterName
+  cluster:
+    server: $server
+    $clusterMore
+users:
+- name: $userName
+  user: $user
+contexts:
+- name: $contextName
+  context:
+    cluster: $cluster
+    user: $ref
+    namespace: $namespace
+''';
+      const shapes = {
+        'map': '{token: $secret}',
+        'daftar': '[$secret]',
+        'blok beberapa baris': '|\n      a\n      token $secret',
+        'teks beberapa baris': 'a\n      $secret',
+        'kutip dengan baris baru': '"a\\ntoken $secret"',
+      };
+
+      void clean(KubeconfigLoad l, String why) {
+        expect(l.problems, isNotEmpty, reason: why);
+        for (final p in l.problems) {
+          expect(p.message, isNot(contains(secret)), reason: why);
+          expect(p.message, isNot(contains('\n')), reason: why);
+        }
+        expect(l.contexts, isEmpty, reason: why);
+        expect('${l.currentContext}', isNot(contains(secret)), reason: why);
+      }
+
+      test('file() sendiri sah', () {
+        final l = parseKubeconfig(file(), sourcePath: '/k');
+        expect(l.problems, isEmpty);
+        expect(l.contexts.single.name, 'x');
+      });
+
+      shapes.forEach((shape, v) {
+        test('nama, rujukan, dan isian lain berupa $shape', () {
+          ({
+            'nama cluster': file(clusterName: v),
+            'nama pengguna': file(userName: v),
+            'nama konteks': file(contextName: v),
+            'rujukan cluster': file(cluster: v),
+            'rujukan pengguna': file(ref: v),
+            'namespace': file(namespace: v),
+            'server': file(server: v),
+            'tls-server-name': file(clusterMore: 'tls-server-name: $v'),
+            'proxy-url': file(clusterMore: 'proxy-url: $v'),
+            'certificate-authority':
+                file(clusterMore: 'certificate-authority: $v'),
+            'tokenFile': file(user: '\n    tokenFile: $v'),
+            'client-certificate': file(user: '\n    client-certificate: $v'),
+            'client-key': file(user: '\n    client-key: $v'),
+            'exec.command': file(user: '\n    exec:\n      command: $v'),
+            'auth-provider': file(user: '\n    auth-provider:\n      name: $v'),
+          }).forEach((field, text) {
+            clean(parseKubeconfig(text, sourcePath: '/k'), '$field: $shape');
+          });
+        });
+      });
+
+      test('kredensial bukan teks ditolak, bukan dijadikan teks', () {
+        for (final v in ['{a: $secret}', '[$secret]']) {
+          for (final field in [
+            'token',
+            'username',
+            'password',
+            'client-certificate-data',
+            'client-key-data',
+          ]) {
+            clean(
+              parseKubeconfig(
+                file(user: '\n    $field: $v'),
+                sourcePath: '/k',
+              ),
+              field,
+            );
+          }
+          for (final user in [
+            '{exec: {command: a, args: [$v]}}',
+            '{exec: {command: a, env: [{name: A, value: $v}]}}',
+            '{exec: $v}',
+            '{exec: $secret}',
+            '{auth-provider: $secret}',
+          ]) {
+            clean(parseKubeconfig(file(user: user), sourcePath: '/k'), user);
+          }
+        }
+      });
+
+      test('server tanpa skema http(s)/host ditolak tanpa dikutip', () {
+        for (final v in [secret, 'token:$secret', '"https://a/$secret b"']) {
+          clean(parseKubeconfig(file(server: v), sourcePath: '/k'), v);
+        }
+      });
+
+      test('proxy-url tanpa host ditolak, bukan diabaikan atau dikutip', () {
+        for (final v in [secret, '$secret:8080', 'http://']) {
+          clean(
+            parseKubeconfig(
+              file(clusterMore: 'proxy-url: "$v"'),
+              sourcePath: '/k',
+            ),
+            v,
+          );
+        }
+      });
+
+      test('perintah exec ditampilkan tanpa argumen yang ikut tertulis', () {
+        expect(
+          const KubeExecConfig(command: 'login --token $secret').displayCommand,
+          'login …',
+        );
+        expect(
+          const KubeExecConfig(command: '/opt/bin/aws').displayCommand,
+          '/opt/bin/aws',
+        );
+      });
+
+      test('kredensial beberapa baris (data sertifikat) tetap diterima', () {
+        final l = parseKubeconfig(
+          file(user: '\n    client-key-data: |\n      QUJD\n      REVG'),
+          sourcePath: '/k',
+        );
+        expect(l.problems, isEmpty);
+        expect(l.contexts.single.user.clientKeyData, 'QUJD\nREVG\n');
+      });
+    });
+
     test('YAML rusak -> kosong + satu problem, tanpa exception', () {
       final l = parseKubeconfig('a: [unclosed\n  - : x', sourcePath: '/bad');
       expect(l.contexts, isEmpty);

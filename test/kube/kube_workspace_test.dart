@@ -161,6 +161,15 @@ void main() {
       expect(find.text('Buka cluster: hegilab'), findsOneWidget);
       expect(find.text('Buka cluster: dev'), findsNothing);
       expect(find.text('1 hasil'), findsOneWidget);
+      // Alamat bisa terpotong: tooltip memuatnya utuh.
+      final address = find.byType(ServerText).hitTestable();
+      expect(
+        find.ancestor(
+          of: address,
+          matching: find.byTooltip(tester.widget<ServerText>(address).text),
+        ),
+        findsOneWidget,
+      );
       await pumpReal(tester);
       expect(api.requestUris, isEmpty, reason: 'palet tidak menyambung');
 

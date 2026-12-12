@@ -39,6 +39,13 @@ class KubeExecConfig {
   final Map<String, String> env;
   final String apiVersion;
   final String interactiveMode;
+
+  /// Untuk pesan: argumen yang salah ditulis di `command` (bisa memuat token)
+  /// tidak ikut tampil.
+  String get displayCommand {
+    final i = command.indexOf(RegExp(r'\s'));
+    return i < 0 ? command : '${command.substring(0, i)} …';
+  }
 }
 
 class KubeUser {
@@ -160,32 +167,87 @@ class KubeconfigLoad {
 
 // ---------------------------------------------------------------------------
 
-dynamic _plain(dynamic v) {
-  if (v is YamlMap) {
-    return {for (final e in v.entries) e.key.toString(): _plain(e.value)};
+/// Teks yang ditulis di lebih dari satu baris. Sah untuk data sertifikat,
+/// tetapi tidak untuk nama/rujukan/alamat: biasanya itu indentasi yang salah,
+/// sehingga baris berikutnya (bisa jadi token) ikut terserap.
+class _MultiLine {
+  const _MultiLine(this.text);
+  final String text;
+}
+
+dynamic _plain(YamlNode n) {
+  if (n is YamlMap) {
+    return <String, dynamic>{
+      for (final e in n.nodes.entries)
+        (e.key as YamlNode).value.toString(): _plain(e.value),
+    };
   }
-  if (v is YamlList) return [for (final e in v) _plain(e)];
-  return v;
+  if (n is YamlList) return [for (final e in n.nodes) _plain(e)];
+  final v = n.value;
+  return v is String && n.span.start.line != n.span.end.line
+      ? _MultiLine(v)
+      : v;
 }
 
 Map<String, dynamic>? _map(dynamic v) =>
     v is Map ? v.cast<String, dynamic>() : null;
 
-String? _str(dynamic v) {
-  if (v == null) return null;
-  final s = v.toString();
-  return s.isEmpty ? null : s;
+/// Isian [field] yang bentuknya salah. Pesannya hanya menyebut nama isian,
+/// tidak pernah nilainya: pesan ini tampil di beranda.
+FormatException _badField(String field, [String must = 'teks satu baris']) =>
+    FormatException('isian "$field" harus berupa $must');
+
+/// Isian teks apa pun, termasuk kredensial. Map/daftar ditolak, tidak
+/// dijadikan teks: isinya bisa token.
+String? _value(Map<String, dynamic>? m, String field) {
+  final v = m?[field];
+  final s = switch (v) {
+    null => null,
+    _MultiLine(:final text) => text,
+    String() || num() || bool() => v.toString(),
+    _ => throw _badField(field, 'teks'),
+  };
+  return s == null || s.isEmpty ? null : s;
 }
 
-/// Entri bernama (`clusters`, `users`, `contexts`) -> name => isi.
-Map<String, Map<String, dynamic>> _named(dynamic list, String inner) {
+final _control = RegExp(r'[\x00-\x1f\x7f\u0085  ]');
+
+/// Isian yang bisa tampil di layar (nama, rujukan, alamat, path): teks satu
+/// baris.
+String? _label(Map<String, dynamic>? m, String field) {
+  final s = _value(m, field);
+  if (s != null && (m![field] is _MultiLine || s.contains(_control))) {
+    throw _badField(field);
+  }
+  return s;
+}
+
+/// Isian berupa blok (`exec`, `auth-provider`, …).
+Map<String, dynamic>? _block(Map<String, dynamic> m, String field) {
+  final v = m[field];
+  return v == null ? null : _map(v) ?? (throw _badField(field, 'blok isian'));
+}
+
+/// Entri bernama (`clusters`, `users`, `contexts`) -> name => isi. Entri
+/// dengan nama yang salah bentuk dilewati dan dilaporkan lewat [problem].
+Map<String, Map<String, dynamic>> _named(
+  Map<String, dynamic> root,
+  String section,
+  String inner,
+  void Function(String) problem,
+) {
   final out = <String, Map<String, dynamic>>{};
+  final list = root[section];
   if (list is! List) return out;
-  for (final e in list) {
+  for (final (i, e) in list.indexed) {
     final m = _map(e);
-    final name = _str(m?['name']);
-    if (m == null || name == null) continue;
-    out[name] = _map(m[inner]) ?? <String, dynamic>{};
+    if (m == null) continue;
+    try {
+      final name = _label(m, 'name');
+      if (name != null) out[name] = _map(m[inner]) ?? <String, dynamic>{};
+    } on FormatException catch (e) {
+      problem('Entri ke-${i + 1} di "$section" dilewati: ${e.message}.');
+    }
   }
   return out;
 }
@@ -215,8 +277,13 @@ String _normalize(String p) {
   return abs ? '/$joined' : (joined.isEmpty ? '.' : joined);
 }
 
-String? _resolvePath(dynamic v, String baseDir, String home) {
-  final s = _str(v);
+String? _resolvePath(
+  Map<String, dynamic> m,
+  String field,
+  String baseDir,
+  String home,
+) {
+  final s = _label(m, field);
   if (s == null) return null;
   if (s == '~') return home;
   if (s.startsWith('~/')) return _normalize('$home/${s.substring(2)}');
@@ -224,35 +291,41 @@ String? _resolvePath(dynamic v, String baseDir, String home) {
   return _normalize('$baseDir/$s');
 }
 
-Uri? _uri(dynamic v) {
-  final s = _str(v);
-  return s == null ? null : Uri.tryParse(s);
+/// Alamat server: `http(s)://host…`. Selain itu null — teks lain (mis. token
+/// yang salah tempat) jangan sampai tampil sebagai "alamat" di kartu.
+Uri? _serverUri(Map<String, dynamic> m) {
+  final s = _label(m, 'server');
+  if (s == null || s.contains(RegExp(r'\s'))) return null;
+  final u = Uri.tryParse(s);
+  return u != null && (u.isScheme('https') || u.isScheme('http')) &&
+          u.host.isNotEmpty
+      ? u
+      : null;
 }
 
-KubeExecConfig? _parseExec(Map<String, dynamic>? m, String user) {
+KubeExecConfig? _parseExec(Map<String, dynamic>? m) {
   if (m == null) return null;
-  final command = _str(m['command']);
-  if (command == null) {
-    throw FormatException('pengguna "$user": exec tanpa command');
-  }
+  final command = _label(m, 'command');
+  if (command == null) throw const FormatException('exec tanpa command');
   final env = <String, String>{};
   final rawEnv = m['env'];
   if (rawEnv is List) {
     for (final e in rawEnv) {
       final em = _map(e);
-      final n = _str(em?['name']);
-      if (n != null) env[n] = em!['value']?.toString() ?? '';
+      final n = _label(em, 'name');
+      if (n != null) env[n] = _value(em, 'value') ?? '';
     }
   }
   return KubeExecConfig(
     command: command,
     args: [
       if (m['args'] is List)
-        for (final a in m['args'] as List) a.toString(),
+        for (final a in m['args'] as List) _value({'args': a}, 'args') ?? '',
     ],
     env: env,
-    apiVersion: _str(m['apiVersion']) ?? 'client.authentication.k8s.io/v1',
-    interactiveMode: _str(m['interactiveMode']) ?? 'IfAvailable',
+    apiVersion:
+        _label(m, 'apiVersion') ?? 'client.authentication.k8s.io/v1',
+    interactiveMode: _label(m, 'interactiveMode') ?? 'IfAvailable',
   );
 }
 
@@ -268,7 +341,7 @@ KubeconfigLoad parseKubeconfig(
   final base = _dirOf(sourcePath);
   final Map<String, dynamic> root;
   try {
-    final doc = _map(_plain(loadYaml(yamlText)));
+    final doc = _map(_plain(loadYamlNode(yamlText)));
     if (doc == null) {
       return KubeconfigLoad(
         problems: [
@@ -301,76 +374,98 @@ KubeconfigLoad parseKubeconfig(
       problems.add(KubeconfigProblem(path: sourcePath, message: m));
 
   final clusters = <String, KubeCluster>{};
-  _named(root['clusters'], 'cluster').forEach((name, c) {
-    final server = _uri(c['server']);
-    if (server == null) {
-      problem('Cluster "$name" tidak punya alamat server yang valid.');
-      return;
+  _named(root, 'clusters', 'cluster', problem).forEach((name, c) {
+    try {
+      final server = _serverUri(c);
+      if (server == null) {
+        problem('Cluster "$name" tidak punya alamat server yang valid.');
+        return;
+      }
+      // Jangan diabaikan bila rusak: tanpa proxy, koneksi akan langsung.
+      final proxy = _label(c, 'proxy-url');
+      final proxyUrl = proxy == null ? null : Uri.tryParse(proxy);
+      if (proxy != null && (proxyUrl == null || proxyUrl.host.isEmpty)) {
+        throw _badField('proxy-url', 'alamat yang valid');
+      }
+      clusters[name] = KubeCluster(
+        name: name,
+        server: server,
+        caData: _value(c, 'certificate-authority-data'),
+        caFile: _resolvePath(c, 'certificate-authority', base, homeDir),
+        insecureSkipTlsVerify: c['insecure-skip-tls-verify'] == true,
+        tlsServerName: _label(c, 'tls-server-name'),
+        proxyUrl: proxyUrl,
+      );
+    } on FormatException catch (e) {
+      problem('Cluster "$name" dilewati: ${e.message}.');
     }
-    clusters[name] = KubeCluster(
-      name: name,
-      server: server,
-      caData: _str(c['certificate-authority-data']),
-      caFile: _resolvePath(c['certificate-authority'], base, homeDir),
-      insecureSkipTlsVerify: c['insecure-skip-tls-verify'] == true,
-      tlsServerName: _str(c['tls-server-name']),
-      proxyUrl: _uri(c['proxy-url']),
-    );
   });
 
   final users = <String, KubeUser>{};
-  _named(root['users'], 'user').forEach((name, u) {
+  _named(root, 'users', 'user', problem).forEach((name, u) {
     try {
       users[name] = KubeUser(
         name: name,
-        token: _str(u['token']),
-        tokenFile: _resolvePath(u['tokenFile'], base, homeDir),
-        clientCertData: _str(u['client-certificate-data']),
-        clientCertFile: _resolvePath(u['client-certificate'], base, homeDir),
-        clientKeyData: _str(u['client-key-data']),
-        clientKeyFile: _resolvePath(u['client-key'], base, homeDir),
-        exec: _parseExec(_map(u['exec']), name),
-        authProviderName: _str(_map(u['auth-provider'])?['name']),
-        username: _str(u['username']),
-        password: _str(u['password']),
+        token: _value(u, 'token'),
+        tokenFile: _resolvePath(u, 'tokenFile', base, homeDir),
+        clientCertData: _value(u, 'client-certificate-data'),
+        clientCertFile: _resolvePath(u, 'client-certificate', base, homeDir),
+        clientKeyData: _value(u, 'client-key-data'),
+        clientKeyFile: _resolvePath(u, 'client-key', base, homeDir),
+        exec: _parseExec(_block(u, 'exec')),
+        authProviderName: _label(_block(u, 'auth-provider'), 'name'),
+        username: _value(u, 'username'),
+        password: _value(u, 'password'),
       );
     } on FormatException catch (e) {
-      problem(e.message);
+      problem('Pengguna "$name" dilewati: ${e.message}.');
     }
   });
 
   final contexts = <KubeContext>[];
-  _named(root['contexts'], 'context').forEach((name, c) {
-    final cn = _str(c['cluster']);
-    final un = _str(c['user']);
-    final cluster = cn == null ? null : clusters[cn];
-    final user = un == null ? null : users[un];
-    if (cluster == null) {
-      problem(
-        'Konteks "$name" merujuk cluster "${cn ?? ''}" yang tidak '
-        'ada atau tidak valid.',
-      );
-    } else if (user == null) {
-      problem(
-        'Konteks "$name" merujuk pengguna "${un ?? ''}" yang tidak '
-        'ada atau tidak valid.',
-      );
-    } else {
-      contexts.add(
-        KubeContext(
-          sourcePath: sourcePath,
-          name: name,
-          cluster: cluster,
-          user: user,
-          namespace: _str(c['namespace']),
-        ),
-      );
+  _named(root, 'contexts', 'context', problem).forEach((name, c) {
+    try {
+      final cn = _label(c, 'cluster');
+      final un = _label(c, 'user');
+      final namespace = _label(c, 'namespace');
+      final cluster = clusters[cn];
+      final user = users[un];
+      if (cluster == null) {
+        problem(
+          'Konteks "$name" merujuk cluster "${cn ?? ''}" yang tidak '
+          'ada atau tidak valid.',
+        );
+      } else if (user == null) {
+        problem(
+          'Konteks "$name" merujuk pengguna "${un ?? ''}" yang tidak '
+          'ada atau tidak valid.',
+        );
+      } else {
+        contexts.add(
+          KubeContext(
+            sourcePath: sourcePath,
+            name: name,
+            cluster: cluster,
+            user: user,
+            namespace: namespace,
+          ),
+        );
+      }
+    } on FormatException catch (e) {
+      problem('Konteks "$name" dilewati: ${e.message}.');
     }
   });
 
+  String? current;
+  try {
+    current = _label(root, 'current-context');
+  } on FormatException catch (e) {
+    problem('${e.message}.');
+  }
+
   return KubeconfigLoad(
     contexts: contexts,
-    currentContext: _str(root['current-context']),
+    currentContext: current,
     problems: problems,
   );
 }

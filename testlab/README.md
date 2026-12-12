@@ -50,12 +50,15 @@ Butuh Docker, [k3d](https://k3d.io), dan `kubectl`.
 ```bash
 ./testlab/lab.sh up          # dulu, supaya lab-bastion ada
 ./testlab/lab.sh k8s-up      # buat cluster + isi contoh (aman diulang)
+./testlab/lab.sh k8s-wait    # tunggu sampai isi contoh siap
 ./testlab/lab.sh k8s-status  # cek node, pod, akun terbatas, dan jalur bastion
 ./testlab/lab.sh k8s-down    # hapus cluster & kubeconfig-nya
 ```
 
 `down` dan `reset` hanya mengurus server SSH; hapus cluster dengan `k8s-down`.
-500 pod di namespace `load` butuh beberapa menit sampai semuanya Running.
+Isi contoh butuh beberapa menit: 500 pod di namespace `load`, pod yang sengaja
+gagal, dan CronJob. `k8s-wait` menyebut apa yang belum siap dan selesai begitu
+semuanya siap (paling lama 15 menit; ubah dengan `K8S_WAIT=<detik>`).
 
 ### Kubeconfig
 
@@ -94,9 +97,13 @@ Ada juga custom resource `Backup` (`lab.hegiketok.dev`).
 ### Tes otomatis
 
 ```bash
+./testlab/lab.sh k8s-wait
 flutter test test/kube/lab_integration_test.dart test/kube/lab_ui_integration_test.dart
 ```
 
-Tes dilewati (skipped) bila cluster mati, dan menolak server selain lab ini
-sebelum membuka koneksi. Satu-satunya yang dibuat tes adalah satu pod
-`hegi-probe-…` di `team-a`, yang dihapus lagi setelah tes.
+Tes dilewati (skipped) bila cluster mati. Bila isinya belum siap, tes gagal
+dengan pesan "lab masih menyiapkan: …". Bila cluster menjawab tetapi klien
+HegiKetok gagal memakainya, tes juga gagal, bukan dilewati. Server selain lab
+ini ditolak sebelum ada koneksi. Satu-satunya yang dibuat tes adalah pod
+`hegi-probe-…` (label `hegiketok-test=probe`) di `team-a`, yang dihapus lagi
+setelah tes.

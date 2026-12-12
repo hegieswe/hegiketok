@@ -389,9 +389,33 @@ void main() {
     });
 
     test('galat lain → other, dipendekkan', () {
-      final f = describeKubeError(StateError('a' * 500));
+      final f = describeKubeError(Exception('a' * 500));
       expect(f.kind, KubeFailureKind.other);
       expect(f.message.length, lessThan(220));
+    });
+
+    test('galat pemrograman → hanya jenisnya; teksnya bisa memuat nilai', () {
+      final f = describeKubeError(ArgumentError.value('TOKEN-PALSU', 'header'));
+      expect(f.kind, KubeFailureKind.other);
+      expect(f.full, contains('ArgumentError'));
+      expect(f.full, isNot(contains('TOKEN-PALSU')));
+    });
+
+    test('401: perintah plugin disebut tanpa argumennya', () {
+      final f = describeKubeError(
+        KubeApiException(401),
+        context: KubeContext(
+          sourcePath: '/k',
+          name: 'x',
+          cluster: KubeCluster(name: 'c', server: Uri.parse('https://a:1')),
+          user: const KubeUser(
+            name: 'u',
+            exec: KubeExecConfig(command: 'login --token TOKEN-PALSU'),
+          ),
+        ),
+      );
+      expect(f.full, contains('"login …"'));
+      expect(f.full, isNot(contains('TOKEN-PALSU')));
     });
   });
 }

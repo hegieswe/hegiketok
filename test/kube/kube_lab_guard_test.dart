@@ -1,5 +1,6 @@
 // Pengaman tes integrasi: hanya lab lokal yang boleh dihubungi, dan lab yang
 // mati menjadi alasan "dilewati". Tidak membutuhkan lab menyala.
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -105,7 +106,8 @@ $more
       ('cluster lain', () => config(lab, cluster: 'produksi')),
       (
         'proxy',
-        () => config(lab, extra: '    proxy-url: http://proxy.example.com:3128'),
+        () =>
+            config(lab, extra: '    proxy-url: http://proxy.example.com:3128'),
       ),
       (
         'insecure',
@@ -132,32 +134,34 @@ $more
     expect(dials, isEmpty);
   });
 
-  test('lab mati atau belum dibuat → alasan, hanya loopback yang di-dial',
-      () async {
-    expect(
-      await kubeLabSkipReason(path: '${dir.path}/hilang', dial: recording),
-      contains('k8s-up'),
-    );
-    expect(dials, isEmpty);
-    expect(
-      await kubeLabSkipReason(
-        path: config('https://127.0.0.1:6550'),
-        dial: recording,
-      ),
-      contains('tidak menjawab'),
-    );
-    expect(dials, isNotEmpty);
-    expect(dials.toSet(), {'127.0.0.1:6550'});
+  test(
+    'lab mati atau belum dibuat → alasan, hanya loopback yang di-dial',
+    () async {
+      expect(
+        await kubeLabSkipReason(path: '${dir.path}/hilang', dial: recording),
+        contains('k8s-up'),
+      );
+      expect(dials, isEmpty);
+      expect(
+        await kubeLabSkipReason(
+          path: config('https://127.0.0.1:6550'),
+          dial: recording,
+        ),
+        contains('tidak menjawab'),
+      );
+      expect(dials, isNotEmpty);
+      expect(dials.toSet(), {'127.0.0.1:6550'});
 
-    // Port yang sungguh tertutup, dengan dialer asli.
-    final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final port = s.port;
-    await s.close();
-    expect(
-      await kubeLabSkipReason(path: config('https://127.0.0.1:$port')),
-      contains('tidak menjawab'),
-    );
-  });
+      // Port yang sungguh tertutup, dengan dialer asli.
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = s.port;
+      await s.close();
+      expect(
+        await kubeLabSkipReason(path: config('https://127.0.0.1:$port')),
+        contains('tidak menjawab'),
+      );
+    },
+  );
 
   test('server yang diam dilewati setelah batas waktu', () async {
     final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -180,11 +184,269 @@ $more
   test('alasan tidak memuat isi kubeconfig', () async {
     for (final path in [
       config('https://api.example.com', user: 'token: RAHASIA-PALSU'),
-      config('https://127.0.0.1:6550', user: 'token: RAHASIA-PALSU: x'),
+      config('https://127.0.0.1:6550', user: 'token: RAHASIA-PALSU'),
     ]) {
       final why = await kubeLabSkipReason(path: path, dial: recording);
       expect(why, isNot(contains('RAHASIA')));
     }
+  });
+
+  /// Gagal karena [why] (bukan karena sebab lain), tanpa isi kubeconfig.
+  Matcher broken(String why) => throwsA(
+    isA<LabClientBroken>().having(
+      (e) => e.message,
+      'pesan',
+      allOf(contains(why), isNot(contains('RAHASIA'))),
+    ),
+  );
+
+  test('kubeconfig ada tetapi tidak terbaca → gagal, bukan dilewati', () async {
+    for (final user in ['token: RAHASIA-PALSU: x', 'token: {a: RAHASIA}']) {
+      await expectLater(
+        kubeLabSkipReason(
+          path: config('https://127.0.0.1:6550', user: user),
+          dial: recording,
+        ),
+        broken('tidak terbaca'),
+        reason: user,
+      );
+    }
+    expect(dials, isEmpty);
+  });
+
+  group('server loopback yang menjawab', () {
+    late SecurityContext tls;
+    late String ca;
+
+    setUp(() {
+      void openssl(List<String> args) {
+        final r = Process.runSync('openssl', args, workingDirectory: dir.path);
+        expect(r.exitCode, 0, reason: '${r.stderr}');
+      }
+
+      const key = [
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes', //
+      ];
+      openssl([
+        'req', '-x509', ...key, '-days', '2', '-subj', '/CN=CA tes', //
+        '-keyout', 'ca.key', '-out', 'ca.crt',
+      ]);
+      openssl([
+        'req', '-new', ...key, '-subj', '/CN=tes', //
+        '-keyout', 'tls.key', '-out', 'tls.csr',
+      ]);
+      File('${dir.path}/ext').writeAsStringSync(
+        'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n',
+      );
+      openssl([
+        'x509', '-req', '-in', 'tls.csr', '-CA', 'ca.crt', //
+        '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2',
+        '-extfile', 'ext', '-out', 'tls.crt',
+      ]);
+      tls = SecurityContext()
+        ..useCertificateChain('${dir.path}/tls.crt')
+        ..usePrivateKey('${dir.path}/tls.key');
+      ca =
+          '    certificate-authority-data: '
+          '${base64.encode(File('${dir.path}/ca.crt').readAsBytesSync())}';
+    });
+
+    Future<String> serve(void Function(HttpRequest) handle) async {
+      final s = await HttpServer.bindSecure(
+        InternetAddress.loopbackIPv4,
+        0,
+        tls,
+      );
+      addTearDown(() => s.close(force: true));
+      s.listen(handle);
+      return 'https://127.0.0.1:${s.port}';
+    }
+
+    void Function(HttpRequest) reply(int status, String body) => (req) {
+      req.response
+        ..statusCode = status
+        ..headers.contentType = ContentType.json
+        ..write(body)
+        ..close();
+    };
+    const version = '{"major":"1","minor":"31","gitVersion":"v1.31.5"}';
+    const short = Duration(milliseconds: 500);
+
+    Future<String?> check(String server, {String? extra}) => kubeLabSkipReason(
+      path: config(server, extra: extra ?? ca, user: 'token: RAHASIA-PALSU'),
+      timeout: short,
+    );
+
+    test('sehat → tes dijalankan', () async {
+      expect(await check(await serve(reply(200, version))), isNull);
+    });
+
+    test('sertifikat, kredensial, atau balasan gagal diolah → gagal, bukan '
+        'dilewati', () async {
+      final ok = await serve(reply(200, version));
+      await expectLater(
+        check(ok, extra: ''),
+        broken('Sertifikat TLS'),
+        reason: 'sertifikat',
+      );
+      for (final (status, body, why) in [
+        (401, '{"kind":"Status","code":401}', 'Kredensial ditolak'),
+        (403, '{"kind":"Status","code":403}', 'Tidak ada izin'),
+        (500, 'rusak', 'HTTP 500'),
+        (200, 'bukan json', 'tidak bisa dibaca'),
+        (200, '[]', 'Balasan'),
+      ]) {
+        await expectLater(
+          check(await serve(reply(status, body))),
+          broken(why),
+          reason: '$status $body',
+        );
+      }
+    });
+
+    test('TLS dijawab tetapi klien macet → gagal, bukan dilewati', () async {
+      await expectLater(check(await serve((_) {})), broken('batas waktu'));
+    });
+
+    test('kredensial tidak bisa dibaca sebelum koneksi → gagal', () async {
+      await expectLater(
+        kubeLabSkipReason(
+          path: config(
+            'https://127.0.0.1:6550',
+            user: 'client-certificate-data: "%%"',
+          ),
+          dial: recording,
+        ),
+        broken('base64'),
+      );
+      expect(dials, isEmpty);
+    });
+  });
+
+  group('kesiapan isi lab', () {
+    Map<String, dynamic> pod(
+      String ns,
+      String name,
+      String app, {
+      bool ready = true,
+      int restarts = 0,
+      Map<String, dynamic> state = const {'running': <String, dynamic>{}},
+      Map<String, dynamic> last = const {},
+    }) => {
+      'kind': 'Pod',
+      'metadata': {
+        'namespace': ns,
+        'name': name,
+        'labels': {'app': app},
+      },
+      'status': {
+        'containerStatuses': [
+          {
+            'ready': ready,
+            'restartCount': restarts,
+            'state': state,
+            'lastState': last,
+          },
+        ],
+      },
+    };
+    List<Object?> full() => [
+      for (final (ns, app, n) in [
+        ('shop', 'api', 3),
+        ('shop', 'web', 2),
+        ('batch', 'db', 2),
+        ('batch', 'node-agent', 3),
+        ('team-a', 'sample', 1),
+        ('load', 'pause', 500),
+      ])
+        for (var i = 0; i < n; i++) pod(ns, '$app-$i', app),
+      pod('shop', 'crasher-x', 'crasher', ready: false, restarts: 2),
+      pod(
+        'shop',
+        'hungry-x',
+        'hungry',
+        ready: false,
+        last: {
+          'terminated': {'reason': 'OOMKilled'},
+        },
+      ),
+      pod(
+        'shop',
+        'worker-x',
+        'worker',
+        ready: false,
+        state: {
+          'waiting': {'reason': 'ImagePullBackOff'},
+        },
+      ),
+      {
+        'kind': 'Pod',
+        'metadata': {
+          'namespace': 'shop',
+          'name': 'pending-x',
+          'labels': {'app': 'pending'},
+        },
+        'status': {'phase': 'Pending'},
+      },
+      {
+        'kind': 'Event',
+        'reason': 'BackOff',
+        'count': 4,
+        'metadata': {'name': 'e', 'namespace': 'shop'},
+        'involvedObject': {'name': 'crasher-x'},
+      },
+      {
+        'kind': 'Job',
+        'metadata': {'name': 'tick-1', 'namespace': 'batch'},
+        'status': {
+          'conditions': [
+            {'type': 'Complete', 'status': 'True'},
+          ],
+        },
+      },
+    ];
+
+    test('lengkap → siap', () {
+      expect(labPending(full(), nodesWithMetrics: 3), isEmpty);
+    });
+
+    test('yang belum siap disebut satu per satu', () {
+      final young = full()
+        ..removeWhere((o) {
+          final m = (o! as Map)['metadata'] as Map;
+          return m['name'] == 'pause-7' ||
+              m['name'] == 'tick-1' ||
+              m['name'] == 'e';
+        });
+      expect(labPending(young, nodesWithMetrics: 0), [
+        'pod load/pause siap 499/500',
+        'crasher belum CrashLoopBackOff',
+        'CronJob batch/tick belum selesai sekali',
+        'metrik node 0/3',
+      ]);
+      expect(labPending(const [], nodesWithMetrics: 3), hasLength(11));
+    });
+  });
+
+  test('pod uji: hanya milik sendiri dan sisa lama yang boleh dihapus', () {
+    final now = DateTime(2026, 1, 1, 12);
+    final own = newLabProbeName(now);
+    final old = newLabProbeName(now.subtract(const Duration(minutes: 11)));
+    final other =
+        'hegi-probe-1-'
+        '${now.subtract(const Duration(minutes: 1)).millisecondsSinceEpoch}';
+    expect(
+      staleLabProbes(
+        [own, old, other, 'sample', 'hegi-probe-penting', 'x-$old'],
+        own: own,
+        now: now,
+      ),
+      [own, old],
+    );
   });
 
   group('via bastion', () {
