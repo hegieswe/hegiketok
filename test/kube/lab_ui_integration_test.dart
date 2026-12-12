@@ -1,5 +1,8 @@
 // Tab cluster yang utuh (widget asli) di atas API server lab k3d lokal.
 // Dilewati bila lab mati; pemilihan server dijaga ../support/kube_lab.dart.
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
@@ -62,8 +65,12 @@ Future<void> main() async {
       final row = textOf(RegExp(r'^crasher-'));
       await waitFor(tester, row, 'baris crasher');
       await tester.tap(row.first);
-      await pumpReal(tester, 12);
-      expect(inPanel(textOf('CrashLoopBackOff')), findsWidgets);
+      // Sesekali pod-nya sedang Running/Error sebentar; watch menyusulkannya.
+      await waitFor(
+        tester,
+        inPanel(textOf('CrashLoopBackOff')),
+        'status crasher',
+      );
 
       await tap(tester, 'kube.detail.tab.event');
       await waitFor(tester, inPanel(find.text('BackOff')), 'event BackOff');

@@ -16,6 +16,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:nexus_term/src/kube/kube_client.dart';
 
@@ -334,6 +335,32 @@ class FakeKubeApi {
     stall: stall,
   );
 
+  /// `grup/versi` yang diumumkan aggregated discovery sebagai `Stale` (server
+  /// agregasinya mati): tanpa resource, seperti API server asli.
+  final staleVersions = <String>{};
+
+  /// [path] dijawab 503 sebanyak ini dulu, baru normal.
+  final failFirst = <String, int>{};
+
+  /// Banyak koneksi klien terbuka serentak terbanyak yang pernah terlihat.
+  int peakConnections = 0;
+
+  /// Banyak LIST yang dilayani serentak terbanyak yang pernah terlihat.
+  int peakLists = 0;
+  int _lists = 0;
+
+  /// Batasi laju body LIST: potongan sebesar ini tiap selang ini.
+  (int bytes, Duration every)? dripLists;
+
+  /// LIST ber-`limit` di atas ini macet setelah sebagian body terkirim.
+  int? stallListsAbove;
+
+  /// `limit` tiap LIST yang diterima, berurutan.
+  final listLimits = <int>[];
+
+  /// `plural` yang WATCH-nya dijawab 405 walau verb-nya diumumkan.
+  final rejectWatch = <String>{};
+
   /// true: `/apis` versi aggregated dijawab 503 (discovery lama tetap jalan).
   bool breakAggregatedApis = false;
 
@@ -447,7 +474,14 @@ class FakeKubeApi {
       requestUris.add(_uriOf(req));
       authorizations.add(req.headers.value(HttpHeaders.authorizationHeader));
       if (serverDate?.call() case final d?) res.headers.date = d;
+      peakConnections = math.max(peakConnections, openConnections);
       if (latency > Duration.zero) await Future<void>.delayed(latency);
+      final left = failFirst[_uriOf(req).path] ?? 0;
+      if (left > 0) {
+        failFirst[_uriOf(req).path] = left - 1;
+        await _status(res, 503, 'ServiceUnavailable', 'sibuk (tes)');
+        return;
+      }
       final token = requiredToken;
       if (token != null &&
           req.headers.value(HttpHeaders.authorizationHeader) !=
@@ -627,8 +661,12 @@ class FakeKubeApi {
       for (final v in _versionsOf(group))
         {
           'version': v,
-          'freshness': 'Current',
-          'resources': [
+          if (staleVersions.contains('$group/$v')) ...{
+            'freshness': 'Stale',
+            'resources': <Object>[],
+          } else
+            'freshness': 'Current',
+          if (!staleVersions.contains('$group/$v')) 'resources': [
             for (final t in _types.where(
               (t) => t.group == group && t.version == v,
             ))
@@ -856,8 +894,23 @@ class FakeKubeApi {
       }
       return _json(req.response, _withKind(p.type, o));
     }
-    if (_isWatch(_uriOf(req))) return _watch(req, p.type, p.namespace);
-    return _list(req, p.type, p.namespace);
+    if (_isWatch(_uriOf(req))) {
+      if (!p.type.supports('watch') || rejectWatch.contains(p.type.plural)) {
+        return _status(
+          req.response,
+          405,
+          'MethodNotAllowed',
+          'the server does not allow this method on the requested resource',
+        );
+      }
+      return _watch(req, p.type, p.namespace);
+    }
+    peakLists = math.max(peakLists, ++_lists);
+    try {
+      await _list(req, p.type, p.namespace);
+    } finally {
+      _lists--;
+    }
   }
 
   Future<void> _expired(HttpResponse res) {
@@ -923,6 +976,7 @@ class FakeKubeApi {
       rv = resourceVersion;
     }
     final limit = int.tryParse(q['limit'] ?? '') ?? 0;
+    listLimits.add(limit);
     final end = limit > 0 && offset + limit < all.length
         ? offset + limit
         : all.length;
@@ -952,6 +1006,29 @@ class FakeKubeApi {
       sock.add(body.sublist(0, body.length ~/ 2));
       await sock.flush();
       sock.destroy();
+      return;
+    }
+    final drip = dripLists;
+    final stall = stallListsAbove;
+    if (drip != null || (stall != null && limit > stall)) {
+      final sock = await res.detachSocket();
+      var open = true;
+      void end([_]) {
+        if (open) stalledConnectionsClosed++;
+        open = false;
+        sock.destroy();
+      }
+
+      sock.listen((_) {}, onDone: end, onError: end, cancelOnError: true);
+      sock.done.ignore();
+      if (drip == null) {
+        sock.add(body.sublist(0, body.length ~/ 2));
+        return;
+      }
+      for (var i = 0; i < body.length && open; i += drip.$1) {
+        sock.add(body.sublist(i, math.min(i + drip.$1, body.length)));
+        await Future<void>.delayed(drip.$2);
+      }
       return;
     }
     res.add(body);

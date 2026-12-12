@@ -1025,6 +1025,7 @@ class _ClusterViewState extends State<ClusterView> {
                       onTap: () => _select(e),
                     ),
                 ],
+                ..._unavailableApis(),
               ],
             ),
           ),
@@ -1047,6 +1048,50 @@ class _ClusterViewState extends State<ClusterView> {
         ],
       ),
     );
+  }
+
+  /// Grup API yang diumumkan server tetapi tidak bisa dimuat: jenis
+  /// resource-nya tidak ada di navigasi.
+  List<Widget> _unavailableApis() {
+    final all = _discovery?.unavailable ?? const <String>[];
+    if (all.isEmpty) return const [];
+    const max = 6;
+    return [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(8, 12, 8, 5),
+        child: SectionLabel('API tidak tersedia'),
+      ),
+      Tooltip(
+        key: const Key('kube.unavailable'),
+        message:
+            'Server mengumumkan API ini, tetapi isinya tidak bisa dimuat '
+            '(mis. layanannya mati), jadi jenis resource-nya tidak ada di '
+            'daftar. "Sambungkan ulang" memeriksanya lagi.\n\n'
+            '${all.take(40).join('\n')}'
+            '${all.length > 40 ? '\n+${all.length - 40} lainnya' : ''}',
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final a in [
+                ...all.take(max),
+                if (all.length > max) '+${all.length - max} lainnya',
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    a,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    ];
   }
 
   // --- Area utama ----------------------------------------------------------
@@ -1154,6 +1199,15 @@ class _ClusterViewState extends State<ClusterView> {
         ),
         const SizedBox(width: 12),
         _LiveChip(store: store),
+        if (store.polled)
+          GhostIconButton(
+            key: const Key('kube.refresh'),
+            icon: Icons.refresh_rounded,
+            tooltip: 'Segarkan daftar',
+            size: 16,
+            busy: store.loading,
+            onTap: () => _retryStore(store, store.failure),
+          ),
       ],
     );
     final scope = type.namespaced
@@ -1354,6 +1408,14 @@ class _LiveChip extends StatelessWidget {
         height: 10,
         child: CircularProgressIndicator(strokeWidth: 1.5, color: color),
       );
+    } else if (store.polled && store.failures.isEmpty) {
+      final at = store.listedAt;
+      color = AppTheme.textMuted;
+      label = 'Tidak dipantau langsung';
+      tip =
+          'Jenis ini tidak bisa dipantau langsung; daftarnya dimuat ulang '
+          'tiap ${store.pollInterval.inSeconds} detik.'
+          '${at == null ? '' : ' Terakhir: ${_hhmm(at)}.'}';
     } else if (store.live) {
       color = AppTheme.success;
       label = 'Langsung';

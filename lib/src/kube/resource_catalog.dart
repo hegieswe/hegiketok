@@ -8,7 +8,8 @@ class NavEntry {
   final KubeResourceType type;
   final String label;
 
-  /// Grup API untuk pengelompokan di "Custom Resources"; null untuk lainnya.
+  /// Grup API untuk pengelompokan di "Custom Resources", atau grup/versi di
+  /// "Lainnya"; null untuk entri lain.
   final String? group;
 }
 
@@ -96,8 +97,8 @@ const _openshift = <_Spec>[
   ('build.openshift.io', 'buildconfigs', 'BuildConfigs'),
 ];
 
-/// Grup bawaan Kubernetes/OpenShift yang tidak boleh tampil sebagai Custom
-/// Resources (sudah punya bagian sendiri, atau bukan untuk dijelajahi).
+/// Grup bawaan Kubernetes/OpenShift: bukan Custom Resources. Tipenya yang
+/// tidak punya tempat di bagian lain tampil di "Lainnya".
 const _builtinGroups = <String>{
   '',
   'apps',
@@ -175,6 +176,21 @@ List<NavSection> buildNavigation(KubeDiscovery d) {
     if (d.isOpenShift)
       NavSection(title: 'OpenShift', entries: entries(_openshift)),
   ];
+  // Tidak ada tipe yang hilang diam-diam: sisanya di bagian sendiri.
+  final placed = {
+    for (final s in sections)
+      for (final e in s.entries) e.type,
+  };
+  final rest =
+      [
+        for (final t in listable)
+          if (!placed.contains(t) && t.plural != 'events')
+            NavEntry(type: t, label: t.kind, group: t.apiVersion),
+      ]..sort((a, b) {
+        final l = a.label.compareTo(b.label);
+        return l != 0 ? l : a.group!.compareTo(b.group!);
+      });
+  sections.add(NavSection(title: 'Lainnya', entries: rest));
   return [
     for (final s in sections)
       if (s.entries.isNotEmpty) s,
