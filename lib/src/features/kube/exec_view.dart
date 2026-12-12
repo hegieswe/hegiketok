@@ -2,6 +2,8 @@
 //
 // Yang digambar di sekitar terminal (judul, keadaan, alasan) selalu dari data
 // app sendiri, tidak pernah dari keluaran container.
+import 'dart:math' as math;
+
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
@@ -96,6 +98,7 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
     s.ended,
     s.inputLocked,
     s.lockReason,
+    s.inputCut,
     s.viaKubectl,
   ];
 
@@ -214,7 +217,6 @@ class _ShellViewState extends State<ShellView> {
       builder: (context, _) {
         final phase = _item.phase;
         final end = _item.end;
-        final s = _item.session;
         return Container(
           key: const Key('kube.shell.frame'),
           foregroundDecoration: _item.danger
@@ -226,24 +228,77 @@ class _ShellViewState extends State<ShellView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _bar(phase),
-              if (phase != ShellPhase.ended && s.inputLocked.value)
-                DockBand(
-                  key: const Key('kube.shell.locked'),
-                  icon: Icons.lock_outline_rounded,
-                  color: AppTheme.warning,
-                  title: 'Masukan dikunci',
-                  text: s.routeChanged
-                      ? 'Server atau jalur cluster ini sudah berganti. Shell '
-                            'ini tidak bisa dipakai lagi. Buka shell baru '
-                            'untuk melanjutkan.'
-                      : s.lockReason.value ?? '',
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, c) {
+                    final room = math.max(0.0, c.maxHeight - _minTerminal);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ?_topBand(phase, room),
+                        Expanded(
+                          key: const ValueKey('terminal'),
+                          child: _terminal(phase),
+                        ),
+                        if (end != null) _ended(end, room),
+                      ],
+                    );
+                  },
                 ),
-              Expanded(child: _terminal(phase)),
-              if (end != null) _ended(end),
+              ),
             ],
           ),
         );
       },
+    );
+  }
+
+  /// Tinggi yang selalu disisakan untuk terminalnya, juga di dock terendah.
+  static const _minTerminal = 48.0;
+
+  /// Hanya satu pita, yang paling penting; keterangan lainnya di "+1 lagi".
+  Widget? _topBand(ShellPhase phase, double room) {
+    if (phase == ShellPhase.ended) return null;
+    final s = _item.session;
+    const cutTitle = 'Tempelan terpotong';
+    const cutText =
+        'Enter ditahan: tekan Ctrl+C dulu sebelum mengetik perintah baru. '
+        'Sebagian tempelan mungkin masih ada di prompt. Ikut ditahan: '
+        'Ctrl+J, M, O, D, X, dan tempelan lebih dari satu baris.';
+    // Terkunci selamanya: tidak ada lagi yang bisa diketik.
+    final cut =
+        phase == ShellPhase.open && s.inputCut.value && !s.lockedForGood;
+    if (s.inputLocked.value) {
+      return DockBand(
+        key: const Key('kube.shell.locked'),
+        maxHeight: room,
+        icon: Icons.lock_outline_rounded,
+        color: AppTheme.warning,
+        title: 'Masukan dikunci',
+        text: s.routeChanged
+            ? 'Server atau jalur cluster ini sudah berganti. Shell ini tidak '
+                  'bisa dipakai lagi. Buka shell baru untuk melanjutkan.'
+            : s.lockReason.value ?? '',
+        others: [if (cut) '$cutTitle. $cutText'],
+      );
+    }
+    if (!cut) return null;
+    return DockBand(
+      key: const Key('kube.shell.cut'),
+      maxHeight: room,
+      icon: Icons.content_cut_rounded,
+      color: AppTheme.warning,
+      title: cutTitle,
+      text: cutText,
+      action: KubeActionButton(
+        key: const Key('kube.shell.cut.allow'),
+        icon: Icons.keyboard_return_rounded,
+        label: 'Izinkan Enter',
+        tooltip:
+            'Tutup keterangan ini tanpa Ctrl+C. Enter berikutnya menjalankan '
+            'apa pun yang masih ada di prompt.',
+        onTap: s.allowEnter,
+      ),
     );
   }
 
@@ -367,11 +422,12 @@ class _ShellViewState extends State<ShellView> {
     );
   }
 
-  Widget _ended(ExecEnd end) {
+  Widget _ended(ExecEnd end, double room) {
     final code = end.exitCode;
     final normal = end.reason == null;
     return DockBand(
       key: const Key('kube.shell.ended'),
+      maxHeight: room,
       top: true,
       icon: normal
           ? Icons.stop_circle_outlined

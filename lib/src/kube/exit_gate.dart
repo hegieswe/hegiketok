@@ -38,4 +38,30 @@ abstract final class ExitGate {
       _closing.remove(key);
     }
   }
+
+  /// Panggil [next] berulang, menunggu yang dikembalikannya, sampai ia
+  /// mengembalikan null: yang muncul selagi menutup ikut ditutup.
+  ///
+  /// false bila [limit] terlampaui; sejak itu [next] tidak dipanggil lagi,
+  /// supaya yang dibuka pengguna sesudahnya tidak ikut ditutup. Yang sudah
+  /// ditunggu tetap diselesaikan.
+  static Future<bool> drain(Duration limit, Future<void>? Function() next) {
+    var late = false;
+    Future<bool> run() async {
+      while (!late) {
+        final batch = next();
+        if (batch == null) return true;
+        await batch;
+      }
+      return false;
+    }
+
+    return run().timeout(
+      limit,
+      onTimeout: () {
+        late = true;
+        return false;
+      },
+    );
+  }
 }

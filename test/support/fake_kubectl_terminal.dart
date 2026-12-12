@@ -84,7 +84,8 @@ class FakePty implements Pty {
   void resize(int rows, int cols) {}
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    expect(dead, isFalse, reason: 'sinyal ke pid yang sudah berhenti');
+    // Bukan `expect`: bisa dipanggil timer di tengah `pump`.
+    if (dead) fail('sinyal ke pid yang sudah berhenti');
     signals.add(signal);
     if (signal == ProcessSignal.sigkill ||
         (signal == ProcessSignal.sighup && !stubborn)) {

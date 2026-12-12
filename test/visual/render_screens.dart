@@ -1598,6 +1598,40 @@ void main() {
       await closeOld(tester, lab, api);
     });
 
+    scene('kube kubectl terpotong$label', (tester, theme) async {
+      final (lab, api, tab) = await pumpOld(tester, theme, prod: true);
+      await tester.tap(find.byKey(const Key('kube.detail.shell')));
+      final ok = find.byKey(const Key('kube.access.confirm'));
+      await pumpUntil(tester, () => ok.evaluate().isNotEmpty, reason: 'dialog');
+      await pumpReal(tester, 20);
+      await tester.tap(ok);
+      await pumpUntil(tester, () => phase(tab) == ShellPhase.open,
+          reason: 'shell');
+      await pumpReal(tester, 15);
+      final s = (tab.dock.active! as ShellDockItem).session;
+      Future<void> readOnly(bool on) async {
+        await tester.runAsync(() => ProviderScope.containerOf(
+                tester.element(find.byKey(const Key('kube.shell.frame'))))
+            .read(globalReadOnlyProvider.notifier)
+            .set(on));
+        await pumpReal(tester, 15);
+      }
+
+      s.writeInput('rm -rf /data/contoh-a /data/contoh-b\n' * 3000);
+      await pumpUntil(
+          tester, () => s.terminal.buffer.getText().contains('<rm'),
+          reason: 'tempelan berjalan');
+      await readOnly(true);
+      expect(s.inputCut.value, isTrue);
+      await shoot(tester, 'kube-cut-locked$size-$theme');
+      await readOnly(false);
+      await shoot(tester, 'kube-cut$size-$theme');
+      tab.dock.height = 160;
+      await pumpReal(tester, 5);
+      await shoot(tester, 'kube-cut-dock160$size-$theme');
+      await closeOld(tester, lab, api);
+    });
+
     for (final (name, mode) in [('missing', null), ('failed', 'fail')]) {
       scene('kube kubectl galat $name$label', (tester, theme) async {
         final (lab, api, tab) = await pumpOld(tester, theme);
