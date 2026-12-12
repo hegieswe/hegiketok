@@ -262,9 +262,10 @@ class _ShellViewState extends State<ShellView> {
     final s = _item.session;
     const cutTitle = 'Tempelan terpotong';
     const cutText =
-        'Enter ditahan: tekan Ctrl+C dulu sebelum mengetik perintah baru. '
-        'Sebagian tempelan mungkin masih ada di prompt. Ikut ditahan: '
-        'Ctrl+J, M, O, D, X, dan tempelan lebih dari satu baris.';
+        'Enter ditahan: tekan Ctrl+C dulu. Sisanya mungkin masih ada di '
+        'prompt, walau tidak terlihat. '
+        'Ikut ditahan: Ctrl+J, M, O, D, X, dan tempelan yang memuat baris '
+        'baru.';
     // Terkunci selamanya: tidak ada lagi yang bisa diketik.
     final cut =
         phase == ShellPhase.open && s.inputCut.value && !s.lockedForGood;

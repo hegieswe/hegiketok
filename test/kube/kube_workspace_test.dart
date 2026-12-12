@@ -637,6 +637,14 @@ void main() {
     });
   });
 
+  // Tab di belakang tab lain belum pernah dibangun; jendela yang ditutup tetap
+  // membuangnya.
+  test('tab cluster yang belum pernah ditampilkan bisa dibuang', () async {
+    final api = await FakeKubeApi.start();
+    addTearDown(api.close);
+    ClusterTab(fakeSession(api)).dispose();
+  });
+
   testWidgets('palet di jendela terkecil: muat, dan posisinya tidak bergantung '
       'pada isi', (tester) async {
     final pending = Completer<KubeconfigLoad>();

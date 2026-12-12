@@ -176,6 +176,7 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
     final info = widget.info;
     final asset = info.asset;
     final busy = _phase == _Phase.downloading;
+    final page = releasePageUri(info.url);
 
     return AlertDialog(
       backgroundColor: AppTheme.surface,
@@ -229,7 +230,16 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
               ),
             ],
             const SizedBox(height: 12),
-            ..._status(asset),
+            ..._status(asset, page),
+            if (page == null && info.url.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Alamat halaman rilis yang diterima bukan halaman proyek ini '
+                'di GitHub, jadi tidak bisa dibuka dari sini.',
+                key: const Key('update.page.refused'),
+                style: TextStyle(color: AppTheme.warning, fontSize: 12),
+              ),
+            ],
           ],
         ),
       ),
@@ -245,9 +255,9 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
           child: Text(busy ? 'Batalkan' : 'Tutup',
               style: TextStyle(color: AppTheme.textMuted)),
         ),
-        if (!busy && info.url.isNotEmpty)
+        if (!busy && page != null)
           TextButton(
-            onPressed: () => _open(info.url),
+            onPressed: () => _open('$page'),
             child: Text('Halaman rilis',
                 style: TextStyle(color: AppTheme.accent)),
           ),
@@ -272,15 +282,17 @@ class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
     );
   }
 
-  List<Widget> _status(ReleaseAsset? asset) {
+  List<Widget> _status(ReleaseAsset? asset, Uri? page) {
     final muted = TextStyle(color: AppTheme.textMuted, fontSize: 12);
     switch (_phase) {
       case _Phase.idle:
         if (asset == null) {
           return [
             Text(
-              'Rilis ini tidak menyertakan paket macOS. Buka halaman rilis '
-              'untuk mengunduh secara manual.',
+              page == null
+                  ? 'Rilis ini tidak menyertakan paket macOS.'
+                  : 'Rilis ini tidak menyertakan paket macOS. Buka halaman '
+                        'rilis untuk mengunduh secara manual.',
               style: muted,
             ),
           ];

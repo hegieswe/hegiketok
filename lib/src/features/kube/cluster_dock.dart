@@ -531,20 +531,25 @@ class _ClusterDockState extends State<ClusterDock> {
     child: Row(
       children: [
         Expanded(
-          child: ListView(
+          // Bukan ListView: tab aktif yang jauh di luar layar pun harus ada
+          // supaya bisa digulir ke sana.
+          child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.only(left: 6),
-            children: [
-              for (final i in _dock.items)
-                _DockTab(
-                  key: ObjectKey(i),
-                  item: i,
-                  selected: identical(i, _dock.active),
-                  onTap: () => _dock.active = i,
-                  onClose: () =>
-                      unawaited(confirmCloseDockItem(context, _dock, i)),
-                ),
-            ],
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final i in _dock.items)
+                  _DockTab(
+                    key: ObjectKey(i),
+                    item: i,
+                    selected: identical(i, _dock.active),
+                    onTap: () => _dock.active = i,
+                    onClose: () =>
+                        unawaited(confirmCloseDockItem(context, _dock, i)),
+                  ),
+              ],
+            ),
           ),
         ),
         Tooltip(
@@ -581,7 +586,7 @@ class _ClusterDockState extends State<ClusterDock> {
   );
 }
 
-class _DockTab extends StatelessWidget {
+class _DockTab extends StatefulWidget {
   const _DockTab({
     super.key,
     required this.item,
@@ -596,9 +601,58 @@ class _DockTab extends StatelessWidget {
   final VoidCallback onClose;
 
   @override
+  State<_DockTab> createState() => _DockTabState();
+}
+
+class _DockTabState extends State<_DockTab> {
+  late var _title = widget.item.title;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.item.changes.addListener(_onItem);
+    _reveal();
+  }
+
+  @override
+  void didUpdateWidget(_DockTab old) {
+    super.didUpdateWidget(old);
+    if (widget.selected && !old.selected) _reveal();
+  }
+
+  @override
+  void dispose() {
+    widget.item.changes.removeListener(_onItem);
+    super.dispose();
+  }
+
+  // Hanya saat judulnya berubah: gulir tangan pengguna tidak diganggu.
+  void _onItem() {
+    if (widget.item.title == _title) return;
+    _title = widget.item.title;
+    _reveal();
+  }
+
+  /// Gulir supaya tab aktif tampak utuh, termasuk tombol tutupnya; juga saat
+  /// judulnya memanjang.
+  void _reveal() {
+    if (!widget.selected) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.selected) return;
+      for (final policy in const [
+        ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+        ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      ]) {
+        unawaited(Scrollable.ensureVisible(context, alignmentPolicy: policy));
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: item.changes,
+    listenable: widget.item.changes,
     builder: (context, _) {
+      final _DockTab(:item, :selected, :onTap, :onClose) = widget;
       final danger = item.danger;
       final color = danger
           ? AppTheme.danger

@@ -44,7 +44,8 @@ class UpdateInfo {
 
   final String version;
 
-  /// Halaman rilis (untuk dibuka di browser).
+  /// Halaman rilis seperti dikirim GitHub. Belum diperiksa: pakai
+  /// [releasePageUri] sebelum membukanya.
   final String url;
   final String? notes;
 
@@ -124,11 +125,12 @@ UpdateResult parseLatestRelease(
   }
   if (!isNewerVersion(latest, current)) return UpdateUpToDate();
 
-  final url = (json['html_url'] as String?) ?? '';
+  final html = json['html_url'];
+  final url = html is String ? html : '';
   final notes = (json['body'] as String?)?.trim();
   return UpdateAvailable(UpdateInfo(
     version: latest,
-    url: _isGithubHttps(url) ? url : '',
+    url: url,
     notes: (notes == null || notes.isEmpty) ? null : notes,
     asset: pickMacAsset(json['assets']),
   ));
@@ -171,6 +173,31 @@ String? _sha256Of(Object? digest) {
   if (!d.startsWith('sha256:')) return null;
   final hex = d.substring('sha256:'.length);
   return RegExp(r'^[0-9a-f]{64}$').hasMatch(hex) ? hex : null;
+}
+
+/// Alamat halaman rilis yang boleh dibuka di browser, atau null: hanya https
+/// di github.com, di dalam repositori [repo].
+Uri? releasePageUri(String url, {String repo = kUpdateRepo}) {
+  final u = Uri.tryParse(url);
+  if (u == null ||
+      u.scheme != 'https' ||
+      u.host != 'github.com' ||
+      u.port != 443 ||
+      u.userInfo.isNotEmpty) {
+    return null;
+  }
+  // Peramban menganggap `\`, `%2f`, dan `%2e%2e` berbeda dari Uri; alamat
+  // rilis yang sah tidak pernah memuatnya di bagian ini.
+  if (url.contains('\\') || RegExp('%(2e|2f|5c)', caseSensitive: false)
+      .hasMatch(url)) {
+    return null;
+  }
+  final want = repo.toLowerCase().split('/');
+  final path = u.pathSegments;
+  for (var i = 0; i < want.length; i++) {
+    if (i >= path.length || path[i].toLowerCase() != want[i]) return null;
+  }
+  return u;
 }
 
 bool _isGithubHttps(String url) {
