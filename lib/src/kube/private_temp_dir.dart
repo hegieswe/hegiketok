@@ -110,19 +110,14 @@ class PrivateTempDir {
     final lock = await File(marker).open(mode: FileMode.append);
     try {
       await lock.lock(FileLock.exclusive); // melempar bila prosesnya hidup
-      // App tidak pernah membuat subfolder, jadi tidak menghapus rekursif.
-      var empty = true;
+      // Foldernya milik pengguna ini dan 0700, jadi tidak bisa ditukar orang
+      // lain selagi dihapus. Penandanya terakhir: bila terputus di tengah,
+      // sisanya masih dikenali. Tautan dihapus sebagai tautan.
       await for (final e in dir.list(followLinks: false)) {
-        if (e.path == marker || _name(e.path) == kPrivateDirMarkerName) {
-          continue;
-        }
-        if (e is Directory) {
-          empty = false;
-        } else {
-          await e.delete();
+        if (_name(e.path) != kPrivateDirMarkerName) {
+          await e.delete(recursive: true);
         }
       }
-      if (!empty) return;
       await File(marker).delete();
       await dir.delete();
     } finally {

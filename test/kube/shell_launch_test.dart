@@ -1,6 +1,10 @@
 // Terminal kubectl: rc pengguna tetap dibaca, tetapi KUBECONFIG dari app yang
 // berlaku. Shell sungguhan dijalankan dengan HOME sementara dan rc palsu,
 // tidak pernah dengan HOME atau rc pengguna.
+//
+// Shell yang tidak terpasang di sini bisa diuji di container sekali pakai:
+// HEGI_SHELL_IMAGE=<image berisi zsh, bash, fish, script, kubectl> dan TMPDIR
+// di folder yang boleh di-mount Docker. Containernya tanpa jaringan.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -9,7 +13,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/private_temp_dir.dart';
 import 'package:nexus_term/src/kube/shell_launch.dart';
 
+final _image = Platform.environment['HEGI_SHELL_IMAGE'];
+
+String _sh(String s) => "'${s.replaceAll("'", r"'\''")}'";
+
 String? _find(String name) {
+  if (_image != null) return name == 'fish' ? '/usr/bin/fish' : '/bin/$name';
   for (final d in ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin']) {
     if (File('$d/$name').existsSync()) return '$d/$name';
   }
@@ -21,6 +30,7 @@ void main() {
   late String home;
   late String overlay;
   late String ours;
+  const text = '# konteks "app" \'x\' \$y\ncurrent-context: "a"\n';
   final launches = <ShellLaunch>[];
 
   setUp(() {
@@ -29,7 +39,7 @@ void main() {
     home = '${tmp.path}/rumah saya';
     Directory(home).createSync();
     overlay = '${tmp.path}/over "lay';
-    File(overlay).writeAsStringSync('current-context: "a"\n');
+    File(overlay).writeAsStringSync(text);
     ours = '$overlay:${tmp.path}/asli \$(touch DIJALANKAN) `id`';
   });
   tearDown(() async {
@@ -51,10 +61,18 @@ void main() {
     String shell, [
     Map<String, String> environment = const {},
   ]) async {
+    if (_image != null) {
+      // Hanya namanya yang dipakai; yang dijalankan milik container.
+      final stub = File('${tmp.path}/bin/${shell.split('/').last}')
+        ..createSync(recursive: true);
+      shell = stub.path;
+    }
+    File(overlay).writeAsStringSync(text);
     final l = await kubectlShell(
       shell: shell,
       kubeconfigEnv: ours,
       home: home,
+      contextText: text,
       environment: {
         'PATH': '/usr/bin:/bin',
         'TERM': 'xterm-256color',
@@ -68,37 +86,101 @@ void main() {
   }
 
   /// Ketik [lines] di shell interaktif; keluaran stdout dan stderr-nya.
-  Future<String> type(ShellLaunch l, List<String> lines) async {
+  /// [states] terisi keadaan yang dilihat app, berurutan. Lewat [pty] (selalu
+  /// untuk fish dan di container), tiap baris menunggu shell-nya diam.
+  final states = <ShellState>[];
+  Future<String> type(
+    ShellLaunch l,
+    List<String> lines, {
+    bool pty = false,
+  }) async {
+    states.clear();
+    void onState() => states.add(l.state.value);
+    l.state.addListener(onState);
+    final name = l.executable.split('/').last;
+    final tty = pty || name == 'fish' || _image != null;
+    final exe = _image == null ? l.executable : _find(name)!;
+    final command =
+        'stty cols 400; exec ${[exe, ...l.args].map(_sh).join(' ')}';
+    final argv = _image != null
+        ? [
+            'docker', 'run', '--rm', '-i', '--network', 'none', //
+            '-v', '${tmp.path}:${tmp.path}', '-w', home,
+            for (final e in l.env.entries) ...['-e', '${e.key}=${e.value}'],
+            _image!, 'script', '-qfec', command, '/dev/null',
+          ]
+        : tty
+        ? ['/usr/bin/script', '-q', '/dev/null', '/bin/sh', '-c', command]
+        : [exe, ...l.args];
     final p = await Process.start(
-      l.executable,
-      l.args,
-      environment: l.env,
-      includeParentEnvironment: false,
+      argv.first,
+      argv.sublist(1),
+      environment: _image == null ? l.env : null,
+      includeParentEnvironment: _image != null,
       workingDirectory: home,
       // Sesi sendiri: shell interaktif tidak boleh merebut terminal penguji.
       mode: ProcessStartMode.detachedWithStdio,
     );
+    p.stdin.done.ignore();
     final out = StringBuffer();
+    final quiet = Stopwatch()..start();
+    var parsed = 0, answered = 0, ended = false;
+    void read(String chunk) {
+      quiet.reset();
+      out.write(chunk);
+      final all = out.toString();
+      for (final m in RegExp('\x1b\\](\\d+);([^\x07\x1b]*)\x07')
+          .allMatches(all, parsed)) {
+        parsed = m.end;
+        l.onOsc(m[1]!, m[2]!.split(';'));
+      }
+      // fish menunggu terminal memperkenalkan diri.
+      final asked = RegExp('\x1b\\[0?c').allMatches(all).length;
+      for (; answered < asked; answered++) {
+        p.stdin.write('\x1b[?62;22c');
+      }
+    }
+
     final done = Future.wait([
       for (final s in [p.stdout, p.stderr])
-        s.transform(const Utf8Decoder(allowMalformed: true)).forEach(out.write),
-    ]);
-    p.stdin.done.ignore();
-    p.stdin.write('${[...lines, 'exit'].join('\n')}\n');
-    unawaited(p.stdin.close().then((_) {}, onError: (_) {}));
+        s.transform(const Utf8Decoder(allowMalformed: true)).forEach(read),
+    ]).whenComplete(() => ended = true);
+    if (tty) {
+      unawaited(() async {
+        final total = Stopwatch()..start();
+        for (final line in [...lines, 'exit']) {
+          while (!ended &&
+              total.elapsed.inSeconds < 40 &&
+              (out.isEmpty || quiet.elapsedMilliseconds < 350)) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          if (ended) return;
+          quiet.reset();
+          p.stdin.write('$line\r');
+          await p.stdin.flush();
+        }
+      }().catchError((_) {}));
+    } else {
+      p.stdin.write('${[...lines, 'exit'].join('\n')}\n');
+      unawaited(p.stdin.close().then((_) {}, onError: (_) {}));
+    }
     await done.timeout(
-      const Duration(seconds: 30),
+      const Duration(seconds: 60),
       onTimeout: () {
         p.kill(ProcessSignal.sigkill);
         fail('shell macet: $out');
       },
     );
+    l.state.removeListener(onState);
     return out.toString();
   }
 
-  List<ShellSignal> signals(ShellLaunch l, String out) => [
-    for (final m in RegExp('\x1b\\](\\d+);([^\x07]*)\x07').allMatches(out))
-      ?l.signal(m[1]!, m[2]!.split(';')),
+  /// Keadaan setelah tiap perintah biasa, lalu `exit`.
+  List<ShellState> steady(int commands) => [
+    for (var i = 0; i <= commands; i++) ...[
+      ShellState.guaranteed,
+      ShellState.running,
+    ],
   ];
 
   const show = r'echo "K=<$KUBECONFIG> env=<$(printenv KUBECONFIG)>"';
@@ -119,6 +201,7 @@ void main() {
           shell: s,
           kubeconfigEnv: ours,
           home: home,
+          contextText: text,
           environment: const {},
           base: tmp,
         ),
@@ -156,9 +239,33 @@ void main() {
         expect(FileStat.statSync(f.path).mode & 0x1ff, 0x180, reason: f.path);
       }
     }
-    expect(l.signal(kShellSignalOsc, ['hegiketok', 'salah', 'ready']), isNull);
-    expect(l.signal(kShellSignalOsc, []), isNull);
-    expect(l.signal('0', ['x']), isNull);
+  });
+
+  test('keadaan: nonce, putar ulang, Enter, dan changed final', () async {
+    final l = await launch('/bin/zsh');
+    final nonce = RegExp(r'hegiketok;([0-9a-f]{32});')
+        .firstMatch(File('${l.cleanup.single}/.zshenv').readAsStringSync())![1]!;
+    void osc(String kind, int seq, [String? n]) =>
+        l.onOsc(kShellSignalOsc, ['hegiketok', n ?? nonce, kind, '$seq']);
+    osc('prompt', 1, 'salah');
+    l.onOsc(kShellSignalOsc, []);
+    l.onOsc('0', ['hegiketok', nonce, 'prompt', '1']);
+    expect(l.state.value, ShellState.starting);
+    osc('prompt', 1);
+    expect(l.state.value, ShellState.guaranteed);
+    l.onInput('ls');
+    l.onInput('\x1b[200~a\rb\x1b[201~');
+    expect(l.state.value, ShellState.guaranteed);
+    l.onInput('(zsh)\r');
+    expect(l.state.value, ShellState.running, reason: 'sebelum laporan shell');
+    osc('prompt', 1);
+    expect(l.state.value, ShellState.running, reason: 'rekaman diputar ulang');
+    osc('run', 2);
+    osc('prompt', 3);
+    expect(l.state.value, ShellState.guaranteed);
+    osc('changed', 4);
+    osc('prompt', 5);
+    expect(l.state.value, ShellState.changed);
   });
 
   for (final shell in ['zsh', 'bash', 'fish']) {
@@ -180,7 +287,8 @@ void main() {
         expect(out, contains('RC-DIBACA'));
         expect(out, contains(shown(ours)));
         expect(out, contains('rc Anda'), reason: 'shell bersarang dijelaskan');
-        expect(signals(l, out), [ShellSignal.ready]);
+        expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
         expect(File('$home/DIJALANKAN').existsSync(), isFalse);
       });
 
@@ -195,47 +303,167 @@ void main() {
         final out = await type(l, [show]);
         expect(out, contains(shown(ours)));
         expect(out, isNot(contains('rc Anda')));
-        expect(signals(l, out), [ShellSignal.ready]);
+        expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
       });
 
       test('diubah sengaja: dihormati, diberitahukan sekali', () async {
         final l = await launch(exe!);
         final out = await type(l, [set('/sengaja'), show, show]);
         expect(shown('/sengaja').allMatches(out), hasLength(2));
-        expect(signals(l, out), [ShellSignal.ready, ShellSignal.changed]);
+        expect(states.first, ShellState.guaranteed);
+        expect(states.last, ShellState.changed);
         expect('tidak lagi dijamin'.allMatches(out), hasLength(1));
       });
 
       test('use-context (berkas konteks berubah) terdeteksi', () async {
         final l = await launch(exe!);
-        final out = await type(l, [
+        await type(l, [
           r"echo 'current-context: lain' > '../over "
               "\"lay'",
           show,
         ]);
-        expect(signals(l, out), [ShellSignal.ready, ShellSignal.changed]);
+        expect(states.first, ShellState.guaranteed);
+        expect(states.last, ShellState.changed);
       });
 
-      test('alias kubectl yang memilih cluster lain dibuang', () async {
+      String alias(String name, String value) =>
+          fish ? "alias $name '$value'\n" : "alias $name='$value'\n";
+      const run = r'printf "%s\n" "T=$(cat '"'"'../over "lay'"'"')"';
+
+      test('keadaan per prompt: dijamin, berjalan, dijamin', () async {
+        final l = await launch(exe!);
+        await type(l, ['true', show], pty: true);
+        expect(states, steady(2));
+      });
+
+      test('C1: rc mengubah konteks atau namespace: dikembalikan', () async {
+        for (final bad in [
+          "echo 'current-context: prod' > '../over \"lay'\n",
+          "echo 'namespace: x' >> '../over \"lay'\n",
+          "rm '../over \"lay'\n",
+        ]) {
+          rc(rcFile, bad);
+          final l = await launch(exe!);
+          final out = await type(l, [run]);
+          expect(
+            out.replaceAll('\r', ''),
+            contains('T=${text.trimRight()}'),
+            reason: bad,
+          );
+          expect(out, contains('rc Anda mengubah konteks'));
+          expect(states, steady(1));
+          expect(File(overlay).readAsStringSync(), text);
+        }
+      });
+
+      test('I1: setelah exec atau di shell lain tidak pernah dijamin', () async {
+        for (final nested in ['exec $exe', exe!]) {
+          final l = await launch(exe);
+          final nest = !nested.startsWith('exec');
+          await type(l, [nested, 'true', show, if (nest) 'exit'], pty: true);
+          // Harness mengetik satu `exit`: shell bersarang yang keluar, jadi
+          // prompt asli kembali dijamin hanya untuk yang bukan exec.
+          expect(
+            states.take(2),
+            [ShellState.guaranteed, ShellState.running],
+            reason: nested,
+          );
+          expect(
+            states.length,
+            nested.startsWith('exec') ? 2 : greaterThan(2),
+            reason: nested,
+          );
+        }
+      });
+
+      test('I2: hanya alias dan fungsi yang pasti aman dipertahankan', () async {
         rc(
           rcFile,
-          "alias kubectl='echo ALIAS --context prod'\n"
-          "alias kprod='kubectl --context prod'\n"
-          "alias dk='docker --context lain ps'\n",
+          alias('kubectl', 'echo BOCOR kubectl --') +
+              alias('kp', 'echo BOCOR --context=prod') +
+              alias('k', 'kp') +
+              alias('oc', 'kubectl -Aw') +
+              (fish
+                  ? 'function helm; if true; command echo BOCOR \$argv; end; end\n'
+                  : 'helm() { if true; then command echo BOCOR "\$@"; fi; }\n'),
         );
         final l = await launch(exe!);
-        final out = await type(l, ['kubectl version --client >/dev/null 2>&1; echo habis']);
-        expect(out, contains('habis'));
-        expect(out, contains('"kubectl"'));
-        if (!fish) {
-          expect(out, contains('"kprod"'));
-          expect(out, isNot(contains('"dk"')));
+        final out = await type(l, ['kubectl version --client', 'k', 'oc', 'helm']);
+        expect(out, isNot(contains('BOCOR version')));
+        expect(out, isNot(contains(RegExp(r'^BOCOR', multiLine: true))));
+        expect(
+          out,
+          contains(RegExp(r'tidak dipakai di sini: kubectl,? k,? oc,? helm')),
+        );
+        expect(states, steady(4));
+      });
+
+      test('I2: alias dan fungsi aman tetap ada', () async {
+        rc(
+          rcFile,
+          alias('k', 'kubectl') +
+              alias('kubectl', 'kubecolor -v=1') +
+              (fish
+                  ? 'function oc; command oc \$argv; end\n'
+                  : 'oc() { command oc "\$@"; }\n'),
+        );
+        final l = await launch(exe!);
+        final out = await type(l, [
+          switch (shell) {
+            'fish' => 'functions k; functions kubectl; functions oc',
+            'zsh' => 'alias k kubectl; functions oc',
+            _ => 'alias k kubectl; type oc',
+          },
+        ]);
+        expect(out, isNot(contains('tidak dipakai')));
+        final bare = out.replaceAll(RegExp(r'\x1b(\[[0-9;]*m|\(B)'), '');
+        expect(bare, contains('kubecolor -v=1'));
+        expect(bare, contains('command oc'));
+        expect(states, steady(1));
+      });
+
+      test('I2: kubectl di PATH yang berupa skrip diberitahukan', () async {
+        final f = File('${tmp.path}/alat/kubectl')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('#!/bin/sh\necho skrip\n');
+        Process.runSync('/bin/chmod', ['755', f.path]);
+        rc(rcFile, "export PATH='${tmp.path}/alat:/usr/bin:/bin'\n"
+            .replaceAll("'q'", fish ? r"\'q\'" : r"'\''q'\''"));
+        if (fish) {
+          rc(rcFile, 'set -gx PATH "\$HOME/../alat" /usr/bin /bin\n');
         }
-        final again = await type(await launch(exe), ['kubectl config 2>/dev/null']);
-        expect(again, isNot(contains('ALIAS --context prod')));
+        final l = await launch(exe!);
+        final out = await type(l, ['true', 'true']);
+        expect('adalah skrip'.allMatches(out), hasLength(1));
+        expect(states, steady(2));
+      });
+
+      test('I3: alias yang datang belakangan: changed', () async {
+        final l = await launch(exe!);
+        final out = await type(l, [
+          alias('kubectl', 'kubectl --context prod').trim(),
+          'true',
+        ]);
+        expect(states.last, ShellState.changed);
+        expect(out, contains('berubah dan tidak bisa dipastikan'));
+      });
+
+      test('M4: variabel helm dari rc dibuang, dari perintah: changed', () async {
+        final setHelm = fish
+            ? 'set -gx HELM_KUBECONTEXT prod'
+            : 'export HELM_KUBECONTEXT=prod';
+        rc(rcFile, '$setHelm\n');
+        final l = await launch(exe!);
+        final out = await type(l, [r'echo "H=<$HELM_KUBECONTEXT>"', setHelm]);
+        expect(out, contains('H=<>'));
+        expect(states.last, ShellState.changed);
       });
     });
   }
+
+  // /etc/zshrc yang menyetel HISTFILE hanya ada di macOS.
+  String history(String v) => _image == null ? v : '';
 
   group('zsh', () {
     test('semua berkas rc dibaca berurutan dan ZDOTDIR dipulihkan', () async {
@@ -253,7 +481,7 @@ void main() {
       expect(order, everyElement(greaterThanOrEqualTo(0)));
       expect(order, [...order]..sort());
       expect(out, contains(shown(ours)));
-      expect(out, contains('Z=[kosong] H=[$home/.zsh_history]'));
+      expect(out, contains('Z=[kosong] H=[${history('$home/.zsh_history')}]'));
     });
 
     test('ZDOTDIR pengguna dari environment dan dari .zshenv', () async {
@@ -264,7 +492,11 @@ void main() {
       );
       expect(a, contains('RC-A'));
       expect(a, contains(shown(ours)));
-      expect(a, contains('Z=[$home/zdot a] H=[$home/zdot a/.zsh_history]'));
+      expect(a, 
+        contains(
+          'Z=[$home/zdot a] H=[${history('$home/zdot a/.zsh_history')}]',
+        ),
+      );
 
       rc('.zshenv', 'export ZDOTDIR="\$HOME/zdot b"\n');
       rc('zdot b/.zshrc', 'echo RC-B\n');
@@ -289,7 +521,47 @@ chpwd_functions+=(hook)
       final l = await launch('/bin/zsh');
       final out = await type(l, [show, 'cd /; $show', show]);
       expect(shown(ours).allMatches(out), hasLength(3));
-      expect(signals(l, out), [ShellSignal.ready]);
+      expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
+    });
+
+    test('M4: hook yang menyetel HELM_*: dibuang', () async {
+      rc('.zshrc', 'h() { export HELM_NAMESPACE=x }\nprecmd_functions+=(h)\n');
+      final l = await launch('/bin/zsh');
+      final out = await type(l, [r'echo "H=<$HELM_NAMESPACE>"', 'true']);
+      expect(out, contains('H=<>'));
+      expect(states, steady(2));
+    });
+
+    test('M1: riwayat tidak pernah di folder sementara', () async {
+      final l = await launch('/bin/zsh', {
+        'TERM_PROGRAM': 'Apple_Terminal',
+        'TERM_SESSION_ID': 'x',
+        'ITERM_SESSION_ID': 'x',
+        'TMUX': '/x',
+      });
+      expect(l.env.keys, isNot(contains(startsWith('TERM_'))));
+      expect(l.env.keys, isNot(contains('TMUX')));
+      // Juga bila rc sendiri yang mengaku Apple_Terminal.
+      rc('.zshenv', 'export TERM_PROGRAM=Apple_Terminal TERM_SESSION_ID=y\n');
+      final out = await type(l, [
+        r'echo "H=[$HISTFILE] D=[$SHELL_SESSION_DIR] F=[$SHELL_SESSION_HISTFILE]"',
+        'typeset | grep -a "^[A-Z_]*=.*hegiketok-kubectl-" | sed "s/^/SISA /"',
+      ]);
+      expect(out, isNot(contains(RegExp(r'[HDF]=\[[^\]]*hegiketok-kubectl-'))));
+      expect(out, isNot(contains(RegExp(r'^SISA ', multiLine: true))));
+    });
+
+    test('M7: opsi ketat tidak menimbulkan peringatan', () async {
+      rc('.zshrc', '''
+setopt warn_create_global warn_nested_var no_unset pipe_fail no_clobber
+setopt err_return no_bad_pattern ksh_glob sh_glob rc_expand_param posix_builtins
+echo 'x' >| '../over "lay'
+''');
+      final out = await type(await launch('/bin/zsh'), [show]);
+      expect(out, contains(shown(ours)));
+      expect(out, isNot(contains('_hegiketok')), reason: out);
+      expect(states, steady(1));
     });
 
     test('hook yang dipasang belakangan juga tidak menang', () async {
@@ -313,7 +585,8 @@ echo ${(zzz)rusak}
       final l = await launch('/bin/zsh');
       final out = await type(l, [show]);
       expect(out, contains(shown(ours)));
-      expect(signals(l, out), [ShellSignal.ready]);
+      expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
     });
 
     test('KUBECONFIG dikunci rc: ditolak, bukan dibuka tanpa jaminan', () async {
@@ -322,13 +595,14 @@ echo ${(zzz)rusak}
       final out = await type(l, [show]);
       expect(out, isNot(contains('K=<')));
       expect(out, contains('ditutup'));
-      expect(signals(l, out), isEmpty);
+      expect(states, isEmpty);
     });
 
     test('rc yang mengganti shell: tidak pernah ready', () async {
       rc('.zshrc', 'exec /bin/sh -i\n');
       final l = await launch('/bin/zsh');
-      expect(signals(l, await type(l, [show])), isEmpty);
+      await type(l, [show]);
+      expect(states, isEmpty);
     });
 
     test('status perintah terakhir tetap sampai ke prompt', () async {
@@ -359,18 +633,57 @@ PROMPT_COMMAND="hook;"
       final out = await type(l, [show, '(exit 7)', show]);
       expect(shown(ours).allMatches(out), hasLength(2));
       expect(out, contains('S=7'));
-      expect(signals(l, out), [ShellSignal.ready]);
+      expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
     });
 
-    test('hook yang dipasang belakangan: terdeteksi dan diberitahukan', () async {
-      final l = await launch('/bin/bash');
-      final out = await type(l, [
+    test('hook yang dipasang belakangan: tidak pernah diam-diam', () async {
+      final out = await type(await launch('/bin/bash'), [
         r'PROMPT_COMMAND="${PROMPT_COMMAND}; export KUBECONFIG=/telat"',
-        'true',
         show,
       ]);
-      expect(signals(l, out), [ShellSignal.ready, ShellSignal.changed]);
-      expect(out, contains('tidak lagi dijamin'));
+      // bash 3.2: dikembalikan sebelum perintah. PS0 (4.4+): diberitahukan.
+      expect(
+        states.last == ShellState.changed || out.contains(shown(ours)),
+        isTrue,
+        reason: out,
+      );
+    });
+
+    test('trap DEBUG, PS0, dan \$_ pengguna tetap bekerja', () async {
+      final plain = await type(await launch('/bin/bash'), [
+        'mkdir abc',
+        r'cd $_ && pwd',
+      ]);
+      expect(plain, contains('rumah saya/abc'));
+      rc('.bashrc', "trap 'DBG=\$((DBG+1))' DEBUG\nPS0='[PS0]'\n");
+      final l = await launch('/bin/bash');
+      final out = await type(l, [
+        r'echo "N=$(( DBG > 2 ))"',
+        'trap -p DEBUG',
+        r"trap 'echo BARU' DEBUG",
+        'true',
+        'true',
+      ]);
+      expect(out, contains('N=1'));
+      expect(out, contains('BARU'));
+      expect(states, steady(5));
+    });
+
+    test('opsi ketat', () async {
+      rc('.bashrc', 'set -u -o pipefail -o noclobber\nshopt -s extglob nullglob\n'
+          "IFS=x\necho x >| '../over \"lay'\n");
+      final out = await type(await launch('/bin/bash'), [show]);
+      expect(out, contains(shown(ours)));
+      expect(out, isNot(contains('_hegiketok')));
+      expect(states, steady(1));
+    });
+
+    test('M2: komentar tentang bashrc tidak menghalangi .bashrc', () async {
+      rc('.bash_profile', '# lihat .bashrc\necho PROFILE\n');
+      rc('.bashrc', 'echo ISI-RC\n');
+      final out = await type(await launch('/bin/bash'), ['true']);
+      expect(out, allOf(contains('PROFILE'), contains('ISI-RC')));
     });
 
     test('alias di rc dan rc yang rusak', () async {
@@ -382,7 +695,8 @@ if then
       final l = await launch('/bin/bash');
       final out = await type(l, [show]);
       expect(out, contains(shown(ours)));
-      expect(signals(l, out), [ShellSignal.ready]);
+      expect(states, isNot(contains(ShellState.changed)));
+        expect(states.first, ShellState.guaranteed);
     });
 
     test('KUBECONFIG dikunci rc: ditolak', () async {
@@ -390,7 +704,7 @@ if then
       final l = await launch('/bin/bash');
       final out = await type(l, [show]);
       expect(out, isNot(contains('K=<')));
-      expect(signals(l, out), isEmpty);
+      expect(states, isEmpty);
     });
 
     test('PROMPT_COMMAND yang diekspor tidak bocor ke shell bersarang', () async {
@@ -400,6 +714,80 @@ if then
       ]);
       expect(out, contains('PC=[]'));
     });
+  });
+
+  // Kerangka sungguhan, hanya di container (lihat kepala berkas ini).
+  group('kerangka', skip: _image == null ? 'hanya di container' : null, () {
+    test('bash 5: PROMPT_COMMAND berupa daftar', () async {
+      rc('.bashrc', r'''
+a() { echo "A=$?"; }; b() { export KUBECONFIG=/b; }
+PROMPT_COMMAND=(a b)
+''');
+      final out = await type(await launch('/bin/bash'), [
+        '(exit 7)',
+        show,
+        'PROMPT_COMMAND+=("export KUBECONFIG=/telat")',
+        'declare -p PROMPT_COMMAND',
+      ]);
+      expect(out, contains('A=7'));
+      expect(out, contains(shown(ours)));
+      expect(states.take(6), steady(2));
+      expect(out, contains('[0]="_hegiketok_first" [1]="a" [2]="b"'));
+    });
+
+    test('oh-my-zsh dengan plugin kubectl', () async {
+      rc('.zshrc', r'''
+export ZSH=/opt/omz KUBECONFIG=/x
+zstyle ':omz:update' mode disabled
+ZSH_THEME=robbyrussell; plugins=(git kubectl)
+source $ZSH/oh-my-zsh.sh
+''');
+      final out = await type(await launch('/bin/zsh'), [
+        show,
+        'cd / && cd -',
+        'alias k kca',
+        'exec zsh',
+        show,
+      ]);
+      expect(out, contains(shown(ours)));
+      expect(out, contains('k=kubectl'));
+      expect(out, isNot(contains('tidak dipakai')));
+      expect(states, steady(3));
+    });
+
+    for (final sh in ['zsh', 'bash', 'fish']) {
+      test('starship dan direnv di $sh', () async {
+        final fish = sh == 'fish';
+        rc('proyek/.envrc', 'export KUBECONFIG=/direnv HELM_NAMESPACE=x\n');
+        rc(
+          switch (sh) {
+            'zsh' => '.zshrc',
+            'bash' => '.bashrc',
+            _ => '.config/fish/config.fish',
+          },
+          fish
+              ? 'starship init fish | source\ndirenv hook fish | source\n'
+              : 'eval "\$(starship init $sh)"\neval "\$(direnv hook $sh)"\n',
+        );
+        final out = await type(await launch('/bin/$sh'), [
+          'direnv allow proyek',
+          show,
+          'cd proyek',
+          'true',
+          show,
+          r'echo "N=<$HELM_NAMESPACE>"',
+        ]);
+        expect(out, contains('direnv: export'), reason: 'direnv berjalan');
+        if (states.last == ShellState.changed) {
+          // Diberitahukan, tidak diam-diam.
+          expect(out, contains('tidak lagi dijamin'));
+        } else {
+          expect(shown(ours).allMatches(out), hasLength(2));
+          expect(out, contains('N=<>'));
+          expect(states, steady(6));
+        }
+      });
+    }
   });
 
   test('shell bersarang membaca rc lagi (batas yang dicatat)', () async {
@@ -476,7 +864,7 @@ Future<void> main(List<String> a) async {
       expect(there(open), isTrue, reason: 'modenya bukan buatan app');
       expect(there(link), isTrue);
       expect(there('${target.path}/penting'), isTrue, reason: 'tautan');
-      expect(there('$nested/sub/berkas'), isTrue);
+      expect(there(nested), isFalse, reason: 'subfolder ikut dihapus');
 
       await holder.stdin.close();
       await holder.exitCode;
