@@ -14,8 +14,6 @@ class KubeCredential {
     this.clientCertPem,
     this.clientKeyPem,
     this.expiresAt,
-    this.username,
-    this.password,
   }) : serial = _nextSerial++;
 
   static int _nextSerial = 0;
@@ -30,8 +28,6 @@ class KubeCredential {
   String? clientCertPem;
   String? clientKeyPem;
   DateTime? expiresAt;
-  String? username;
-  String? password;
 }
 
 class KubeAuthException implements Exception {
@@ -147,6 +143,8 @@ class KubeCredentialProvider {
   }
 
   Future<KubeCredential> get() {
+    final refused = _refused();
+    if (refused != null) return Future.error(refused);
     final exec = user.exec;
     if (exec == null) return _static();
     if (_disposed) return Future.error(KubeAuthException('Sesi sudah ditutup.'));
@@ -170,6 +168,33 @@ class KubeCredentialProvider {
           if (identical(_inFlight, f)) _inFlight = null;
         });
     return _inFlight = f;
+  }
+
+  /// Pengguna kubeconfig yang tidak bisa dipakai apa adanya. Diperiksa sebelum
+  /// plugin dijalankan dan sebelum permintaan apa pun.
+  KubeAuthException? _refused() {
+    if (user.impersonates) {
+      return KubeAuthException(
+        'Pengguna "${user.name}" di kubeconfig memakai impersonation (isian '
+        '`as`, `as-groups`, `as-uid`, atau `as-user-extra`), yang belum '
+        'didukung. Tanpa itu, app akan bertindak sebagai identitas yang lebih '
+        'kuat daripada yang Anda maksud, jadi koneksinya tidak dibuka.',
+        hint:
+            'Pakai konteks yang login langsung sebagai identitas itu, atau '
+            'kubectl di terminal biasa.',
+      );
+    }
+    if (user.basicAuthOnly) {
+      return KubeAuthException(
+        'Pengguna "${user.name}" di kubeconfig login dengan nama pengguna dan '
+        'sandi (basic auth), yang sudah dihapus dari Kubernetes sejak versi '
+        '1.19.',
+        hint:
+            'Minta kubeconfig baru dengan token, sertifikat klien, atau plugin '
+            '`exec`, lalu muat ulang.',
+      );
+    }
+    return null;
   }
 
   static KubeAuthException _rejectedFailure(KubeExecConfig exec) =>
@@ -216,8 +241,6 @@ class KubeCredentialProvider {
       token: token,
       clientCertPem: await _pem(user.clientCertData, user.clientCertFile),
       clientKeyPem: await _pem(user.clientKeyData, user.clientKeyFile),
-      username: user.username,
-      password: user.password,
     );
   }
 

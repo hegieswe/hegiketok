@@ -228,6 +228,27 @@ void main() {
     expect(inCard(dev, find.textContaining('tidak aman')), findsNothing);
   });
 
+  testWidgets('cara login yang ditolak ditandai di kartunya', (tester) async {
+    KubeContext of(String name, KubeUser user) => KubeContext(
+        sourcePath: '/cfg/x',
+        name: name,
+        cluster: KubeCluster(name: name, server: Uri.parse('https://a')),
+        user: user);
+    final asOther =
+        of('as', const KubeUser(name: 'a', token: 't', impersonates: true));
+    final basic =
+        of('basic', const KubeUser(name: 'b', username: 'x', password: 'y'));
+    final both = of('both',
+        const KubeUser(name: 'c', username: 'x', password: 'y', token: 't'));
+    await pumpKubeHome(tester,
+        load: () => KubeconfigLoad(contexts: [asOther, basic, both]));
+    expect(inCard(asOther, find.textContaining('impersonation (as)')),
+        findsOneWidget);
+    expect(inCard(basic, find.textContaining('nama dan sandi')),
+        findsOneWidget);
+    expect(inCard(both, find.textContaining('nama dan sandi')), findsNothing);
+  });
+
   testWidgets('chip bastion menampilkan label host SSH', (tester) async {
     await pumpKubeHome(tester, prefs: {
       'kube.cluster.${Uri.encodeComponent(dev.key)}':

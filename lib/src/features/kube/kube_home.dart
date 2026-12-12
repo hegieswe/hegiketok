@@ -476,6 +476,12 @@ class _KubeCardState extends State<_KubeCard> {
       if (ctx.user.authProviderName != null)
         KubeBadge('auth-provider lama tidak didukung',
             color: AppTheme.warning, icon: Icons.warning_amber_rounded),
+      if (ctx.user.impersonates)
+        KubeBadge('impersonation (as) belum didukung',
+            color: AppTheme.warning, icon: Icons.warning_amber_rounded),
+      if (ctx.user.basicAuthOnly)
+        KubeBadge('login nama dan sandi tidak didukung',
+            color: AppTheme.warning, icon: Icons.warning_amber_rounded),
     ];
   }
 

@@ -215,6 +215,21 @@ void main() {
     expect(s.progress.steps, isEmpty);
   });
 
+  test('impersonation dan basic auth: gagal sebelum permintaan apa pun',
+      () async {
+    for (final user in const [
+      KubeUser(name: 'u', token: 't', impersonates: true),
+      KubeUser(name: 'u', username: 'a', password: 'b'),
+    ]) {
+      final s = make(ctx(user: user));
+      await s.connect();
+      expect(s.connected, isFalse);
+      expect(s.failure?.kind, KubeFailureKind.auth);
+      expect(dials, isEmpty);
+      expect(api.requestUris, isEmpty);
+    }
+  });
+
   test('connect sukses: version, discovery, namespaces terurut', () async {
     api.addObjects(FakeKubeApi.namespaces, [
       {
