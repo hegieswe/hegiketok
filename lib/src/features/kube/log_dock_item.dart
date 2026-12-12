@@ -69,6 +69,9 @@ typedef LogCounts = ({int shown, int total, int dropped, bool scanning});
 /// 0 = belum ada). [scanning]: belum semua diperiksa.
 typedef LogFound = ({int index, int count, bool scanning, String? error});
 
+/// Yang terakhir dilakukan pengguna untuk memilih tempat membaca.
+enum _Place { latest, selection, match }
+
 /// Keadaan satu sumber saat terakhir digambar.
 typedef LogSourceInfo = ({
   LogSource source,
@@ -217,6 +220,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   void hide() {
     log.removeListener(refresh);
     if (--_views > 0) return;
+    cancelStep();
     _searchTimer?.cancel();
     _searchTimer = null;
   }
@@ -271,6 +275,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     );
     _updateSearch(list);
     visible.value = list;
+    _tryStep();
   }
 
   void _onLog() {
@@ -375,6 +380,12 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   int? get currentMatch => _searching ? _current : null;
   int? _current;
 
+  /// Langkah yang menunggu pencarian sampai di bagian yang menentukannya.
+  ({int dir, int first, int last})? _step;
+
+  /// Pengguna berbuat lain: jangan melompat belakangan.
+  void cancelStep() => _step = null;
+
   void openSearch() {
     if (_searching) return;
     _searching = true;
@@ -401,6 +412,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   }
 
   void _restartSearch() {
+    cancelStep();
     _search = _searching && _searchedText.isNotEmpty
         ? LogSearch(_searchedText, regex: _searchRegex)
         : null;
@@ -416,9 +428,10 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     }
     s.update(list, log.buffer.epoch);
     var at = _current;
-    if (at != null && list.isNotEmpty && at < list.first.seq) {
-      // Sudah terbuang: yang tertua yang masih ada, tanpa menggulir.
-      at = _current = s.count > 0 ? s.seqAt(0) : null;
+    if (at != null && at < log.buffer.oldestSeq) {
+      // Sudah terbuang (bukan hanya disaring): yang tertua yang masih ada,
+      // tanpa menggulir. Selama mengikuti tidak ada yang dibaca di sana.
+      at = _current = s.count > 0 && !_following ? s.seqAt(0) : null;
     }
     found.value = (
       index: at != null && s.contains(at) ? s.indexFrom(at) + 1 : 0,
@@ -436,23 +449,41 @@ class LogDockItem extends ChangeNotifier implements DockItem {
 
   /// Ke kecocokan berikutnya ([dir] 1) atau sebelumnya (-1), berputar di
   /// ujung. Yang pertama dicari dari yang terlihat ([first] sampai [last]).
+  ///
+  /// Pencarian berjalan dari baris tertua: selama bagian yang menentukan belum
+  /// diperiksa, langkahnya menunggu, supaya tidak melompat ke kecocokan jauh
+  /// di atas yang kebetulan sudah ditemukan.
   void stepSearch(int dir, {required int first, required int last}) {
-    final s = _search;
-    if (s == null || s.error != null || s.count == 0) return;
+    _step = (dir: dir, first: first, last: last);
+    _tryStep();
+  }
+
+  void _tryStep() {
+    final s = _search, step = _step;
+    if (step == null) return;
+    if (s == null || s.error != null) return cancelStep();
+    final complete = !s.scanning && !log.buffer.scanning;
     final from = _current;
     int i;
-    if (from == null) {
-      i = dir > 0 ? s.indexFrom(first) : s.indexFrom(last + 1) - 1;
-      i = i.clamp(0, s.count - 1);
+    if (step.dir > 0) {
+      i = s.indexFrom(from == null ? step.first : from + 1);
+      if (i >= s.count) {
+        if (!complete) return;
+        i = from == null ? s.count - 1 : 0;
+      }
     } else {
-      i = dir > 0 ? s.indexFrom(from + 1) : s.indexFrom(from) - 1;
-      if (i < 0 || i >= s.count) {
-        // Ujungnya belum diketahui selama masih mencari.
-        if (s.scanning) return;
-        i = dir > 0 ? 0 : s.count - 1;
+      final end = from == null ? step.last : from - 1;
+      if (!complete && !s.reached(end)) return;
+      i = s.indexFrom(end + 1) - 1;
+      if (i < 0) {
+        if (!complete) return;
+        i = from == null ? 0 : s.count - 1;
       }
     }
+    cancelStep();
+    if (s.count == 0) return;
     _current = s.seqAt(i);
+    _place = _Place.match;
     _updateSearch(lines);
     showLine(_current!, match: true);
   }
@@ -504,18 +535,24 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     _relocate();
   }
 
-  /// Isi daftar berganti seluruhnya: tetap di baris yang dipilih bila masih
-  /// tampil (menyaring, memilih, lalu mengosongkan saringan memperlihatkan
-  /// konteksnya), selain itu ke yang terbaru.
+  /// Isi daftar berganti seluruhnya: tetap di baris yang dipilih atau
+  /// kecocokan yang dituju, mana yang terakhir, bila masih tampil (menyaring,
+  /// memilih, lalu mengosongkan saringan memperlihatkan konteksnya); selain
+  /// itu ke yang terbaru, juga bila pengguna sendiri yang terakhir ke sana.
   void _relocate() {
     if (_disposed) return;
+    cancelStep();
     refresh();
-    final pick = _pivot ?? (_following ? null : currentMatch);
-    final at = pick == null ? -1 : indexOfSeq(pick);
-    if (at >= 0 && lines[at].seq == pick) {
-      return showLine(pick!);
+    for (final pick in switch (_place) {
+      _Place.latest => const <int?>[],
+      _Place.selection => [_pivot, currentMatch],
+      _Place.match => [currentMatch, _pivot],
+    }) {
+      final at = pick == null ? -1 : indexOfSeq(pick);
+      if (at >= 0 && lines[at].seq == pick) return showLine(pick!);
     }
-    follow();
+    _follow();
+    notifyListeners();
   }
 
   // --- Posisi baca -----------------------------------------------------------
@@ -523,6 +560,8 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   /// Selalu menampilkan baris terbaru.
   bool get following => _following;
   bool _following = true;
+
+  _Place _place = _Place.latest;
 
   /// `seq` baris yang menjadi titik nol gulir selama tidak [following]. Yang
   /// lebih baru ditambahkan di bawahnya dan yang lama dibuang dari atas,
@@ -554,18 +593,22 @@ class LogDockItem extends ChangeNotifier implements DockItem {
 
   void stopFollowing() {
     if (!_following || lines.isEmpty) return;
+    cancelStep();
     _following = false;
     _anchor = lines.last.seq;
     notifyListeners();
   }
 
   void _follow() {
+    cancelStep();
     _following = true;
     target = null;
     _moves++;
   }
 
+  /// Pengguna meminta baris terbaru.
   void follow() {
+    _place = _Place.latest;
     _follow();
     notifyListeners();
   }
@@ -575,6 +618,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     _selected.clear();
     _pivot = null;
     _current = null;
+    _place = _Place.latest;
     _follow();
   }
 
@@ -612,6 +656,8 @@ class LogDockItem extends ChangeNotifier implements DockItem {
 
   /// Klik pada [l]; [extend] = shift, [toggle] = ⌘.
   void select(LogLine l, {bool extend = false, bool toggle = false}) {
+    cancelStep();
+    _place = _Place.selection;
     final pivot = _pivot;
     if (extend && pivot != null) {
       final lo = math.min(pivot, l.seq), hi = math.max(pivot, l.seq);

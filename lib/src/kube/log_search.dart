@@ -30,6 +30,9 @@ class LogSearch {
   bool get scanning => _scanning;
   bool _scanning = false;
 
+  /// Semua baris sampai [seq] sudah diperiksa.
+  bool reached(int seq) => _done >= seq;
+
   /// Baris yang pernah diperiksa.
   int get scanned => _scanned;
   int _scanned = 0;

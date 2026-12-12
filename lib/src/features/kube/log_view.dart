@@ -79,15 +79,22 @@ class _LogViewState extends State<LogView> {
 
   void _openSearch() {
     _item.openSearch();
-    // Kolomnya mungkin baru dipasang di frame ini.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_item.searching) return;
-      _item.searchFocus.requestFocus();
-      _item.searchText.selection = TextSelection(
-        baseOffset: 0,
-        extentOffset: _item.searchText.text.length,
-      );
-    });
+    if (_item.searchFocus.context?.mounted ?? false) return _focusSearch();
+    // Kolomnya baru dipasang di frame berikutnya. Callback ini sendiri tidak
+    // menjadwalkan frame.
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) {
+        if (mounted && _item.searching) _focusSearch();
+      })
+      ..scheduleFrame();
+  }
+
+  void _focusSearch() {
+    _item.searchFocus.requestFocus();
+    _item.searchText.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _item.searchText.text.length,
+    );
   }
 
   void _step(int dir) {
