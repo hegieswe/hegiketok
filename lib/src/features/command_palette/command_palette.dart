@@ -53,6 +53,10 @@ bool paletteMatches(String haystack, String query) =>
 /// Dengan [onOpenCluster], konteks Kubernetes ikut ditawarkan. Kubeconfig
 /// (berkas lokal) baru dibaca saat palet pertama kali dibuka, di latar
 /// belakang; tidak ada cluster yang dihubungi sampai salah satunya dipilih.
+///
+/// Selama Kubernetes belum pernah dipakai di app ini, kubeconfig tidak dibaca
+/// sendiri (itu menjalankan shell login); yang tampil satu perintah
+/// "Tampilkan cluster Kubernetes…".
 /// [openClusters] = konteks yang dipakai tab yang sedang terbuka, per kunci;
 /// bisa berbeda dari isi kubeconfig terbaru.
 Future<void> showCommandPalette(
@@ -108,6 +112,17 @@ class _Entry {
       cluster = null;
   const _Entry.cluster(_Cluster this.cluster) : host = null, command = null;
 
+  /// Perintah yang memuat daftar cluster; palet tetap terbuka.
+  static const showClusters = _Entry.command(
+    PaletteCommand(
+      icon: Icons.hub_outlined,
+      label: 'Tampilkan cluster Kubernetes…',
+      keywords: 'k8s kube kubeconfig konteks buka',
+      run: _nothing,
+    ),
+  );
+  static void _nothing() {}
+
   final SshHost? host;
   final PaletteCommand? command;
   final _Cluster? cluster;
@@ -148,11 +163,31 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   @override
   void initState() {
     super.initState();
-    if (widget.onOpenCluster != null) {
+    _loadClusters =
+        widget.onOpenCluster != null &&
+        ref.read(clusterSettingsRepositoryProvider).kubernetesUsed;
+    if (_loadClusters) {
       // Pembacaan sebelumnya gagal → coba lagi tiap palet dibuka; saat ada
       // tab lain, palet satu-satunya jalan untuk membuka cluster.
       if (ref.read(kubeconfigProvider).hasError) unawaited(_retry());
     }
+  }
+
+  /// Kubeconfig boleh dibaca (lihat [showCommandPalette]).
+  bool _loadClusters = false;
+
+  void _showClusters() {
+    const q = 'Buka cluster';
+    _ctrl.value = const TextEditingValue(
+      text: q,
+      selection: TextSelection(baseOffset: 0, extentOffset: q.length),
+    );
+    setState(() {
+      _loadClusters = true;
+      _q = q;
+      _selected = 0;
+    });
+    if (ref.read(kubeconfigProvider).hasError) unawaited(_retry());
   }
 
   /// Sedang mencoba lagi setelah gagal (galat lama jangan ditampilkan).
@@ -212,12 +247,21 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
           _Entry.host(h),
       for (final c in widget.commands)
         if (paletteMatches('${c.label} ${c.keywords}', q)) _Entry.command(c),
+      if (widget.onOpenCluster != null &&
+          !_loadClusters &&
+          paletteMatches(
+            '${_Entry.showClusters.command!.label} '
+            '${_Entry.showClusters.command!.keywords}',
+            q,
+          ))
+        _Entry.showClusters,
       for (final c in clusters)
         if (paletteMatches(c.haystack, q)) _Entry.cluster(c),
     ];
   }
 
   void _run(_Entry entry) {
+    if (identical(entry, _Entry.showClusters)) return _showClusters();
     Navigator.of(context).pop();
     final host = entry.host;
     if (host != null) {
@@ -275,7 +319,7 @@ class _CommandPaletteState extends ConsumerState<_CommandPalette> {
   @override
   Widget build(BuildContext context) {
     final hosts = ref.watch(hostsProvider).asData?.value ?? const <SshHost>[];
-    final kube = widget.onOpenCluster == null
+    final kube = !_loadClusters
         ? null
         : ref.watch(kubeconfigProvider);
     final entries = _entries(hosts, _clusters(kube?.value));

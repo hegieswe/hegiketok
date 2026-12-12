@@ -185,6 +185,21 @@ class ClusterSettingsRepository {
   Future<void> setExtraKubeconfigFiles(List<String> paths) =>
       _write(_extraKey, () => _prefs.setStringList(_extraKey, paths));
 
+  static const _usedKey = 'kube.used';
+
+  /// Kubernetes pernah dipakai di app ini: berandanya dibuka, sebuah cluster
+  /// dibuka, atau ada berkas kubeconfig tambahan.
+  bool get kubernetesUsed =>
+      _read(_usedKey) == true || extraKubeconfigFiles().isNotEmpty;
+
+  /// Gagal menyimpan tidak apa-apa: paling-paling palet bertanya lagi.
+  Future<void> markKubernetesUsed() async {
+    if (_read(_usedKey) == true) return;
+    try {
+      await _prefs.setBool(_usedKey, true);
+    } catch (_) {}
+  }
+
   bool get globalReadOnly => _read(_globalKey) == true;
 
   /// Melempar bila penyimpanan menolak — pemanggil wajib memberi tahu

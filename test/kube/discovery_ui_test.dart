@@ -7,7 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/namespace_picker.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
+import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/theme/app_theme.dart';
 
 import '../support/fake_kube_api.dart';
@@ -125,6 +127,37 @@ void main() {
       await finish(tester, s);
     });
   }
+
+  testWidgets('koneksi tidak aman disebut di dalam tab', (tester) async {
+    Future<Finder> strip(String server, {bool insecure = false}) async {
+      final ctx = KubeContext(
+        sourcePath: '/c',
+        name: 'lab',
+        cluster: KubeCluster(
+          name: 'lab',
+          server: Uri.parse(server),
+          insecureSkipTlsVerify: insecure,
+        ),
+        user: const KubeUser(name: 'u'),
+      );
+      final s = ClusterSession(
+        ctx,
+        ClusterSettings(contextKey: ctx.key),
+        openSsh: (_) => throw StateError('tanpa SSH'),
+        environment: () async => const {},
+      );
+      addTearDown(s.dispose);
+      await pump(tester, ClusterView(key: UniqueKey(), session: s, settings: s.settings));
+      return find.byKey(const Key('kube.insecure'));
+    }
+
+    expect(await strip('https://api.contoh.id:6443'), findsNothing);
+    expect(await strip('http://127.0.0.1:8001'), findsNothing);
+    expect(await strip('https://api.contoh.id', insecure: true), findsOneWidget);
+    expect(find.textContaining('tidak diverifikasi'), findsOneWidget);
+    expect(await strip('http://api.contoh.id:8080'), findsOneWidget);
+    expect(find.textContaining('tanpa enkripsi'), findsOneWidget);
+  });
 
   testWidgets('mencentang sangat banyak namespace: diperingatkan', (
     tester,

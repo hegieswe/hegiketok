@@ -4,7 +4,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,39 +20,11 @@ import 'package:nexus_term/src/session/link_state.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
 
 import '../support/fake_kube_api.dart';
-
-/// [SSHSocket] yang diam; [destroy] = koneksi putus.
-class _SilentSocket implements SSHSocket {
-  _SilentSocket() {
-    _out.stream.listen((_) {});
-  }
-  final _in = StreamController<Uint8List>();
-  final _out = StreamController<List<int>>();
-  final _done = Completer<void>();
-  bool closed = false;
-
-  @override
-  Stream<Uint8List> get stream => _in.stream;
-  @override
-  StreamSink<List<int>> get sink => _out.sink;
-  @override
-  Future<void> get done => _done.future;
-  @override
-  Future<void> close() async => destroy();
-  @override
-  Future<void> flush() async {}
-  @override
-  void destroy() {
-    if (closed) return;
-    closed = true;
-    _in.close();
-    _done.complete();
-  }
-}
+import '../support/silent_ssh.dart';
 
 class _Ssh {
   final opened = <String>[];
-  final sockets = <_SilentSocket>[];
+  final sockets = <SilentSocket>[];
   Object? error;
   Completer<void>? gate;
 
@@ -62,7 +33,7 @@ class _Ssh {
     await gate?.future;
     final e = error;
     if (e != null) throw e;
-    final s = _SilentSocket();
+    final s = SilentSocket();
     sockets.add(s);
     final client = SSHClient(s, username: 'tes');
     return SshConnection(client, [client]);

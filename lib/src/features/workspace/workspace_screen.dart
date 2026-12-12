@@ -403,6 +403,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   }
 
   ClusterSession _newClusterSession(KubeContext ctx) {
+    unawaited(ref.read(clusterSettingsRepositoryProvider).markKubernetesUsed());
     ClusterSettings settings(KubeContext c) =>
         ref.read(clusterSettingsProvider.notifier).forContext(c);
     SshHost? findHost(String id) {
@@ -641,12 +642,13 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
           keywords: 'impor',
           run: () => showSshConfigImport(context),
         ),
-        PaletteCommand(
-          icon: Icons.refresh_rounded,
-          label: 'Muat ulang daftar cluster',
-          keywords: 'kubernetes k8s kubeconfig reload baca',
-          run: _reloadKubeconfig,
-        ),
+        if (ref.read(clusterSettingsRepositoryProvider).kubernetesUsed)
+          PaletteCommand(
+            icon: Icons.refresh_rounded,
+            label: 'Muat ulang daftar cluster',
+            keywords: 'kubernetes k8s kubeconfig reload baca',
+            run: _reloadKubeconfig,
+          ),
         PaletteCommand(
           icon: Icons.history_rounded,
           label: 'Cadangan host…',

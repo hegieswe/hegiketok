@@ -99,8 +99,12 @@ didapat dengan klien native.
 
 - **Kubeconfig**: baca `~/.kube/config`, semua berkas di `KUBECONFIG`, dan
   berkas tambahan yang dipilih pengguna (mis. `~/.kube/acme-onprem-prod.yaml`).
-  Hanya-baca. Gabungkan seperti kubectl; konteks dengan nama sama dari berkas
-  berbeda tetap dibedakan (berkas + nama).
+  Hanya-baca. Konteks dengan nama sama dari berkas berbeda tetap dibedakan
+  (berkas + nama). Rujukan cluster/pengguna yang tidak ada di berkas konteks
+  itu sendiri dicari di berkas `KUBECONFIG` lain, urut, yang pertama menang;
+  entri sendiri yang rusak tidak digantikan. Berkas tambahan dari pengaturan
+  tidak ikut. Path relatif (sertifikat, token, perintah `exec` ber-`/`)
+  mengikuti folder berkas yang menuliskannya.
 - **Autentikasi** yang didukung: token bearer, sertifikat klien (data atau
   path), CA kustom/`insecure-skip-tls-verify` (ditandai jelas di UI sebagai
   tidak aman), plugin `exec` (`client.authentication.k8s.io/v1` dan
@@ -109,12 +113,30 @@ didapat dengan klien native.
   `$SHELL -l -c env`), token di-cache sampai `expirationTimestamp`, diminta
   ulang saat 401. Token OpenShift (`oc login`) adalah token bearer biasa.
   `auth-provider` lama (gcp/oidc) tidak didukung → pesan jelas yang menyarankan
-  plugin `exec`.
+  plugin `exec`. Plugin yang gagal tidak dijalankan lagi sampai pengguna
+  memintanya; stdin-nya ditutup dan ia dimatikan saat sesinya dibuang.
+- **Sambung ulang**:
+
+  | Pemicu | Baca ulang kubeconfig | Plugin `exec` setelah gagal | Sambung ulang |
+  |---|---|---|---|
+  | Membuka cluster | ya | ya | ya |
+  | "Sambungkan ulang", "Coba lagi" di layar gagal | ya | ya | ya, dari awal |
+  | "Coba lagi"/"Perbarui" pada daftar | hanya bila kredensial ditolak | ya | hanya bila kredensial ditolak |
+  | Terowongan SSH putus (otomatis) | tidak | tidak | ya: 2, 5, 10, 20, 40, 60, 60, 60 dtk |
+  | Watch, ringkasan, izin (otomatis) | tidak | tidak | tidak |
+
+  Bila server, TLS, atau proxy di kubeconfig berubah, kredensial baru dikirim
+  setelah pengguna menyetujui dialognya. Tipe, namespace, dan saringan
+  bertahan selama masih berlaku. Percobaan otomatis berhenti pada kegagalan
+  selain jaringan (mis. login bastion ditolak).
 - **Transport**: `HttpClient` dart:io dengan `SecurityContext` per cluster;
   timeout tegas; proxy HTTPS dari kubeconfig `proxy-url` atau environment.
   Lewat **jump host SSH**: koneksi TCP dibuat di atas `forwardLocal` dartssh2
   (`connectionFactory`), dan TLS **tetap diverifikasi terhadap nama host asli
   API server** (bukan 127.0.0.1).
+  Keterbatasan macOS: sertifikat server yang berlaku > 825 hari (atau tanpa
+  EKU `serverAuth`) ditolak sistem; app mengatakan sebabnya dan tidak
+  menyiasatinya.
   *(Keputusan desain)* Tautan cluster→SSH disimpan di pengaturan app per
   konteks (kunci: path berkas + nama konteks), berisi id host tersimpan
   HegiKetok. Rantai jump host milik host itu ikut berlaku (`buildHostCredentials`
@@ -128,7 +150,11 @@ didapat dengan klien native.
   PATCH (strategic/merge/apply), DELETE, server-side **dry-run**, subresource
   `log` (streaming), `exec`/`attach` lewat WebSocket (`v5.channel.k8s.io`,
   jatuh ke `v4`), `portforward` lewat WebSocket, `scale`, `eviction`.
-  Discovery (`/api`, `/apis`) untuk mengenali semua tipe termasuk CRD.
+  Discovery (`/api`, `/apis`) untuk mengenali semua tipe termasuk CRD: semua
+  versi yang dilayani digabung (versi pilihan dulu), grup basi/gagal
+  dilaporkan, jalur lama paling banyak 8 permintaan serentak. Batas waktu LIST
+  dihitung sejak data terakhir (paling lama 5 menit per halaman); halaman yang
+  macet diperkecil. Tipe tanpa `watch` dimuat ulang tiap menit.
 - **Galat** dipetakan ke pesan yang bisa dipahami, seperti `ssh_errors.dart`
   untuk SSH: tak terjangkau, sertifikat ditolak, token kedaluwarsa, izin
   ditolak (sebutkan verb/resource/namespace), versi API tidak didukung.
@@ -185,14 +211,19 @@ didapat dengan klien native.
 
 - **Beranda**: bagian "Kubernetes" di samping host SSH — daftar konteks dari
   kubeconfig (nama, server, berkas asal, tingkat perlindungan, status
-  terakhir). Tidak ada yang tersambung sampai dibuka.
+  terakhir). Tidak ada yang tersambung sampai dibuka. Palet ⌘K baru membaca
+  kubeconfig sendiri setelah Kubernetes pernah dipakai (beranda dibuka, cluster
+  dibuka, atau ada berkas tambahan); sebelumnya hanya ada satu perintah untuk
+  menampilkannya.
 - **Tab cluster** (satu `WorkspaceTab` per cluster, ikut indikator 4 keadaan):
   - Kiri: navigasi kategori — Ringkasan, Workloads (Pods, Deployments,
     StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs), Jaringan
     (Services, Ingresses, NetworkPolicies, Gateway bila ada), Konfigurasi
     (ConfigMaps, Secrets, HPA, PDB), Penyimpanan (PVC, PV, StorageClass),
     Cluster (Nodes, Namespaces, Events), Akses (ServiceAccount, Role,
-    Binding), Custom Resources (dari discovery), Helm.
+    Binding), Custom Resources (dari discovery), Helm, Lainnya (tipe bawaan
+    tanpa tempat), dan daftar API yang tidak tersedia. "Sambungkan ulang" di
+    bawahnya.
   - Atas: pemilih namespace (multi), kotak saring, tombol perintah.
   - Tengah: tabel virtual, kolom per tipe (status berwarna, restart, umur,
     CPU/memori bila metrik ada), urut & saring, pembaruan langsung.
@@ -246,7 +277,8 @@ menentukan cara aman, lihat §9).
 ### 7.5 Performa
 
 - LIST bertahap (mis. 500 per halaman) ditampilkan begitu halaman pertama
-  datang; watch hanya untuk tipe & namespace yang sedang tampil.
+  datang; watch hanya untuk tipe & namespace yang sedang tampil. LIST awal
+  paling banyak 6 serentak; pemilih memperingatkan di atas 20 namespace.
 - Penyimpanan objek per tipe dengan pembaruan inkremental; tabel virtual.
 - Parsing JSON besar di isolate terpisah agar UI tidak tersendat.
 - Target: daftar 20.000 pod tampil < 3 dtk di lab, UI tetap responsif selama

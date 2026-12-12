@@ -32,9 +32,15 @@ class KubeExecConfig {
     this.env = const {},
     this.apiVersion = 'client.authentication.k8s.io/v1',
     this.interactiveMode = 'IfAvailable',
+    this.writtenAs,
   });
 
+  /// Yang dijalankan: nama di PATH, atau path yang sudah diselesaikan
+  /// terhadap folder kubeconfig-nya.
   final String command;
+
+  /// `command` seperti tertulis di kubeconfig, bila berbeda.
+  final String? writtenAs;
   final List<String> args;
   final Map<String, String> env;
   final String apiVersion;
@@ -43,8 +49,9 @@ class KubeExecConfig {
   /// Untuk pesan: argumen yang salah ditulis di `command` (bisa memuat token)
   /// tidak ikut tampil.
   String get displayCommand {
-    final i = command.indexOf(RegExp(r'\s'));
-    return i < 0 ? command : '${command.substring(0, i)} …';
+    final text = writtenAs ?? command;
+    final i = text.indexOf(RegExp(r'\s'));
+    return i < 0 ? text : '${text.substring(0, i)} …';
   }
 }
 
@@ -107,6 +114,14 @@ String kubeServerIdentity(Uri u) => Uri(
   port: u.port,
   path: kubeServerPath(u),
 ).toString();
+
+/// Token dan data dikirim tanpa enkripsi: `http://` ke luar mesin ini.
+/// (`http://127.0.0.1`, mis. `kubectl proxy`, tidak keluar dari mesin.)
+bool isUnencrypted(KubeCluster c) {
+  if (!c.server.isScheme('http')) return false;
+  final host = c.server.host.toLowerCase();
+  return host != 'localhost' && host != '::1' && !host.startsWith('127.');
+}
 
 /// Apakah [a] dan [b] menuju tempat yang sama dengan cara yang sama: alamat,
 /// verifikasi TLS, dan proxy. Bila berbeda, kredensial tidak boleh dikirim
@@ -308,10 +323,15 @@ Uri? _serverUri(Map<String, dynamic> m) {
       : null;
 }
 
-KubeExecConfig? _parseExec(Map<String, dynamic>? m) {
+KubeExecConfig? _parseExec(Map<String, dynamic>? m, String base, String home) {
   if (m == null) return null;
   final command = _label(m, 'command');
   if (command == null) throw const FormatException('exec tanpa command');
+  // Seperti kubectl: path relatif mengikuti folder kubeconfig, nama tanpa
+  // pemisah dicari di PATH.
+  final resolved = command.contains('/')
+      ? _resolvePath(m, 'command', base, home)!
+      : command;
   final env = <String, String>{};
   final rawEnv = m['env'];
   if (rawEnv is List) {
@@ -322,7 +342,8 @@ KubeExecConfig? _parseExec(Map<String, dynamic>? m) {
     }
   }
   return KubeExecConfig(
-    command: command,
+    command: resolved,
+    writtenAs: resolved == command ? null : command,
     args: [
       if (m['args'] is List)
         for (final a in m['args'] as List) _value({'args': a}, 'args') ?? '',
@@ -341,45 +362,103 @@ KubeconfigLoad parseKubeconfig(
   String yamlText, {
   required String sourcePath,
   String? home,
-}) {
+}) => _resolve(_parseFile(yamlText, sourcePath, home));
+
+/// Isi satu berkas sebelum konteksnya dihubungkan ke cluster & pengguna.
+class _ParsedFile {
+  _ParsedFile(this.path);
+
+  final String path;
+
+  /// null = entrinya ada tetapi tidak valid.
+  final clusters = <String, KubeCluster?>{};
+  final users = <String, KubeUser?>{};
+  final contexts = <({String name, String? cluster, String? user, String? namespace})>[];
+  String? current;
+  final problems = <KubeconfigProblem>[];
+
+  void problem(String m) =>
+      problems.add(KubeconfigProblem(path: path, message: m));
+}
+
+/// Hubungkan konteks di [file] ke cluster dan penggunanya. Rujukan yang tidak
+/// ada di berkas itu sendiri dicari di [others], urut, yang pertama menang
+/// (seperti kubectl dengan beberapa berkas `KUBECONFIG`). Entri yang ada
+/// tetapi tidak valid tidak digantikan berkas lain: server atau identitas
+/// lain tidak boleh terpakai diam-diam.
+KubeconfigLoad _resolve(
+  _ParsedFile file, [
+  List<_ParsedFile> others = const [],
+]) {
+  T? find<T>(String? name, Map<String, T?> Function(_ParsedFile) of) {
+    for (final f in [file, ...others]) {
+      if (of(f).containsKey(name)) return of(f)[name];
+    }
+    return null;
+  }
+
+  final contexts = <KubeContext>[];
+  final problems = [...file.problems];
+  void problem(String m) =>
+      problems.add(KubeconfigProblem(path: file.path, message: m));
+  for (final c in file.contexts) {
+    final cluster = find(c.cluster, (f) => f.clusters);
+    final user = find(c.user, (f) => f.users);
+    if (cluster == null) {
+      problem(
+        'Konteks "${c.name}" merujuk cluster "${c.cluster ?? ''}" yang tidak '
+        'ada atau tidak valid.',
+      );
+    } else if (user == null) {
+      problem(
+        'Konteks "${c.name}" merujuk pengguna "${c.user ?? ''}" yang tidak '
+        'ada atau tidak valid.',
+      );
+    } else {
+      contexts.add(
+        KubeContext(
+          sourcePath: file.path,
+          name: c.name,
+          cluster: cluster,
+          user: user,
+          namespace: c.namespace,
+        ),
+      );
+    }
+  }
+  return KubeconfigLoad(
+    contexts: contexts,
+    currentContext: file.current,
+    problems: problems,
+  );
+}
+
+_ParsedFile _parseFile(String yamlText, String sourcePath, String? home) {
+  final out = _ParsedFile(sourcePath);
+  final problem = out.problem;
   final homeDir = home ?? Platform.environment['HOME'] ?? '';
   final base = _dirOf(sourcePath);
   final Map<String, dynamic> root;
   try {
     final doc = _map(_plain(loadYamlNode(yamlText)));
     if (doc == null) {
-      return KubeconfigLoad(
-        problems: [
-          KubeconfigProblem(
-            path: sourcePath,
-            message: 'Isi berkas bukan kubeconfig yang valid.',
-          ),
-        ],
-      );
+      problem('Isi berkas bukan kubeconfig yang valid.');
+      return out;
     }
     root = doc;
   } catch (e) {
     // Teks YamlException mengutip baris yang rusak, yang bisa memuat token
     // atau sertifikat: sebutkan letaknya saja.
     final at = e is YamlException ? e.span?.start : null;
-    return KubeconfigLoad(
-      problems: [
-        KubeconfigProblem(
-          path: sourcePath,
-          message:
-              'Berkas bukan YAML yang valid, periksa sintaksnya'
-              '${at == null ? '' : ' di sekitar baris ${at.line + 1}'}.',
-        ),
-      ],
+    problem(
+      'Berkas bukan YAML yang valid, periksa sintaksnya'
+      '${at == null ? '' : ' di sekitar baris ${at.line + 1}'}.',
     );
+    return out;
   }
 
-  final problems = <KubeconfigProblem>[];
-  void problem(String m) =>
-      problems.add(KubeconfigProblem(path: sourcePath, message: m));
-
-  final clusters = <String, KubeCluster>{};
   _named(root, 'clusters', 'cluster', problem).forEach((name, c) {
+    out.clusters[name] = null;
     try {
       final server = _serverUri(c);
       if (server == null) {
@@ -392,7 +471,7 @@ KubeconfigLoad parseKubeconfig(
       if (proxy != null && (proxyUrl == null || proxyUrl.host.isEmpty)) {
         throw _badField('proxy-url', 'alamat yang valid');
       }
-      clusters[name] = KubeCluster(
+      out.clusters[name] = KubeCluster(
         name: name,
         server: server,
         caData: _value(c, 'certificate-authority-data'),
@@ -406,10 +485,10 @@ KubeconfigLoad parseKubeconfig(
     }
   });
 
-  final users = <String, KubeUser>{};
   _named(root, 'users', 'user', problem).forEach((name, u) {
+    out.users[name] = null;
     try {
-      users[name] = KubeUser(
+      out.users[name] = KubeUser(
         name: name,
         token: _value(u, 'token'),
         tokenFile: _resolvePath(u, 'tokenFile', base, homeDir),
@@ -417,7 +496,7 @@ KubeconfigLoad parseKubeconfig(
         clientCertFile: _resolvePath(u, 'client-certificate', base, homeDir),
         clientKeyData: _value(u, 'client-key-data'),
         clientKeyFile: _resolvePath(u, 'client-key', base, homeDir),
-        exec: _parseExec(_block(u, 'exec')),
+        exec: _parseExec(_block(u, 'exec'), base, homeDir),
         authProviderName: _label(_block(u, 'auth-provider'), 'name'),
         username: _value(u, 'username'),
         password: _value(u, 'password'),
@@ -427,52 +506,25 @@ KubeconfigLoad parseKubeconfig(
     }
   });
 
-  final contexts = <KubeContext>[];
   _named(root, 'contexts', 'context', problem).forEach((name, c) {
     try {
-      final cn = _label(c, 'cluster');
-      final un = _label(c, 'user');
-      final namespace = _label(c, 'namespace');
-      final cluster = clusters[cn];
-      final user = users[un];
-      if (cluster == null) {
-        problem(
-          'Konteks "$name" merujuk cluster "${cn ?? ''}" yang tidak '
-          'ada atau tidak valid.',
-        );
-      } else if (user == null) {
-        problem(
-          'Konteks "$name" merujuk pengguna "${un ?? ''}" yang tidak '
-          'ada atau tidak valid.',
-        );
-      } else {
-        contexts.add(
-          KubeContext(
-            sourcePath: sourcePath,
-            name: name,
-            cluster: cluster,
-            user: user,
-            namespace: namespace,
-          ),
-        );
-      }
+      out.contexts.add((
+        name: name,
+        cluster: _label(c, 'cluster'),
+        user: _label(c, 'user'),
+        namespace: _label(c, 'namespace'),
+      ));
     } on FormatException catch (e) {
       problem('Konteks "$name" dilewati: ${e.message}.');
     }
   });
 
-  String? current;
   try {
-    current = _label(root, 'current-context');
+    out.current = _label(root, 'current-context');
   } on FormatException catch (e) {
     problem('${e.message}.');
   }
-
-  return KubeconfigLoad(
-    contexts: contexts,
-    currentContext: current,
-    problems: problems,
-  );
+  return out;
 }
 
 /// Urutan: isi `KUBECONFIG` (dipisah `:`) atau `~/.kube/config` bila kosong,
@@ -492,51 +544,59 @@ List<String> kubeconfigPaths({
 }
 
 /// Baca semua kubeconfig. Berkas hilang/tak terbaca/rusak menjadi problem.
+///
+/// Rujukan antar-berkas (cluster atau pengguna di berkas lain) berlaku di
+/// antara berkas `KUBECONFIG`; [extraFiles] berdiri sendiri-sendiri.
 Future<KubeconfigLoad> loadKubeconfigs({
   required String home,
   String? kubeconfigEnv,
   List<String> extraFiles = const [],
 }) async {
-  final contexts = <KubeContext>[];
-  final problems = <KubeconfigProblem>[];
-  String? current;
+  final merged = kubeconfigPaths(home: home, kubeconfigEnv: kubeconfigEnv);
+  final files = <_ParsedFile>[];
   for (final path in kubeconfigPaths(
     home: home,
     kubeconfigEnv: kubeconfigEnv,
     extraFiles: extraFiles,
   )) {
-    final String text;
     try {
-      text = await File(path).readAsString();
+      files.add(_parseFile(await File(path).readAsString(), path, home));
     } on FileSystemException catch (e) {
       final missing = !File(path).existsSync();
-      problems.add(
-        KubeconfigProblem(
-          path: path,
-          message: missing
+      files.add(
+        _ParsedFile(path)..problem(
+          missing
               ? 'Berkas kubeconfig tidak ditemukan. Periksa path-nya.'
               : 'Berkas kubeconfig tidak bisa dibaca: ${e.message}. '
                     'Periksa izin aksesnya.',
         ),
       );
-      continue;
     } catch (e) {
-      problems.add(
-        KubeconfigProblem(
-          path: path,
-          message: 'Berkas kubeconfig tidak bisa dibaca. ($e)',
-        ),
+      files.add(
+        _ParsedFile(path)
+          ..problem('Berkas kubeconfig tidak bisa dibaca. ($e)'),
       );
-      continue;
     }
-    final r = parseKubeconfig(text, sourcePath: path, home: home);
-    contexts.addAll(r.contexts);
-    problems.addAll(r.problems);
-    current ??= r.currentContext;
   }
+  final shared = [
+    for (final f in files)
+      if (merged.contains(f.path)) f,
+  ];
+  final loads = [
+    for (final f in files)
+      _resolve(
+        f,
+        merged.contains(f.path)
+            ? [
+                for (final o in shared)
+                  if (!identical(o, f)) o,
+              ]
+            : const [],
+      ),
+  ];
   return KubeconfigLoad(
-    contexts: contexts,
-    currentContext: current,
-    problems: problems,
+    contexts: [for (final l in loads) ...l.contexts],
+    currentContext: loads.map((l) => l.currentContext).nonNulls.firstOrNull,
+    problems: [for (final l in loads) ...l.problems],
   );
 }

@@ -7,6 +7,7 @@ import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
+import '../../kube/kubeconfig.dart' show isUnencrypted;
 import '../../kube/list_permissions.dart';
 import '../../kube/overview.dart';
 import '../../kube/protection.dart';
@@ -730,9 +731,32 @@ class _ClusterViewState extends State<ClusterView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ?banner,
+          ?_insecure(),
           Expanded(child: _content()),
         ],
       ),
+    );
+  }
+
+  /// Koneksi yang bisa disadap. Selalu tampil, tidak hanya di kartu beranda:
+  /// di tab inilah data dan token lewat.
+  Widget? _insecure() {
+    final c = _session.context.cluster;
+    final text = isUnencrypted(c)
+        ? 'Koneksi http:// tanpa enkripsi: token login dan data cluster '
+              'terkirim terbuka dan bisa dibaca di jaringan.'
+        : c.insecureSkipTlsVerify
+        ? 'Sertifikat server tidak diverifikasi '
+              '(insecure-skip-tls-verify): server palsu tidak akan ketahuan, '
+              'termasuk yang mencuri token.'
+        : null;
+    if (text == null) return null;
+    return _Notice(
+      key: const Key('kube.insecure'),
+      icon: Icons.no_encryption_gmailerrorred_outlined,
+      color: AppTheme.warning,
+      text: text,
+      tooltip: text,
     );
   }
 

@@ -365,6 +365,58 @@ RawDialer dialerFor(KubeCluster cluster, Map<String, String> env) {
   };
 }
 
+/// Masa berlaku terlama sertifikat server yang diterima macOS, untuk
+/// sertifikat yang terbit sejak 1 Juli 2019.
+const kMacMaxCertificateDays = 825;
+
+/// Alasan pasti dari masa berlaku sertifikat server yang DITOLAK; null bila
+/// masa berlakunya bukan penyebabnya.
+KubeTransportException? certificateProblem(
+  DateTime start,
+  DateTime end, {
+  required bool macOS,
+  DateTime? now,
+}) {
+  final t = now ?? DateTime.now();
+  String day(DateTime d) {
+    final l = d.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${l.year}-${two(l.month)}-${two(l.day)}';
+  }
+
+  if (t.isAfter(end)) {
+    return KubeTransportException(
+      'Sertifikat API server sudah kedaluwarsa sejak ${day(end)}.',
+      hint: 'Minta admin cluster memperbaruinya.',
+      kind: KubeTransportErrorKind.tls,
+    );
+  }
+  if (t.isBefore(start)) {
+    return KubeTransportException(
+      'Sertifikat API server baru berlaku mulai ${day(start)}.',
+      hint: 'Periksa tanggal dan jam di Mac ini.',
+      kind: KubeTransportErrorKind.tls,
+    );
+  }
+  final life = end.difference(start);
+  if (macOS &&
+      life > const Duration(days: kMacMaxCertificateDays) &&
+      !start.isBefore(DateTime.utc(2019, 7))) {
+    return KubeTransportException(
+      'Sertifikat API server berlaku ${life.inDays} hari, sedangkan macOS '
+      'menolak sertifikat server yang berlaku lebih dari '
+      '$kMacMaxCertificateDays hari.',
+      hint:
+          'Ini batas dari macOS, bukan dari cluster atau kubeconfig Anda '
+          '(kubectl biasanya tidak terkena). Minta admin cluster menerbitkan ulang '
+          'sertifikat API server dengan masa berlaku paling lama '
+          '$kMacMaxCertificateDays hari.',
+      kind: KubeTransportErrorKind.tls,
+    );
+  }
+  return null;
+}
+
 /// `HttpClient` untuk satu cluster. Proxy ditangani dialer ([findProxy]
 /// selalu DIRECT); TLS dipasang di `connectionFactory` dengan
 /// `SecurityContext` milik cluster ini.
@@ -373,7 +425,6 @@ class KubeTransport {
     required this.cluster,
     required this.dial,
     KubeCredential? credential,
-    this.environment = const {},
   }) : _credential = credential {
     _httpClient = _newClient(_buildContext(credential));
   }
@@ -383,10 +434,6 @@ class KubeTransport {
 
   /// Kredensial yang sertifikat kliennya (bila ada) dipakai untuk TLS.
   KubeCredential? get credential => _credential;
-
-  /// Environment shell login pengguna (dicadangkan untuk lapisan di atasnya;
-  /// pemilihan proxy dilakukan oleh [dialerFor]).
-  final Map<String, String> environment;
 
   /// Pembuka koneksi TCP mentah (langsung, proxy, atau terowongan SSH).
   final RawDialer dial;
@@ -534,13 +581,30 @@ class KubeTransport {
         throw const SocketException('Koneksi dibatalkan.');
       }
       if (!secure) return s;
+      X509Certificate? rejected;
       try {
         return await SecureSocket.secure(
           s,
           host: name,
           context: context,
-          onBadCertificate: cluster.insecureSkipTlsVerify ? (_) => true : null,
+          onBadCertificate: (cert) {
+            if (cluster.insecureSkipTlsVerify) return true;
+            rejected = cert; // hanya untuk menjelaskan penolakannya
+            return false;
+          },
         );
+      } on HandshakeException {
+        s.destroy();
+        final cert = rejected;
+        final reason = cert == null
+            ? null
+            : certificateProblem(
+                cert.startValidity,
+                cert.endValidity,
+                macOS: Platform.isMacOS,
+              );
+        if (reason != null) throw reason;
+        rethrow;
       } catch (_) {
         s.destroy();
         rethrow;

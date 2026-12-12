@@ -68,6 +68,8 @@ void main() {
       expect(f.kind, KubeFailureKind.tls);
       expect(f.message, contains('api.internal.acme.io'));
       expect(f.hint, contains('tls-server-name'));
+      expect(f.hint, contains('Kemungkinan'));
+      expect(f.hint, contains('serverAuth'));
     });
 
     test('KubeTransportException dipetakan dari kind, bukan teks', () {
