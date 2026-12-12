@@ -367,17 +367,73 @@ Future<void> expectLabReady() async {
   }
 }
 
+/// Berapa lama lagi [pod] (container tunggal yang terus gagal) dimulai ulang
+/// oleh kubelet; null bila ia sedang berjalan atau baru saja berhenti.
+Duration? labRestartsIn(Map<String, dynamic> pod, DateTime now) {
+  final status = pod['status'] as Map?;
+  final c = (status?['containerStatuses'] as List?)?.firstOrNull as Map?;
+  final waiting = ((c?['state'] as Map?)?['waiting'] as Map?)?['reason'];
+  final finished =
+      ((c?['lastState'] as Map?)?['terminated'] as Map?)?['finishedAt'];
+  if (waiting != 'CrashLoopBackOff' || finished is! String) return null;
+  // Jeda kubelet: 10 dtk, berlipat dua tiap restart, paling lama 5 menit.
+  final n = (c!['restartCount'] as int).clamp(1, 6);
+  final backOff = Duration(seconds: n == 6 ? 300 : 10 << (n - 1));
+  return DateTime.parse(finished).add(backOff).difference(now);
+}
+
+/// Tunggu sampai pod [apps] di `shop` yang sengaja gagal tidak akan dimulai
+/// ulang selama [calm]. Sesaat setelah dimulai ulang, pod itu sungguh
+/// `Running` dan siap, jadi tidak termasuk "pod bermasalah": tes yang
+/// mengharapkannya di satu pembacaan harus dimulai di luar saat itu.
+Future<void> awaitCalmLab(
+  Set<String> apps, {
+  Duration calm = const Duration(seconds: 45),
+}) async {
+  final sw = Stopwatch()..start();
+  while (true) {
+    final out = await labKubectl([
+      'get', 'pods', '-n', 'shop', '-l', 'app in (${apps.join(',')})', //
+      '-o', 'json',
+    ]);
+    final pods = ((jsonDecode(out) as Map)['items'] as List)
+        .cast<Map<String, dynamic>>();
+    final now = DateTime.now();
+    if (pods.length >= apps.length &&
+        pods.every((p) => (labRestartsIn(p, now) ?? Duration.zero) > calm)) {
+      return;
+    }
+    if (sw.elapsed > const Duration(minutes: 3)) {
+      fail('Pod ${apps.join(' dan ')} tidak kunjung tenang; periksa lab.');
+    }
+    await Future<void>.delayed(const Duration(seconds: 1));
+  }
+}
+
 // ─────────────────────────────── Sesi & kubectl ──────────────────────────────
 
 /// Sesi langsung ke lab; ditutup di akhir tes. Tanpa shell, tanpa proxy.
-ClusterSession labSession([String path = labAdminConfig]) {
-  final ctx = labContext(path);
+/// [namespace] mengganti yang dipilih saat tab dibuka; [environment] untuk
+/// kubectl yang dijalankan app (HOME-nya wajib folder sementara).
+ClusterSession labSession([
+  String path = labAdminConfig,
+  String? namespace,
+  Map<String, String> environment = const {},
+]) {
+  final lab = labContext(path);
+  final ctx = KubeContext(
+    sourcePath: lab.sourcePath,
+    name: lab.name,
+    cluster: lab.cluster,
+    user: lab.user,
+    namespace: namespace ?? lab.namespace,
+  );
   return trackedLabSession(
     ClusterSession(
       ctx,
       ClusterSettings(contextKey: ctx.key),
       openSsh: (_, _) => throw StateError('tes ini tidak memakai SSH'),
-      environment: () async => const {},
+      environment: () async => environment,
       dialer: (_, _) => _onlyTo(ctx, directDialer()),
     ),
   );

@@ -386,6 +386,22 @@ void main() {
       expect(c.loading, isFalse);
     });
 
+    test('"Perbarui" selagi satu kartu masih memuat: kartu lain tetap '
+        'diminta, yang sedang memuat tidak ditumpuk', () async {
+      await start();
+      c.configure(namespaces: const {}, active: true);
+      await until(() => !c.loading);
+      final nodes = api.requestCount('/api/v1/nodes');
+      final pods = api.requestCount(_podsPath);
+      c.retry(c.pods); // seperti pembaruan otomatis satu kartu
+      expect(c.pods.loading, isTrue);
+      c.refresh();
+      expect(c.nodes.loading, isTrue);
+      await until(() => !c.loading);
+      expect(api.requestCount('/api/v1/nodes'), nodes + 1);
+      expect(api.requestCount(_podsPath), pods + 1);
+    });
+
     test('tampil lagi: hanya diambil ulang bila sudah lewat selangnya', () async {
       var now = DateTime.now();
       await start(clock: () => now);

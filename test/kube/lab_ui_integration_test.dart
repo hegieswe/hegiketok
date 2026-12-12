@@ -1,6 +1,8 @@
 // Tab cluster yang utuh (widget asli) di atas API server lab k3d lokal.
 // Dilewati bila lab mati; pemilihan server dijaga ../support/kube_lab.dart.
-@Timeout(Duration(minutes: 3))
+//
+// Batas waktu mencakup menunggu saat yang tenang (awaitCalmLab).
+@Timeout(Duration(minutes: 5))
 library;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +57,7 @@ Future<void> main() async {
     testWidgets('tabel, detail crasher, event, relasi, Secret, Ringkasan', (
       tester,
     ) async {
+      await tester.runAsync(() => awaitCalmLab({'crasher'}));
       await open(tester, labAdminConfig);
       await waitFor(
         tester,
@@ -65,7 +68,6 @@ Future<void> main() async {
       final row = textOf(RegExp(r'^crasher-'));
       await waitFor(tester, row, 'baris crasher');
       await tester.tap(row.first);
-      // Sesekali pod-nya sedang Running/Error sebentar; watch menyusulkannya.
       await waitFor(
         tester,
         inPanel(textOf('CrashLoopBackOff')),
