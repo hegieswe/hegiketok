@@ -152,7 +152,7 @@ void main() {
   group('dialog pembaruan', () {
     const asset = ReleaseAsset(
       name: 'HegiKetok-1.2.0-macos.dmg',
-      url: 'https://github.com/o/r/releases/download/v1.2.0/x.dmg',
+      url: 'https://github.com/$kUpdateRepo/releases/download/v1.2.0/x.dmg',
       size: 22020096,
       sha256:
           '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',

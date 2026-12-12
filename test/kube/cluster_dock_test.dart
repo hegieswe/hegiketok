@@ -138,6 +138,32 @@ void main() {
     dock.dispose();
   });
 
+  testWidgets('jendela menyempit: tombol tutup tab aktif tetap tampak; gulir '
+      'tangan tidak diganggu tanpa perubahan lebar', (tester) async {
+    await show(tester, w: 1400, h: 420);
+    final items = [for (var i = 0; i < 6; i++) FakeItem('terminal nomor $i')];
+    items.forEach(dock.open);
+    await tester.pumpAndSettle();
+    Rect close() => tester.getRect(find.byTooltip('Tutup ${items.last.title}'));
+    double end() =>
+        tester.getRect(find.byKey(const Key('kube.dock.leave'))).left;
+    expect(close().right, lessThanOrEqualTo(end()));
+    for (final w in [900.0, 700.0, 480.0]) {
+      tester.view.physicalSize = Size(w, 420);
+      await tester.pumpAndSettle();
+      expect(close().right, lessThanOrEqualTo(end()), reason: 'lebar $w');
+    }
+
+    await tester.drag(find.text(items.last.title), const Offset(200, 0));
+    await tester.pumpAndSettle();
+    final scrolled = close();
+    expect(scrolled.right, greaterThan(end()));
+    tester.view.physicalSize = const Size(480, 400);
+    await tester.pumpAndSettle();
+    expect(close().left, scrolled.left);
+    dock.dispose();
+  });
+
   testWidgets('judul dan bahaya mengikuti item; bahaya tidak hanya warna', (
     tester,
   ) async {

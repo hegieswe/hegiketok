@@ -533,22 +533,25 @@ class _ClusterDockState extends State<ClusterDock> {
         Expanded(
           // Bukan ListView: tab aktif yang jauh di luar layar pun harus ada
           // supaya bisa digulir ke sana.
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.only(left: 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final i in _dock.items)
-                  _DockTab(
-                    key: ObjectKey(i),
-                    item: i,
-                    selected: identical(i, _dock.active),
-                    onTap: () => _dock.active = i,
-                    onClose: () =>
-                        unawaited(confirmCloseDockItem(context, _dock, i)),
-                  ),
-              ],
+          child: LayoutBuilder(
+            builder: (_, box) => SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.only(left: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final i in _dock.items)
+                    _DockTab(
+                      key: ObjectKey(i),
+                      item: i,
+                      selected: identical(i, _dock.active),
+                      room: box.maxWidth,
+                      onTap: () => _dock.active = i,
+                      onClose: () =>
+                          unawaited(confirmCloseDockItem(context, _dock, i)),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -591,12 +594,16 @@ class _DockTab extends StatefulWidget {
     super.key,
     required this.item,
     required this.selected,
+    required this.room,
     required this.onTap,
     required this.onClose,
   });
 
   final DockItem item;
   final bool selected;
+
+  /// Lebar yang tersedia untuk semua tab.
+  final double room;
   final VoidCallback onTap;
   final VoidCallback onClose;
 
@@ -617,7 +624,7 @@ class _DockTabState extends State<_DockTab> {
   @override
   void didUpdateWidget(_DockTab old) {
     super.didUpdateWidget(old);
-    if (widget.selected && !old.selected) _reveal();
+    if (!old.selected || widget.room != old.room) _reveal();
   }
 
   @override
@@ -634,7 +641,7 @@ class _DockTabState extends State<_DockTab> {
   }
 
   /// Gulir supaya tab aktif tampak utuh, termasuk tombol tutupnya; juga saat
-  /// judulnya memanjang.
+  /// judulnya memanjang atau jendelanya menyempit.
   void _reveal() {
     if (!widget.selected) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {

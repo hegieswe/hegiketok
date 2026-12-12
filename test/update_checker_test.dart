@@ -29,7 +29,8 @@ Map<String, dynamic> _release({
 Map<String, dynamic> _asset(String name, {int size = 10, String? digest}) => {
       'name': name,
       'size': size,
-      'browser_download_url': 'https://github.com/o/r/releases/download/v/$name',
+      'browser_download_url':
+          'https://github.com/$kUpdateRepo/releases/download/v/$name',
       'digest': ?digest,
     };
 
@@ -131,6 +132,7 @@ void main() {
         '$ok/../lain/releases',
         '$ok/%2e%2e/lain/releases',
         '$ok/..%2flain',
+        '$ok/%ff',
         '$ok/..\\lain',
       ]) {
         expect(releasePageUri(url), isNull, reason: url);
@@ -176,8 +178,24 @@ void main() {
       final bad = _asset('x.dmg')
         ..['browser_download_url'] = 'https://evil.example/x.dmg';
       final http = _asset('y.dmg')
-        ..['browser_download_url'] = 'http://github.com/o/r/y.dmg';
+        ..['browser_download_url'] =
+            'http://github.com/$kUpdateRepo/releases/download/v/y.dmg';
       expect(pickMacAsset([bad, http]), isNull);
+    });
+
+    test('URL unduhan di repositori lain ditolak; milik sendiri dipakai', () {
+      Map<String, dynamic> at(String name, String url) =>
+          _asset(name)..['browser_download_url'] = url;
+      final foreign = [
+        at('a.dmg', 'https://github.com/o/r/releases/download/v/a.dmg'),
+        at('b.dmg', 'https://github.com/${kUpdateRepo}x/releases/b.dmg'),
+        at('c.dmg', 'https://github.com/$kUpdateRepo/../../o/r/c.dmg'),
+        at('d.dmg', 'https://github.com/$kUpdateRepo/%ff/d.dmg'),
+      ];
+      for (final a in foreign) {
+        expect(pickMacAsset([a]), isNull, reason: '${a['name']}');
+      }
+      expect(pickMacAsset([...foreign, _asset('e.dmg')])!.name, 'e.dmg');
     });
 
     test('masukan aneh tidak melempar', () {
@@ -395,11 +413,11 @@ void main() {
 
   test('contoh JSON GitHub nyata terurai (bentuk respons API)', () {
     const raw = '''
-{"tag_name":"v1.3.0","html_url":"https://github.com/o/r/releases/tag/v1.3.0",
+{"tag_name":"v1.3.0","html_url":"https://github.com/$kUpdateRepo/releases/tag/v1.3.0",
  "body":"- Perbaikan\\n- Fitur baru",
  "assets":[
-  {"name":"HegiKetok-linux-x64.tar.gz","size":1,"browser_download_url":"https://github.com/o/r/releases/download/v1.3.0/HegiKetok-linux-x64.tar.gz"},
-  {"name":"HegiKetok-1.3.0-macos.dmg","size":52428800,"digest":"sha256:${'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}","browser_download_url":"https://github.com/o/r/releases/download/v1.3.0/HegiKetok-1.3.0-macos.dmg"}
+  {"name":"HegiKetok-linux-x64.tar.gz","size":1,"browser_download_url":"https://github.com/$kUpdateRepo/releases/download/v1.3.0/HegiKetok-linux-x64.tar.gz"},
+  {"name":"HegiKetok-1.3.0-macos.dmg","size":52428800,"digest":"sha256:${'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}","browser_download_url":"https://github.com/$kUpdateRepo/releases/download/v1.3.0/HegiKetok-1.3.0-macos.dmg"}
  ]}''';
     final r = parseLatestRelease(jsonDecode(raw) as Map<String, dynamic>,
         current: '1.0.0') as UpdateAvailable;
