@@ -403,8 +403,9 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
   them, or at the next start after a crash. One small file without credentials
   (`kubectl-terminal-ditutup.yaml`) stays in the app support folder.
 - Kubernetes settings are stored on your device: the access level, server
-  address, and bastion of each cluster you saved, the extra kubeconfig files you
-  added, and log view choices per workload (not the filter text).
+  address, and bastion of each cluster you saved, the paths of the extra
+  kubeconfig files you added, and log view choices per workload (not the filter
+  text).
 - Network traffic is limited to the servers and clusters you connect to and
   the update check. The automatic check sends one public request to `api.github.com` at
   most once a day, carries no user data, and can be turned off in Settings.

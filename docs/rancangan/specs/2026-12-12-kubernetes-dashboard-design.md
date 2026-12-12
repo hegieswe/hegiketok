@@ -529,9 +529,11 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
   sesudahnya. Proses latar yang mengubah sesuatu di antara pemeriksaan dan perintah tidak bisa
   dicegah.
 - rc yang mengunci `KUBECONFIG` (readonly) membuat terminal ditutup dengan
-  alasannya. `oc login` di terminal mengakhiri jaminannya. Bila login konteks
-  ini ikut berubah, terminalnya juga terkunci: tekan "Sambungkan ulang", lalu
-  buka terminal baru.
+  alasannya.
+- `oc login` di terminal mengakhiri jaminannya bila konteks atau login konteks
+  ini berubah. Bila hanya loginnya yang berubah, terminalnya terkunci di prompt
+  berikutnya. Bila konteksnya ikut berganti, terminalnya tidak terkunci dan hanya
+  tampil "Tidak dijamin lagi". Tekan "Sambungkan ulang", lalu buka terminal baru.
 - Perintah `kubectl config` yang mengubah entri milik pengguna menulis ke
   kubeconfig pengguna, seperti kubectl biasa. App sendiri tidak pernah
   menulisnya.
