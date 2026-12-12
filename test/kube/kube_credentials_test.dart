@@ -267,12 +267,70 @@ void main() {
       );
     });
 
-    test('basic auth terekspos', () async {
-      final p = KubeCredentialProvider(
-        const KubeUser(name: 'u', username: 'a', password: 'b'),
-      );
-      final c = await p.get();
-      expect((c.username, c.password), ('a', 'b'));
+    test('impersonation ditolak sebelum plugin dijalankan', () async {
+      var ran = 0;
+      for (final user in const [
+        KubeUser(name: 'u', token: 'RAHASIA', impersonates: true),
+        KubeUser(name: 'u', exec: execCfg, impersonates: true),
+      ]) {
+        final p = KubeCredentialProvider(
+          user,
+          env: () async => {},
+          run: (exe, args, {environment}) async {
+            ran++;
+            return ProcessResult(1, 1, '', '');
+          },
+        );
+        await expectLater(
+          p.get(),
+          throwsA(
+            isA<KubeAuthException>().having(
+              (e) => '$e',
+              'teks',
+              allOf(
+                contains('identitas yang lebih kuat daripada yang Anda maksud'),
+                isNot(contains('RAHASIA')),
+              ),
+            ),
+          ),
+        );
+      }
+      expect(ran, 0);
+    });
+
+    test('hanya nama pengguna dan sandi: ditolak dengan sebab aslinya',
+        () async {
+      for (final user in const [
+        KubeUser(name: 'u', username: 'a', password: 'RAHASIA'),
+        KubeUser(name: 'u', username: 'a'),
+      ]) {
+        await expectLater(
+          KubeCredentialProvider(user).get(),
+          throwsA(
+            isA<KubeAuthException>().having(
+              (e) => '$e',
+              'teks',
+              allOf(contains('1.19'), isNot(contains('RAHASIA'))),
+            ),
+          ),
+        );
+      }
+      // Cara login lain di pengguna yang sama tetap dipakai.
+      final c = await KubeCredentialProvider(
+        const KubeUser(name: 'u', token: 't', username: 'a', password: 'b'),
+      ).get();
+      expect(c.token, 't');
+      final cert = base64Encode(utf8.encode('PEM'));
+      final d = await KubeCredentialProvider(
+        KubeUser(
+          name: 'u',
+          clientCertData: cert,
+          clientKeyData: cert,
+          username: 'a',
+          password: 'b',
+        ),
+      ).get();
+      expect(d.clientCertPem, 'PEM');
     });
   });
 

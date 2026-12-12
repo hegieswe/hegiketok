@@ -645,4 +645,56 @@ contexts:
       );
     });
   });
+
+  test('impersonation dikenali; isian kosong diabaikan seperti kubectl', () {
+    bool reads(String fields) => parseKubeconfig('''
+clusters: [{name: c, cluster: {server: "https://a"}}]
+users: [{name: u, user: {token: t, $fields}}]
+contexts: [{name: x, context: {cluster: c, user: u}}]
+''', sourcePath: '/x/config', home: '/x').contexts.single.user.impersonates;
+
+    for (final f in [
+      'as: viewer',
+      'as-uid: "7"',
+      'as-groups: [a]',
+      'as-user-extra: {k: [v]}',
+    ]) {
+      expect(reads(f), isTrue, reason: f);
+    }
+    expect(
+      reads('as: "", as-uid: null, as-groups: [], as-user-extra: {}'),
+      isFalse,
+    );
+  });
+
+  test('isUnencrypted: hanya alamat loopback sungguhan yang tidak keluar', () {
+    bool leaves(String server, {String? proxy}) => isUnencrypted(
+      KubeCluster(
+        name: 'c',
+        server: Uri.parse(server),
+        proxyUrl: proxy == null ? null : Uri.parse(proxy),
+      ),
+    );
+
+    for (final u in [
+      'http://localhost:8001',
+      'http://127.0.0.1:8001',
+      'http://127.9.8.7',
+      'http://[::1]:8001',
+    ]) {
+      expect(leaves(u), isFalse, reason: u);
+      expect(leaves(u, proxy: 'http://127.0.0.1:3128'), isFalse, reason: u);
+      expect(leaves(u, proxy: 'http://proxy.contoh.id'), isTrue, reason: u);
+      expect(leaves(u, proxy: 'socks5://127.0.0.1.nip.io:1'), isTrue);
+    }
+    for (final u in [
+      'http://127.corp.example',
+      'http://127.0.0.1.nip.io:8080',
+      'http://localhost.contoh.id',
+      'http://10.0.0.1',
+    ]) {
+      expect(leaves(u), isTrue, reason: u);
+    }
+    expect(leaves('https://10.0.0.1', proxy: 'http://p.contoh.id'), isFalse);
+  });
 }

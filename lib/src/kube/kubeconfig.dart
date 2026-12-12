@@ -86,6 +86,18 @@ class KubeUser {
   /// Ada `as`, `as-uid`, `as-groups`, atau `as-user-extra`: kubectl bertindak
   /// sebagai identitas lain, sedangkan app belum mendukungnya.
   final bool impersonates;
+
+  /// Hanya punya nama pengguna dan sandi. Kubernetes menghapus cara login ini
+  /// di 1.19. Bersama token, sertifikat, atau plugin, yang dipakai adalah cara
+  /// itu.
+  bool get basicAuthOnly =>
+      (username != null || password != null) &&
+      token == null &&
+      tokenFile == null &&
+      clientCertData == null &&
+      clientCertFile == null &&
+      exec == null &&
+      authProviderName == null;
 }
 
 class KubeContext {
@@ -124,9 +136,16 @@ String kubeServerIdentity(Uri u) => Uri(
 /// (`http://127.0.0.1`, mis. `kubectl proxy`, tidak keluar dari mesin.)
 bool isUnencrypted(KubeCluster c) {
   if (!c.server.isScheme('http')) return false;
-  final host = c.server.host.toLowerCase();
-  return host != 'localhost' && host != '::1' && !host.startsWith('127.');
+  // Lewat proxy di mesin lain, alamat loopback pun dikirim keluar dulu.
+  final proxy = c.proxyUrl;
+  return !_staysHere(c.server.host) ||
+      (proxy != null && !_staysHere(proxy.host));
 }
+
+/// Alamat loopback sungguhan. Nama seperti `127.0.0.1.nip.io` bukan.
+bool _staysHere(String host) =>
+    host.toLowerCase() == 'localhost' ||
+    (InternetAddress.tryParse(host)?.isLoopback ?? false);
 
 /// Apakah [a] dan [b] menuju tempat yang sama dengan cara yang sama: alamat,
 /// verifikasi TLS, dan proxy. Bila berbeda, kredensial tidak boleh dikirim
@@ -247,6 +266,15 @@ String? _label(Map<String, dynamic>? m, String field) {
   }
   return s;
 }
+
+/// Isian yang dianggap ada oleh kubectl: teks, daftar, dan map kosong tidak.
+bool _filled(dynamic v) => switch (v) {
+  null => false,
+  final String s => s.isNotEmpty,
+  final List<dynamic> l => l.isNotEmpty,
+  final Map<dynamic, dynamic> m => m.isNotEmpty,
+  _ => true,
+};
 
 /// Isian berupa blok (`exec`, `auth-provider`, …).
 Map<String, dynamic>? _block(Map<String, dynamic> m, String field) {
@@ -530,7 +558,7 @@ _ParsedFile _parseFile(String yamlText, String sourcePath, String? home) {
           'as-uid',
           'as-groups',
           'as-user-extra',
-        ].any((k) => u[k] != null),
+        ].any((k) => _filled(u[k])),
       );
     } on FormatException catch (e) {
       problem('Pengguna "$name" dilewati: ${e.message}.');
