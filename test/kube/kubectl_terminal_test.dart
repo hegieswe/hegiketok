@@ -18,6 +18,7 @@ import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/terminal/local_terminal_session.dart';
+import 'package:nexus_term/src/features/terminal/session_view.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
@@ -25,6 +26,8 @@ import 'package:nexus_term/src/kube/kubectl_context.dart';
 import 'package:nexus_term/src/kube/protection.dart';
 import 'package:nexus_term/src/kube/shell_launch.dart';
 import 'package:nexus_term/src/theme/app_theme.dart';
+
+import 'package:xterm/xterm.dart';
 
 import '../support/app_harness.dart';
 import '../support/fake_kube_api.dart';
@@ -54,6 +57,18 @@ void main() {
   bool shows(String part) => find.textContaining(part).evaluate().isNotEmpty;
   String status(WidgetTester tester) =>
       tester.widget<Text>(find.byKey(const Key('kube.kubectl.status'))).data!;
+
+  /// Alasan yang tidak sedang tampil sebagai pita.
+  String? others(WidgetTester tester) {
+    final f = find.ancestor(
+      of: find.byKey(const Key('kube.band.more')),
+      matching: find.byType(Tooltip),
+    );
+    return f.evaluate().isEmpty
+        ? null
+        : tester.widget<Tooltip>(f.first).message;
+  }
+
   KubectlTerminalItem item() => dock.active! as KubectlTerminalItem;
 
   Future<void> start(
@@ -63,11 +78,16 @@ void main() {
     String? namespace,
     String theme = 'dark',
     double width = 1280,
+    double height = 800,
+    String name = 'lab',
+    Future<KubeconfigLoad> Function()? load,
   }) async {
     await tester.runAsync(() async {
       api = await FakeKubeApi.start();
       seedLab(api);
-      tab = ClusterTab(await lab.sessionFor(api, namespace: namespace));
+      tab = ClusterTab(
+        await lab.sessionFor(api, name: name, namespace: namespace),
+      );
     });
     dock = tab.dock;
     await pumpWorkspace(
@@ -75,10 +95,13 @@ void main() {
       settle: false,
       theme: theme,
       width: width,
+      height: height,
       overrides: [
         kubectlHostProvider.overrideWithValue(lab.host),
         kubeconfigLoaderProvider.overrideWithValue(
-          (_) async => KubeconfigLoad(contexts: [tab.session.context]),
+          (_) =>
+              load?.call() ??
+              Future.value(KubeconfigLoad(contexts: [tab.session.context])),
         ),
         kubeEnvironmentProvider.overrideWithValue(() async => const {}),
       ],
@@ -298,6 +321,11 @@ void main() {
       await palette(tester, 'terminal kubectl');
       expect(find.text('Terminal kubectl: lab'), findsOneWidget);
       expect(find.text(why), findsOneWidget);
+      expect(
+        find.ancestor(of: find.text(why), matching: find.byTooltip(why)),
+        findsOneWidget,
+        reason: 'bisa terpotong: utuh di tooltip',
+      );
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await pumpReal(tester, 25);
       expect(find.byKey(const Key('palette.search')), findsOneWidget);
@@ -333,6 +361,124 @@ void main() {
     await finish(tester);
   });
 
+  testWidgets('palet di Produksi: konfirmasi dulu, batal tidak membuka '
+      'apa-apa', (tester) async {
+    await start(tester, protection: 'production');
+    for (final yes in [false, true]) {
+      await palette(tester, 'terminal kubectl');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await pumpReal(tester, 25);
+      expect(shows('Ini cluster Produksi. Buka terminal kubectl?'), isTrue);
+      expect(dock.items, isEmpty);
+      expect(lab.contexts, isEmpty);
+      await tester.tap(yes ? confirm : find.text('Batal'));
+      await pumpReal(tester, 20);
+    }
+    await running(tester);
+    expect(dock.active!.danger, isTrue);
+    await finish(tester);
+  });
+
+  // --- Pilihan palet saat daftar cluster berubah -------------------------------
+
+  /// Baris yang disorot di palet; null bila tidak ada.
+  String? highlighted(WidgetTester tester) {
+    final rows = find.byWidgetPredicate(
+      (w) =>
+          w is Container &&
+          w.decoration is BoxDecoration &&
+          (w.decoration! as BoxDecoration).color == AppTheme.accentSoft,
+    );
+    final texts = find.descendant(
+      of: find.descendant(
+        of: find
+            .ancestor(
+              of: find.byKey(const Key('palette.search')),
+              matching: find.byType(CallbackShortcuts),
+            )
+            .first,
+        matching: rows,
+      ),
+      matching: find.byType(Text),
+    );
+    return texts.evaluate().isEmpty
+        ? null
+        : tester.widget<Text>(texts.first).data;
+  }
+
+  KubeContext other(String name) => KubeContext(
+    name: name,
+    cluster: tab.session.context.cluster,
+    user: tab.session.context.user,
+    sourcePath: tab.session.context.sourcePath,
+  );
+
+  testWidgets('palet: cluster yang datang belakangan tidak memindahkan '
+      'pilihan', (tester) async {
+    final late_ = Completer<KubeconfigLoad>();
+    await start(tester, prefs: {'kube.used': true}, load: () => late_.future);
+    await palette(tester, 'kube lab');
+    expect(highlighted(tester), 'Terminal kubectl: lab');
+
+    // Cukup banyak untuk mendorong barisnya keluar dari layar palet.
+    late_.complete(
+      KubeconfigLoad(
+        contexts: [for (var i = 0; i < 15; i++) other('lab-lain-$i')],
+      ),
+    );
+    await pumpReal(tester, 10);
+    expect(
+      find.text('Buka cluster: lab-lain-0'),
+      findsNothing,
+      reason: 'daftar digulir ke pilihannya',
+    );
+    expect(highlighted(tester), 'Terminal kubectl: lab');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await running(tester);
+    expect(dock.active!.title, 'Terminal lab/default');
+    await finish(tester);
+  });
+
+  testWidgets('palet: pilihan yang hilang tidak digantikan; Enter diam sampai '
+      'dipilih lagi', (tester) async {
+    var names = ['lab-a', 'lab-b', 'lab-c'];
+    await start(
+      tester,
+      prefs: {'kube.used': true},
+      load: () async =>
+          KubeconfigLoad(contexts: [for (final n in names) other(n)]),
+    );
+    await palette(tester, 'buka cluster lab');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await pumpReal(tester, 3);
+    expect(highlighted(tester), 'Buka cluster: lab-b');
+
+    Future<void> reload(List<String> next) async {
+      names = next;
+      await tester.runAsync(
+        () => providers(tester).read(kubeconfigProvider.notifier).reload(),
+      );
+      await pumpReal(tester, 3);
+    }
+
+    await reload(['lab-b', 'lab-c', 'lab-a']);
+    expect(highlighted(tester), 'Buka cluster: lab-b');
+    await reload(['lab-a', 'lab-c']);
+    expect(find.text('Buka cluster: lab-c'), findsOneWidget);
+    expect(highlighted(tester), isNull);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await pumpReal(tester, 25);
+    expect(find.byKey(const Key('palette.search')), findsOneWidget);
+    expect(find.byType(ClusterView), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await pumpReal(tester, 3);
+    expect(highlighted(tester), 'Buka cluster: lab-a');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpReal(tester, 20);
+    await finish(tester);
+  });
+
   testWidgets('kubectl tidak terpasang: terminal terbuka dengan keterangan', (
     tester,
   ) async {
@@ -362,7 +508,15 @@ void main() {
     await guaranteed(tester);
     await tester.tap(find.byKey(const Key('kube.kubectl.info')));
     await pumpReal(tester, 20);
-    for (final t in ['--kubeconfig', 'tmux', 'Buka terminal baru']) {
+    for (final t in [
+      '--kubeconfig',
+      'skrip',
+      'kprod',
+      'mengatur KUBECONFIG',
+      'saat perintah berikutnya dimulai',
+      'tmux',
+      'Buka terminal baru',
+    ]) {
       expect(shows(t), isTrue, reason: t);
     }
     await tester.tap(find.text('Tutup'));
@@ -464,6 +618,194 @@ void main() {
     expect(p.input, 'b');
     await finish(tester);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('Hanya-baca dipasang selagi terbuka: terkunci, keluaran tetap '
+      'tampil; dilepas: bisa diketik lagi', (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    await setLevel(tester, ProtectionLevel.readOnly);
+    await pumpReal(tester, 3);
+    expect(locked, findsOneWidget);
+    expect(shows('Cluster ini Hanya-baca'), isTrue);
+    item().shell!.terminal.textInput('a\r');
+    p.out('masih mengalir');
+    await pumpReal(tester, 5);
+    expect(p.input, isEmpty);
+    expect(p.dead, isFalse);
+    expect(item().shell!.terminal.buffer.getText(), contains('masih mengalir'));
+
+    await setLevel(tester, ProtectionLevel.careful);
+    await pumpReal(tester, 3);
+    expect(locked, findsNothing);
+    expect(p.input, isEmpty);
+    item().shell!.terminal.textInput('b');
+    expect(p.input, 'b');
+    await finish(tester);
+  });
+
+  testWidgets('menjadi Produksi selagi terbuka: ditandai merah, tetap bisa '
+      'dipakai', (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    expect(shows('PRODUKSI'), isFalse);
+    await setLevel(tester, ProtectionLevel.production);
+    await pumpReal(tester, 3);
+    expect(dock.active!.danger, isTrue);
+    final frame = find.byKey(const Key('kube.kubectl.frame'));
+    expect(tester.widget<Container>(frame).foregroundDecoration, isNotNull);
+    expect(
+      find.descendant(of: frame, matching: find.text('PRODUKSI')),
+      findsOneWidget,
+    );
+    expect(status(tester), '$promise lab/default');
+    expect(locked, findsNothing);
+    item().shell!.terminal.textInput('a');
+    expect(p.input, 'a');
+    await finish(tester);
+  });
+
+  testWidgets('balasan terminal dan laporan mouse: tidak melepas jaminan, dan '
+      'dibuang selagi terkunci', (tester) async {
+    await start(tester);
+    final p = await guaranteed(tester);
+    final terminal = item().shell!.terminal;
+    Future<void> send() async {
+      p.out('\x1b[6n');
+      await pumpReal(tester, 5);
+      for (final state in [
+        TerminalMouseButtonState.down,
+        TerminalMouseButtonState.up,
+      ]) {
+        terminal.mouseInput(
+          TerminalMouseButton.left,
+          state,
+          const CellOffset(2, 1),
+        );
+      }
+      await pumpReal(tester, 3);
+    }
+
+    p.out('\x1b[?1000h\x1b[?1006h');
+    await pumpReal(tester, 5);
+    await send();
+    expect(
+      p.input,
+      matches(RegExp(r'^\x1b\[\d+;\d+R\x1b\[<0;.*M\x1b\[<0;.*m$')),
+    );
+    expect(item().guaranteed, isTrue);
+
+    final before = p.input;
+    await setReadOnly(tester, true);
+    await send();
+    expect(p.input, before);
+    expect(item().guaranteed, isTrue);
+    await setReadOnly(tester, false);
+    await pumpReal(tester, 5);
+    expect(p.input, before, reason: 'tidak dikirim belakangan');
+    await finish(tester);
+  });
+
+  // --- Pita di dock yang rendah ------------------------------------------------
+
+  for (final (width, height) in [(1280.0, 800.0), (800.0, 520.0)]) {
+    for (final noKubectl in [false, true]) {
+      testWidgets('dock rendah ${width.toInt()}x${height.toInt()}'
+          '${noKubectl ? ', kubectl tidak ada' : ''}: satu pita, terminal '
+          'tetap terlihat', (tester) async {
+        final ns = 'tim-pembayaran-${'x' * 48}';
+        if (noKubectl) lab.kubectl.deleteSync();
+        await start(
+          tester,
+          protection: 'production',
+          width: width,
+          height: height,
+          namespace: ns,
+          name:
+              'arn:aws:eks:ap-southeast-1:123456789012:cluster/'
+              'bayar-utama',
+        );
+        await tester.tap(button);
+        await pumpReal(tester, 20);
+        await tester.tap(confirm);
+        final p = await running(tester);
+        p.prompt();
+        await pumpReal(tester, 5);
+
+        final bad = <String>[];
+        Future<void> check(
+          String what,
+          Finder? band, {
+          int others = 0,
+          String? says,
+        }) async {
+          for (final h in [160.0, 240.0]) {
+            dock.height = h;
+            await pumpReal(tester, 3);
+            final at = '$what di $h';
+            if (tester.takeException() case final e?) {
+              bad.add('$at: ${'$e'.split('\n').first}');
+            }
+            final size = tester.getSize(find.byType(SessionView)).height;
+            if (size < 44) bad.add('$at: tinggi terminal $size');
+            final all = [
+              stale,
+              locked,
+              changed,
+              missing,
+              ended,
+            ].where((f) => f.evaluate().isNotEmpty);
+            if (all.length != (band == null ? 0 : 1) ||
+                (band != null && band.evaluate().isEmpty)) {
+              bad.add('$at: ${all.length} pita');
+            }
+            final more = find.byKey(const Key('kube.band.more'));
+            if (more.evaluate().isEmpty
+                ? others != 0
+                : tester.widget<Text>(more).data != '+$others lagi') {
+              bad.add('$at: alasan lain tidak terlihat');
+            }
+            if (says != null && find.byTooltip(says).evaluate().isEmpty) {
+              bad.add('$at: alasan utuh tidak ada');
+            }
+          }
+        }
+
+        const readOnly =
+            'Mode hanya-baca global aktif: terminal kubectl dinonaktifkan.';
+        final extra = noKubectl ? 1 : 0;
+        await check('biasa', noKubectl ? missing : null);
+        await setReadOnly(tester, true);
+        await check('terkunci', locked, others: extra, says: readOnly);
+        await setReadOnly(tester, false);
+        p.report('changed');
+        await pumpReal(tester, 5);
+        await check('berubah', changed, others: extra);
+        await setReadOnly(tester, true);
+        await check(
+          'terkunci dan berubah',
+          locked,
+          others: 1 + extra,
+          says: readOnly,
+        );
+        expect(status(tester), startsWith('Tidak dijamin lagi'));
+        expect(dock.active!.title, startsWith('Tidak dijamin'));
+        if (others(tester) case final text?) {
+          expect(text, contains('bisa mengarah ke cluster lain'));
+          if (noKubectl) expect(text, contains('tidak ditemukan di PATH'));
+        }
+        await setReadOnly(tester, false);
+        final why = 'Alasan yang sangat panjang sekali. ' * 12;
+        (lab.contexts.single.expired as ValueNotifier<String?>).value = why;
+        await pumpReal(tester, 3);
+        await check('konfigurasi lama', stale, others: extra, says: why);
+        p.exit(0);
+        await pumpReal(tester, 10);
+        await check('berakhir', ended);
+        expect(bad, isEmpty, reason: bad.join('\n'));
+        await finish(tester);
+      });
+    }
+  }
 
   testWidgets('server tab berganti: konfigurasi lama, terkunci selamanya, dan '
       'bisa dibuka lagi', (tester) async {

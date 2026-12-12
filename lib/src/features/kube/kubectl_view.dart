@@ -1,6 +1,7 @@
 // Tampilan satu terminal kubectl. Judul, keadaan, dan alasannya selalu dari
 // data app sendiri, tidak pernah dari isi terminal.
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
@@ -61,8 +62,6 @@ class _KubectlViewState extends State<KubectlView> {
     return ListenableBuilder(
       listenable: Listenable.merge([_item, _item.launcher]),
       builder: (context, _) {
-        final open = _item.phase == KubectlPhase.open;
-        final lock = open ? _item.lockReason : null;
         final shell = _item.shell;
         return Container(
           key: const Key('kube.kubectl.frame'),
@@ -75,68 +74,110 @@ class _KubectlViewState extends State<KubectlView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _bar(),
-              if (open && _item.stale)
-                DockBand(
-                  key: const Key('kube.kubectl.stale'),
-                  maxLines: 5,
-                  icon: Icons.history_rounded,
-                  color: AppTheme.warning,
-                  title: 'Konfigurasi lama, masukan dikunci',
-                  text: lock ?? '',
-                  action: _openNew('Terminal baru'),
-                )
-              else ...[
-                if (lock != null)
-                  DockBand(
-                    key: const Key('kube.kubectl.locked'),
-                    icon: Icons.lock_outline_rounded,
-                    color: AppTheme.warning,
-                    title: 'Masukan dikunci',
-                    text: lock,
-                  ),
-                if (open && _item.state == ShellState.changed)
-                  DockBand(
-                    key: const Key('kube.kubectl.changed'),
-                    icon: Icons.gpp_maybe_outlined,
-                    color: AppTheme.danger,
-                    title: 'kubectl di sini bisa mengarah ke cluster lain',
-                    text:
-                        'Kubeconfig, konteks, atau perintah kubectl di '
-                        'terminal ini berubah.',
-                    action: _openNew('Terminal baru'),
-                  ),
-              ],
-              if (open && !_item.stale && _item.kubectlMissing)
-                DockBand(
-                  key: const Key('kube.kubectl.missing'),
-                  icon: Icons.info_outline_rounded,
-                  color: AppTheme.textMuted,
-                  title: 'kubectl tidak ditemukan di PATH Anda',
-                  text:
-                      'Terminal tetap bisa dipakai. Pasang kubectl, lalu buka '
-                      'terminal baru.',
-                  action: KubeActionButton(
-                    key: const Key('kube.kubectl.missing.close'),
-                    icon: Icons.close_rounded,
-                    label: 'Tutup',
-                    tooltip: 'Tutup keterangan ini',
-                    onTap: _item.dismissMissing,
-                  ),
-                ),
               Expanded(
-                child: shell == null
-                    ? Focus(focusNode: _item.focusNode, child: _preparing())
-                    : SessionView(
-                        key: ObjectKey(shell),
-                        shell.terminal,
-                        focusNode: _item.focusNode,
-                      ),
+                child: LayoutBuilder(
+                  builder: (context, c) {
+                    final room = math.max(0.0, c.maxHeight - _minTerminal);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ?_topBand(room),
+                        Expanded(
+                          key: const ValueKey('terminal'),
+                          child: shell == null
+                              ? Focus(
+                                  focusNode: _item.focusNode,
+                                  child: _preparing(),
+                                )
+                              : SessionView(
+                                  key: ObjectKey(shell),
+                                  shell.terminal,
+                                  focusNode: _item.focusNode,
+                                ),
+                        ),
+                        if (_item.phase == KubectlPhase.ended) _ended(room),
+                      ],
+                    );
+                  },
+                ),
               ),
-              if (_item.phase == KubectlPhase.ended) _ended(),
             ],
           ),
         );
       },
+    );
+  }
+
+  /// Tinggi yang selalu disisakan untuk terminalnya, juga di dock terendah.
+  static const _minTerminal = 48.0;
+
+  /// Hanya satu pita, yang paling penting; keterangan lainnya di "+1 lagi".
+  /// Pita bertumpuk menutupi keluaran di dock yang rendah.
+  Widget? _topBand(double room) {
+    if (_item.phase != KubectlPhase.open) return null;
+    final stale = _item.stale;
+    final lock = _item.lockReason;
+    final bands = [
+      if (stale)
+        (
+          key: 'stale',
+          icon: Icons.history_rounded,
+          color: AppTheme.warning,
+          title: 'Konfigurasi lama, masukan dikunci',
+          text: lock ?? '',
+          action: _openNew('Terminal baru'),
+        )
+      else if (lock != null)
+        (
+          key: 'locked',
+          icon: Icons.lock_outline_rounded,
+          color: AppTheme.warning,
+          title: 'Masukan dikunci',
+          text: lock,
+          action: null,
+        ),
+      // Konfigurasi lama selalu juga berarti tidak dijamin lagi.
+      if (!stale && _item.state == ShellState.changed)
+        (
+          key: 'changed',
+          icon: Icons.gpp_maybe_outlined,
+          color: AppTheme.danger,
+          title: 'kubectl di sini bisa mengarah ke cluster lain',
+          text:
+              'Kubeconfig, konteks, atau perintah kubectl di terminal ini '
+              'berubah.',
+          action: _openNew('Terminal baru'),
+        ),
+      if (_item.kubectlMissing)
+        (
+          key: 'missing',
+          icon: Icons.info_outline_rounded,
+          color: AppTheme.textMuted,
+          title: 'kubectl tidak ditemukan di PATH Anda',
+          text:
+              'Terminal tetap bisa dipakai. Pasang kubectl, lalu buka '
+              'terminal baru.',
+          action: KubeActionButton(
+            key: const Key('kube.kubectl.missing.close'),
+            icon: Icons.close_rounded,
+            label: 'Tutup',
+            tooltip: 'Tutup keterangan ini',
+            onTap: _item.dismissMissing,
+          ),
+        ),
+    ];
+    if (bands.isEmpty) return null;
+    final b = bands.first;
+    return DockBand(
+      key: Key('kube.kubectl.${b.key}'),
+      maxLines: 5,
+      maxHeight: room,
+      icon: b.icon,
+      color: b.color,
+      title: b.title,
+      text: b.text,
+      others: [for (final o in bands.skip(1)) '${o.title}. ${o.text}'],
+      action: b.action,
     );
   }
 
@@ -277,11 +318,12 @@ class _KubectlViewState extends State<KubectlView> {
     );
   }
 
-  Widget _ended() {
+  Widget _ended(double room) {
     final failure = _item.failure;
     return DockBand(
       key: const Key('kube.kubectl.ended'),
       maxLines: 5,
+      maxHeight: room,
       top: true,
       icon: failure == null
           ? Icons.stop_circle_outlined
@@ -314,6 +356,11 @@ class _KubectlViewState extends State<KubectlView> {
                     'prompt ini memakai cluster dan namespace itu.',
                 'Perintah dengan --context atau --kubeconfig tetap menuju '
                     'yang ditulis di sana.',
+                'Perintah kubectl di PATH yang ternyata skrip, alias Anda '
+                    'sendiri seperti kprod, dan skrip yang mengatur '
+                    'KUBECONFIG menuju yang tertulis di dalamnya.',
+                'Kubeconfig atau login yang berubah selagi prompt terbuka '
+                    'baru ketahuan saat perintah berikutnya dimulai.',
                 'Di dalam shell lain, tmux, atau ssh tidak ada jaminan.',
                 'Setelah jaminannya hilang, terminal ini tidak mendapatkannya '
                     'lagi. Buka terminal baru.',
