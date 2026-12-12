@@ -16,6 +16,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/log_search.dart';
 import '../../kube/log_session.dart';
 import '../../theme/app_theme.dart';
 import 'log_dock_item.dart';
@@ -34,11 +35,11 @@ Color _makeColor(int index, Palette p) {
   final light = p.isDark
       ? 0.64 + (index % 4) * 0.04
       : 0.42 - (index % 4) * 0.04;
-  return readableColor(
-    HSLColor.fromAHSL(1, hue, sat, light).toColor(),
-    [p.bg, p.surface, p.accentSoft],
-    p,
-  );
+  return readableColor(HSLColor.fromAHSL(1, hue, sat, light).toColor(), [
+    p.bg,
+    p.surface,
+    p.accentSoft,
+  ], p);
 }
 
 /// [color], digelapkan (tema terang) atau diterangkan (gelap) seperlunya
@@ -85,9 +86,9 @@ const _strut = StrutStyle(
   forceStrutHeight: true,
 );
 
-TextStyle _bodyStyle(LogLine l, Palette p) => _mono(
-  l.isMarker ? p.textMuted : p.textPrimary,
-).copyWith(fontStyle: l.isMarker ? FontStyle.italic : null);
+TextStyle _bodyStyle(LogLine l, Palette p) =>
+    _mono(l.isMarker ? p.textMuted : p.textPrimary)
+        .copyWith(fontStyle: l.isMarker ? FontStyle.italic : null);
 
 /// Ukuran satu huruf dan satu baris.
 class _Metrics {
@@ -104,6 +105,14 @@ class _Metrics {
   late final double char;
   late final double row;
 }
+
+/// (latar, teks) potongan yang cocok dengan pencarian.
+(Color, Color) logMatchColors(Palette p, {required bool current}) => current
+    ? (p.warning, const Color(0xFF000000))
+    : (p.warning.withValues(alpha: 0.28), p.textPrimary);
+
+/// Tanda cari satu baris; [ranges] null = seluruh barisnya.
+typedef _Mark = ({bool current, List<(int, int)>? ranges});
 
 /// Tata letak yang sama untuk semua baris; berubah → semua dibangun ulang.
 @immutable
@@ -192,7 +201,7 @@ class LogListState extends State<LogList> {
 
   final _v = _Controller();
   final _h = ScrollController(keepScrollOffset: false);
-  late final _changes = Listenable.merge([_item, _item.visible]);
+  late final _changes = Listenable.merge([_item, _item.visible, _item.found]);
   static const _center = ValueKey('kube.log.center');
 
   _Metrics? _metrics;
@@ -225,7 +234,12 @@ class LogListState extends State<LogList> {
 
   /// Baris yang sudah dibangun untuk [_rowsFor]; instans yang sama dipakai
   /// ulang, jadi baris lama tidak dibangun lagi tiap baris baru datang.
-  final _rows = <int, (bool selected, Widget row)>{};
+  final _rows = <int, (bool selected, bool hit, bool current, Widget row)>{};
+
+  /// Letak kecocokan [_rangesOf] per baris; dihitung hanya untuk baris yang
+  /// dibangun.
+  final _ranges = <int, List<(int, int)>?>{};
+  LogSearch? _rangesOf;
   _Layout? _rowsFor;
 
   int _rowsPerView = 1;
@@ -260,7 +274,11 @@ class LogListState extends State<LogList> {
       final rows = _visible();
       final at = rows.where((r) => r.top >= 0).firstOrNull ?? rows.firstOrNull;
       if (at != null) {
-        _item.target = (seq: _laid!.lines[at.index].seq, top: at.top);
+        _item.target = (
+          seq: _laid!.lines[at.index].seq,
+          top: at.top,
+          match: false,
+        );
       }
     }
     super.deactivate();
@@ -281,6 +299,7 @@ class LogListState extends State<LogList> {
         // Menghentikan guliran yang masih meluncur juga.
         _v.jumpTo(_placing ? _v.offset : 0);
         _jumping = false;
+        _revealColumn();
       }
     }
     setState(() {});
@@ -288,6 +307,44 @@ class LogListState extends State<LogList> {
 
   void _onHorizontal() {
     if (_columnOffset() != _offset) setState(() {});
+  }
+
+  /// Baris tidak dibungkus: gulir mendatar sampai kecocokannya terlihat.
+  void _revealColumn() {
+    final t = _item.target, l = _rowsFor;
+    if (!_placing || t == null || !t.match || l == null) return;
+    if (l.wrap || !_h.hasClients) return;
+    final at = _item.indexOfSeq(t.seq);
+    final range = at < 0 ? null : _rangesFor(_item.lines[at])?.firstOrNull;
+    final (from, to) = range ?? (0, 0);
+    // Langsung dari gulirannya: [_offset] baru diperbarui saat digambar.
+    final now = _columnOffset();
+    if (from >= now && to <= now + l.columns) return;
+    final column = math.max(0, from - l.columns ~/ 4);
+    _h.jumpTo((column * l.char).clamp(0.0, _h.position.maxScrollExtent));
+  }
+
+  List<(int, int)>? _rangesFor(LogLine l) {
+    final s = _item.search;
+    if (s == null) return const [];
+    if (!identical(s, _rangesOf) || _ranges.length > 1000) {
+      _rangesOf = s;
+      _ranges.clear();
+      _rows.clear();
+    }
+    return _ranges.putIfAbsent(l.seq, () {
+      final r = s.ranges(l.text);
+      // Cocok tanpa huruf (mis. `x*`): tidak ada potongan untuk ditunjuk.
+      return r == null || r.isEmpty ? null : r;
+    });
+  }
+
+  /// `seq` baris pertama dan terakhir yang terlihat.
+  (int, int)? get visibleSeqs {
+    final rows = _visible();
+    if (rows.isEmpty) return null;
+    final lines = _laid!.lines;
+    return (lines[rows.first.index].seq, lines[rows.last.index].seq);
   }
 
   int _columnOffset() {
@@ -354,20 +411,25 @@ class LogListState extends State<LogList> {
       final b = _built;
       if (!mounted || b == null || !_v.hasClients) return;
       final rows = <_LaidRow>[];
-      void read(_SliverRef ref, _LaidRow Function(int i, double at, double h) of) {
+      void read(
+        _SliverRef ref,
+        _LaidRow Function(int i, double at, double h) of,
+      ) {
         final s = ref.sliver;
         if (s == null || !s.attached) return;
         for (var c = s.firstChild; c != null; c = s.childAfter(c)) {
           final d = c.parentData! as SliverMultiBoxAdaptorParentData;
-          if (!d.keptAlive) rows.add(of(d.index!, d.layoutOffset!, c.size.height));
+          if (!d.keptAlive) {
+            rows.add(of(d.index!, d.layoutOffset!, c.size.height));
+          }
         }
       }
 
-      read(_older, (i, at, h) => (
-        index: b.split - 1 - i,
-        top: -b.gap - at - h,
-        bottom: -b.gap - at,
-      ));
+      read(
+        _older,
+        (i, at, h) =>
+            (index: b.split - 1 - i, top: -b.gap - at - h, bottom: -b.gap - at),
+      );
       read(_newer, (i, at, h) => (index: b.split + i, top: at, bottom: at + h));
       rows.sort((a, b) => a.index.compareTo(b.index));
       _laid = _Laid(b.lines, b.split, b.gap, b.height, rows);
@@ -445,6 +507,28 @@ class LogListState extends State<LogList> {
     return k;
   }
 
+  /// Letak atas baris [l] supaya kecocokannya terlihat: tetap di tempatnya
+  /// bila sudah, juga di dalam baris terbungkus yang lebih tinggi dari layar.
+  double _matchTop(LogLine l, {required bool relaid}) {
+    var inner = 0.0;
+    final range = _rangesFor(l)?.firstOrNull;
+    if (_item.settings.wrap && range != null) {
+      final p = _painter(l)..layout(maxWidth: _textWidth);
+      inner = p.getOffsetForCaret(TextPosition(offset: range.$1), Rect.zero).dy;
+      p.dispose();
+    }
+    // Di atas tombol "Ke terbaru".
+    final lowest = _height - _Latest.reach - _metrics!.row;
+    if (!relaid) {
+      for (final r in _visible()) {
+        if (_laid!.lines[r.index].seq != l.seq) continue;
+        final y = r.top + inner;
+        if (y >= 0 && y <= lowest) return r.top;
+      }
+    }
+    return math.min(_height * 0.3, math.max(0, lowest)) - inner;
+  }
+
   /// Banyak baris sampai titik nol. [relaid]: ukuran atau tata letaknya
   /// berubah sejak frame terakhir.
   int _split(List<LogLine> lines, {required bool relaid}) {
@@ -460,7 +544,13 @@ class LogListState extends State<LogList> {
       final at = _item.indexOfSeq(target.seq);
       return at < 0
           ? _place(lines, lines.length - 1, 0)
-          : _place(lines, at, target.top ?? _height * 0.3);
+          : _place(
+              lines,
+              at,
+              target.match
+                  ? _matchTop(lines[at], relaid: relaid)
+                  : target.top ?? _height * 0.3,
+            );
     }
     final next = _item.indexOfSeq(_item.anchor + 1);
     final split = next < 0 ? lines.length : next;
@@ -522,8 +612,13 @@ class LogListState extends State<LogList> {
 
   Widget _row(LogLine l, _Layout layout) {
     final selected = _item.isSelected(l);
+    final hit = _item.search?.contains(l.seq) ?? false;
+    final current = hit && _item.currentMatch == l.seq;
+    final ranges = hit ? _rangesFor(l) : null; // bisa mengosongkan _rows
     final old = _rows[l.seq];
-    if (old != null && old.$1 == selected) return old.$2;
+    if (old != null && (old.$1, old.$2, old.$3) == (selected, hit, current)) {
+      return old.$4;
+    }
     final row = LogRow._(
       key: ValueKey(l.seq),
       line: l,
@@ -532,10 +627,11 @@ class LogListState extends State<LogList> {
           : shortenMiddle(l.source.pod, layout.label),
       clock: layout.clock == 0 ? null : _item.clockOf(l),
       selected: selected,
+      mark: hit ? (current: current, ranges: ranges) : null,
       layout: layout,
       onTap: _tap,
     );
-    _rows[l.seq] = (selected, row);
+    _rows[l.seq] = (selected, hit, current, row);
     return row;
   }
 
@@ -611,6 +707,11 @@ class LogListState extends State<LogList> {
       _rows.clear();
       _heights.clear();
     }
+    if (!identical(_item.search, _rangesOf)) {
+      _rangesOf = _item.search;
+      _ranges.clear();
+      _rows.clear();
+    }
     _height = height;
     _textWidth = textWidth;
     _rowsPerView = math.max(1, (height / m.row).ceil());
@@ -639,7 +740,10 @@ class LogListState extends State<LogList> {
           (i) => _row(lines[split + i], layout),
           (at) => at - split,
         ),
-        SliverToBoxAdapter(key: _center, child: SizedBox(height: gap)),
+        SliverToBoxAdapter(
+          key: _center,
+          child: SizedBox(height: gap),
+        ),
         _sliver(
           _older,
           split,
@@ -673,9 +777,8 @@ class LogListState extends State<LogList> {
                     axis: Axis.vertical,
                     visible: gap == 0,
                     child: ScrollConfiguration(
-                      behavior: ScrollConfiguration.of(
-                        context,
-                      ).copyWith(scrollbars: false),
+                      behavior: ScrollConfiguration.of(context)
+                          .copyWith(scrollbars: false),
                       child: NotificationListener<ScrollNotification>(
                         onNotification: _onScroll,
                         child: list,
@@ -693,8 +796,11 @@ class LogListState extends State<LogList> {
             bottom: 10 + bar,
             child: ValueListenableBuilder(
               valueListenable: _below,
-              builder: (_, below, _) =>
-                  _Latest(count: below, onTap: _item.follow),
+              builder: (_, below, _) => _Latest(
+                count: below,
+                compact: height < 120,
+                onTap: _item.follow,
+              ),
             ),
           ),
       ],
@@ -845,6 +951,7 @@ class LogRow extends StatelessWidget {
     required this.label,
     required this.clock,
     required this.selected,
+    required this._mark,
     required this._layout,
     required this.onTap,
   });
@@ -853,6 +960,7 @@ class LogRow extends StatelessWidget {
   final String label;
   final String? clock;
   final bool selected;
+  final _Mark? _mark;
   final _Layout _layout;
   final void Function(LogLine) onTap;
 
@@ -873,14 +981,41 @@ class LogRow extends StatelessWidget {
       _gap +
       _right;
 
+  static bool _low(String s, int i) =>
+      i > 0 && i < s.length && (s.codeUnitAt(i) & 0xFC00) == 0xDC00;
+
+  /// [s] dari huruf ke-[from] sampai [to], dengan kecocokan cari disorot.
+  InlineSpan _spans(String s, int from, int to, TextStyle style) {
+    final mark = _mark;
+    if (mark == null) {
+      return TextSpan(text: s.substring(from, to), style: style);
+    }
+    final (bg, fg) = logMatchColors(_layout.palette, current: mark.current);
+    final lit = TextStyle(backgroundColor: bg, color: fg);
+    final out = <TextSpan>[];
+    var at = from;
+    for (var (a, b) in mark.ranges ?? [(0, s.length)]) {
+      if (_low(s, a)) a--;
+      if (_low(s, b)) b++;
+      if (b <= at) continue;
+      if (a >= to) break;
+      a = math.max(a, at);
+      b = math.min(b, to);
+      if (a > at) out.add(TextSpan(text: s.substring(at, a)));
+      out.add(TextSpan(text: s.substring(a, b), style: lit));
+      at = b;
+    }
+    if (at < to) out.add(TextSpan(text: s.substring(at, to)));
+    return TextSpan(style: style, children: out);
+  }
+
   /// Potongan teks yang terlihat, tanpa membelah pasangan surrogate.
-  String _slice(String s) {
+  (int, int) _slice(String s) {
     var from = math.min(_layout.offset, s.length);
     var to = math.min(from + _layout.columns + 1, s.length);
-    bool low(int i) => i > 0 && i < s.length && (s.codeUnitAt(i) & 0xFC00) == 0xDC00;
-    if (low(from)) from++;
-    if (low(to)) to--;
-    return from == 0 && to == s.length ? s : s.substring(from, math.max(from, to));
+    if (_low(s, from)) from++;
+    if (_low(s, to)) to--;
+    return (from, math.max(from, to));
   }
 
   @override
@@ -902,6 +1037,7 @@ class LogRow extends StatelessWidget {
     );
     final text = LogDockItem.textOf(line);
     final body = _bodyStyle(line, p);
+    final (from, to) = l.wrap ? (0, text.length) : _slice(text);
     final row = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -913,15 +1049,21 @@ class LogRow extends StatelessWidget {
           ),
           const SizedBox(width: _gap),
         ],
-        SizedBox(
-          width: l.label * l.char + 1,
-          child: one(label, _mono(color)),
-        ),
+        SizedBox(width: l.label * l.char + 1, child: one(label, _mono(color))),
         const SizedBox(width: _gap),
         Expanded(
           child: l.wrap
-              ? Text(text, strutStyle: _strut, style: body)
-              : one(_slice(text), body),
+              ? Text.rich(
+                  _spans(text, 0, text.length, body),
+                  strutStyle: _strut,
+                )
+              : Text.rich(
+                  _spans(text, from, to, body),
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.clip,
+                  strutStyle: _strut,
+                ),
         ),
         const SizedBox(width: _right),
       ],
@@ -936,7 +1078,9 @@ class LogRow extends StatelessWidget {
         ),
         decoration: BoxDecoration(
           color: selected ? p.accentSoft : null,
-          border: Border(left: BorderSide(color: color, width: _barWidth)),
+          border: Border(
+            left: BorderSide(color: color, width: _barWidth),
+          ),
         ),
         child: row,
       ),
@@ -945,13 +1089,30 @@ class LogRow extends StatelessWidget {
 }
 
 class _Latest extends StatelessWidget {
-  const _Latest({required this.count, required this.onTap});
+  const _Latest({
+    required this.count,
+    required this.compact,
+    required this.onTap,
+  });
+
+  /// Tinggi daftar di dasar yang ditempati tombol ini.
+  static const reach = 40.0;
 
   final int count;
+
+  /// Daftarnya pendek: ikon saja.
+  final bool compact;
   final VoidCallback onTap;
 
+  String get _label => count == 0
+      ? 'Ke terbaru'
+      : 'Ke terbaru · ${logCount(count)} baris di bawah layar';
+
   @override
-  Widget build(BuildContext context) => Material(
+  Widget build(BuildContext context) =>
+      compact ? Tooltip(message: _label, child: _button()) : _button();
+
+  Widget _button() => Material(
     key: const Key('kube.log.latest'),
     color: AppTheme.surfaceHigh,
     elevation: 3,
@@ -964,20 +1125,28 @@ class _Latest extends StatelessWidget {
       borderRadius: BorderRadius.circular(AppTheme.rPill),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(9, 5, 12, 5),
+        padding: compact
+            ? const EdgeInsets.all(6)
+            : const EdgeInsets.fromLTRB(9, 5, 12, 5),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.arrow_downward_rounded, size: 13, color: AppTheme.accent),
-            const SizedBox(width: 5),
-            Text(
-              count == 0 ? 'Ke terbaru' : 'Ke terbaru · ${logCount(count)} baris di bawah layar',
-              style: TextStyle(
-                color: AppTheme.textPrimary,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
+            Icon(
+              Icons.arrow_downward_rounded,
+              size: 13,
+              color: AppTheme.accent,
             ),
+            if (!compact) ...[
+              const SizedBox(width: 5),
+              Text(
+                _label,
+                style: TextStyle(
+                  color: AppTheme.textPrimary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -986,7 +1155,5 @@ class _Latest extends StatelessWidget {
 }
 
 /// 12345 → `12.345`.
-String logCount(int n) => n.toString().replaceAllMapped(
-  RegExp(r'\B(?=(\d{3})+$)'),
-  (_) => '.',
-);
+String logCount(int n) =>
+    n.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => '.');

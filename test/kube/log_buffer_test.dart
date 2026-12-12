@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/log_buffer.dart';
 import 'package:nexus_term/src/kube/log_filter.dart';
+import 'package:nexus_term/src/kube/log_search.dart';
 import 'package:nexus_term/src/kube/log_lines.dart';
 
 LogSource src(String pod, [int color = 0]) =>
@@ -218,6 +219,78 @@ void main() {
       }
     });
 
+    test('letak kecocokan sama dengan RegExp Dart pada ekspresi acak', () {
+      final r = Random(19);
+      const atoms = [
+        'a', 'b', '.', r'\d', r'\w', r'\s', '[ab]', '[^a]', '[a-c1]', r'\b',
+        r'\B', '^', r'$', '(a|ab)', '(ab|a)', '(?:ab)', 'A', r'\.', '(a|)',
+        '(|b)', '1', ' ', 'é', r'[^\w]',
+      ];
+      const reps = ['', '', '', '*', '+', '?', '{2}', '{1,2}', '*?', '+?', '??'];
+      String expr(int depth) {
+        final b = StringBuffer();
+        for (var i = 0; i <= r.nextInt(4); i++) {
+          if (depth < 2 && r.nextInt(4) == 0) {
+            b.write('(${expr(depth + 1)}|${expr(depth + 1)})');
+            b.write(reps[r.nextInt(reps.length)]);
+            continue;
+          }
+          final at = atoms[r.nextInt(atoms.length)];
+          b.write(at);
+          if (!const [r'\b', r'\B', '^', r'$'].contains(at)) {
+            b.write(reps[r.nextInt(reps.length)]);
+          }
+        }
+        return b.toString();
+      }
+
+      const chars = 'aabbAB1 .é';
+      var exact = 0, found = 0;
+      for (var i = 0; i < 6000; i++) {
+        final regex = i % 4 != 0;
+        final e = regex
+            ? expr(0)
+            : [for (var k = 0; k <= r.nextInt(3); k++) chars[r.nextInt(10)]]
+                  .join();
+        final ours = LogFilter(e, regex: regex);
+        final theirs = RegExp(
+          regex ? e : RegExp.escape(e),
+          caseSensitive: false,
+        );
+        for (var j = 0; j < 8; j++) {
+          final s = [
+            for (var k = r.nextInt(14); k > 0; k--) chars[r.nextInt(10)],
+          ].join();
+          final got = ours.ranges(s);
+          if (got == null) continue; // letaknya tidak bisa dipastikan
+          exact++;
+          final want = [
+            for (final m in theirs.allMatches(s))
+              if (m.end > m.start) (m.start, m.end),
+          ];
+          found += want.length;
+          expect(got, want, reason: '/$e/ pada "$s"');
+        }
+      }
+      expect(exact, greaterThan(30000));
+      expect(found, greaterThan(20000));
+    });
+
+    test('letak kecocokan: pekerjaannya terbatas, terlalu berat = null', () {
+      // Tiap kecocokan harus melihat sampai akhir baris: kuadratik.
+      final line = 'a' * 16000;
+      final sw = Stopwatch()..start();
+      expect(LogFilter('a.*z|a', regex: true).ranges(line), isNull);
+      expect(LogFilter('(a|b).{500}q', regex: true).ranges(line), isNull);
+      expect(LogFilter('(', regex: true).ranges(line), isNull);
+      expect(LogFilter('(a*)*b', regex: true).ranges('ab'), isNull);
+      // Pengaman longgar saja; tanpa batas ini bermenit-menit.
+      expect(sw.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(LogFilter('jarum').ranges('${'x' * 15000} Jarum'), [
+        (15001, 15006),
+      ]);
+    });
+
     test('dihentikan dan dilanjutkan di mana pun: hasilnya sama', () {
       final r = Random(5);
       const exprs = [
@@ -264,6 +337,59 @@ void main() {
         expect(f.error, isNotNull, reason: e);
         expect(f.matches('a'), isTrue, reason: 'salah = tidak menyaring');
       }
+    });
+  });
+
+  group('LogSearch', () {
+    List<int> hits(LogSearch s) => [for (var i = 0; i < s.count; i++) s.seqAt(i)];
+
+    test('mencari di baris yang tampil, bertahap, mengikuti pembuangan', () {
+      final buf = LogBuffer(maxLines: 6)
+        ..addAll([for (var i = 0; i < 6; i++) line(i.isEven ? 'ada' : 'lain')])
+        ..add(LogLine.marker(a, 'ada penanda'));
+      final s = LogSearch('ADA')..update(buf.view(), buf.epoch);
+      expect(hits(s), [2, 4]); // 0 terbuang; penanda bukan isi log
+      expect(s.scanning, isFalse);
+      final before = s.scanned;
+      buf.add(line('ada lagi'));
+      s.update(buf.view(), buf.epoch);
+      expect(s.scanned, before + 1);
+      expect(hits(s), [2, 4, 7]);
+      expect(s.contains(4), isTrue);
+      expect(s.contains(5), isFalse);
+      // Saringan berganti: hanya yang tampil.
+      s.update(buf.view(filter: 'lagi'), buf.epoch);
+      expect(hits(s), [7]);
+      s.update(buf.view(), buf.epoch);
+      expect(hits(s), [2, 4, 7]);
+      buf.removeSource(a);
+      s.update(buf.view(), buf.epoch);
+      expect(s.count, 0);
+    });
+
+    test('anggaran habis: sebagian, dilanjutkan, hasil akhirnya benar', () {
+      final buf = LogBuffer()
+        ..addAll([
+          for (var i = 0; i < 20; i++)
+            line('${'abcd' * 900}${i % 3 == 0 ? 'a${'b' * 200}q' : ''}'),
+        ]);
+      final s = LogSearch('[ac].{200}q', regex: true, budget: Duration.zero)
+        ..update(buf.view(), buf.epoch);
+      expect(s.scanning, isTrue);
+      expect(s.count, 0);
+      var rounds = 0;
+      while (s.scanning) {
+        s.update(buf.view(), buf.epoch);
+        expect(++rounds, lessThan(200000));
+      }
+      expect(hits(s), [for (var i = 0; i < 20; i += 3) i]);
+    });
+
+    test('ekspresi salah: galat, tidak ada yang cocok', () {
+      final buf = LogBuffer()..add(line('x'));
+      final s = LogSearch('(', regex: true)..update(buf.view(), buf.epoch);
+      expect(s.error, isNotNull);
+      expect((s.count, s.scanning), (0, false));
     });
   });
 

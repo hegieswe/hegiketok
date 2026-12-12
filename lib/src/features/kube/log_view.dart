@@ -2,7 +2,9 @@
 // dan baris keterangan. Tiap bagian mendengarkan hanya yang dipakainya; baris
 // baru tidak menggambar ulang bilah alat atau tab cluster.
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -13,9 +15,13 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'log_dock_item.dart';
 import 'log_list.dart';
+import 'log_search_bar.dart';
 import 'log_sources_panel.dart';
 import 'protection_banner.dart' show KubeInlineButton;
 import 'resource_summary.dart' show kubeToast;
+
+/// Tinggi daftar yang selalu tersisa.
+const _minList = 40.0;
 
 class LogView extends StatefulWidget {
   const LogView({super.key, required this.item});
@@ -34,9 +40,7 @@ class _LogViewState extends State<LogView> {
   @override
   void initState() {
     super.initState();
-    _item
-      ..refresh()
-      ..log.addListener(_item.refresh);
+    _item.show();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _item.focusNode.requestFocus();
     });
@@ -44,7 +48,7 @@ class _LogViewState extends State<LogView> {
 
   @override
   void dispose() {
-    _item.log.removeListener(_item.refresh);
+    _item.hide();
     super.dispose();
   }
 
@@ -73,14 +77,43 @@ class _LogViewState extends State<LogView> {
     );
   }
 
+  void _openSearch() {
+    _item.openSearch();
+    // Kolomnya mungkin baru dipasang di frame ini.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_item.searching) return;
+      _item.searchFocus.requestFocus();
+      _item.searchText.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _item.searchText.text.length,
+      );
+    });
+  }
+
+  void _step(int dir) {
+    final (first, last) = _list.currentState?.visibleSeqs ?? (0, 0);
+    _item.stepSearch(dir, first: first, last: last);
+  }
+
   KeyEventResult _onKey(FocusNode _, KeyEvent e) {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
-    final typing = _item.filterFocus.hasFocus;
+    final typing = _item.filterFocus.hasFocus || _item.searchFocus.hasFocus;
     final kb = HardwareKeyboard.instance;
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    if (key == LogicalKeyboardKey.keyF &&
+        (mac ? kb.isMetaPressed : kb.isControlPressed) &&
+        (mac ? !kb.isControlPressed : !kb.isMetaPressed) &&
+        !kb.isShiftPressed &&
+        !kb.isAltPressed) {
+      if (e is KeyDownEvent) _openSearch();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.escape && e is KeyDownEvent) {
       // Kolom yang berisi teks sudah mengosongkan dirinya lebih dulu.
-      if (typing) {
+      if (_item.searching) {
+        _item.closeSearch();
+      } else if (typing) {
         _item.focusNode.requestFocus();
       } else if (_item.selection.isNotEmpty || _item.lostSelection > 0) {
         _item.clearSelection();
@@ -107,6 +140,9 @@ class _LogViewState extends State<LogView> {
           baseOffset: 0,
           extentOffset: _item.filter.text.length,
         );
+      case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter
+          when _item.searching:
+        _step(kb.isShiftPressed ? -1 : 1);
       case LogicalKeyboardKey.arrowUp:
         list?.scrollRows(-1);
       case LogicalKeyboardKey.arrowDown:
@@ -131,49 +167,70 @@ class _LogViewState extends State<LogView> {
     return Focus(
       focusNode: _item.focusNode,
       onKeyEvent: _onKey,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          ListenableBuilder(
-            listenable: Listenable.merge([_item, _item.meta]),
-            builder: (_, _) => _toolbar(),
-          ),
-          ListenableBuilder(
-            listenable: Listenable.merge([_item, _item.meta]),
-            builder: (_, _) => _notices(),
-          ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, c) {
-                // Sempit: panelnya menutupi daftar, bukan menjepitnya.
-                final over = c.maxWidth < 620;
-                return Stack(
-                  children: [
-                    Positioned.fill(
-                      right: _panel && !over ? 270 : 0,
-                      child: _body(),
-                    ),
-                    if (_panel)
-                      Positioned(
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                        width: over ? c.maxWidth : 270,
-                        child: LogSourcesPanel(item: _item),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ),
-          ListenableBuilder(
-            listenable: Listenable.merge([_item, _item.counts, _item.meta]),
-            builder: (_, _) => _status(),
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, c) => ListenableBuilder(
+          listenable: _item,
+          builder: (_, body) => _frame(c.maxHeight, body!),
+          child: _main(),
+        ),
       ),
     );
   }
+
+  /// Susunan tampilan. Dock yang sangat pendek: bilah alatnya yang digulir,
+  /// supaya selalu ada baris log dan bilah cari yang terlihat.
+  Widget _frame(double height, Widget body) {
+    final rest = 22 + _minList + (_item.searching ? LogSearchBar.height : 0);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: math.max(0, height - rest)),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ListenableBuilder(
+                  listenable: _item.meta,
+                  builder: (_, _) => _toolbar(),
+                ),
+                ListenableBuilder(
+                  listenable: _item.meta,
+                  builder: (_, _) => _notices(),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_item.searching) LogSearchBar(item: _item, onStep: _step),
+        Expanded(child: body),
+        ListenableBuilder(
+          listenable: Listenable.merge([_item.counts, _item.meta]),
+          builder: (_, _) => _status(),
+        ),
+      ],
+    );
+  }
+
+  Widget _main() => LayoutBuilder(
+    builder: (context, c) {
+      // Sempit: panelnya menutupi daftar, bukan menjepitnya.
+      final over = c.maxWidth < 620;
+      return Stack(
+        children: [
+          Positioned.fill(right: _panel && !over ? 270 : 0, child: _body()),
+          if (_panel)
+            Positioned(
+              top: 0,
+              right: 0,
+              bottom: 0,
+              width: over ? c.maxWidth : 270,
+              child: LogSourcesPanel(item: _item),
+            ),
+        ],
+      );
+    },
+  );
 
   // --- Bilah alat ------------------------------------------------------------
 
@@ -205,6 +262,15 @@ class _LogViewState extends State<LogView> {
       ],
     );
     final tools = [
+      _Toggle(
+        key: const Key('kube.log.search'),
+        icon: Icons.manage_search_rounded,
+        tooltip:
+            'Cari tanpa menyembunyikan baris lain '
+            '(${defaultTargetPlatform == TargetPlatform.macOS ? '⌘F' : 'Ctrl+F'})',
+        active: _item.searching,
+        onTap: _item.searching ? _item.closeSearch : _openSearch,
+      ),
       _Toggle(
         key: const Key('kube.log.follow'),
         icon: Icons.vertical_align_bottom_rounded,
@@ -255,7 +321,7 @@ class _LogViewState extends State<LogView> {
       ),
       child: LayoutBuilder(
         builder: (context, c) {
-          if (c.maxWidth < 620) {
+          if (c.maxWidth < 660) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -410,8 +476,7 @@ class _LogViewState extends State<LogView> {
           _Notice(
             icon: Icons.history_rounded,
             color: AppTheme.info,
-            text:
-                'Log sebelum container terakhir dimulai ulang.',
+            text: 'Log sebelum container terakhir dimulai ulang.',
             action: 'Log sekarang',
             onAction: () => _item.previous = false,
           ),
@@ -459,8 +524,7 @@ class _LogViewState extends State<LogView> {
       busy = true;
       text = 'Masih menyaring. Belum ada baris yang cocok sejauh ini.';
     } else if (counts.total > 0) {
-      text =
-          'Tidak ada baris yang cocok dari ${logCount(counts.total)} baris.';
+      text = 'Tidak ada baris yang cocok dari ${logCount(counts.total)} baris.';
     } else {
       // Alasan yang sama cukup sekali, dengan asalnya bila tidak semua.
       final by = <String, List<LogSource>>{};
@@ -562,11 +626,9 @@ class _LogViewState extends State<LogView> {
               'Masih menyaring, hasil belum lengkap',
               maxLines: 1,
               style: TextStyle(
-                color: readableColor(
-                  AppTheme.warning,
-                  [AppTheme.surface],
-                  AppTheme.current,
-                ),
+                color: readableColor(AppTheme.warning, [
+                  AppTheme.surface,
+                ], AppTheme.current),
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
               ),

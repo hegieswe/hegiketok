@@ -78,6 +78,24 @@ class LogFilter {
     return hit;
   }
 
+  /// Mesin untuk [ranges]; teks harfiah dijadikan ekspresi juga.
+  late final _Machine? _finder = _plain == null
+      ? _machine
+      : _Machine(
+          _Cat([for (final u in text.codeUnits) _Chars([(u, u)])]),
+        );
+
+  /// Letak semua kecocokan yang tidak kosong di [line], seperti
+  /// `RegExp.allMatches`. Null bila letaknya tidak bisa dipastikan:
+  /// pekerjaannya melewati [maxSteps] langkah, kecocokannya lebih dari
+  /// [maxRanges], atau ekspresinya mengulang sesuatu yang boleh kosong
+  /// (aturan RegExp untuk itu tidak ditiru).
+  List<(int, int)>? ranges(
+    String line, {
+    int maxSteps = 100000,
+    int maxRanges = 1000,
+  }) => error != null ? null : _finder?.ranges(line, maxSteps, maxRanges);
+
   static const _window = 1024;
 
   /// Teks harfiah dicari per jendela yang saling menutupi sepanjang teksnya.
@@ -96,27 +114,42 @@ class LogFilter {
 
 // --- Ekspresi ---------------------------------------------------------------
 
-sealed class _Node {}
+sealed class _Node {
+  /// Bisa cocok tanpa memakan karakter.
+  bool get nullable;
+}
 
-class _Empty extends _Node {}
+class _Empty extends _Node {
+  @override
+  bool get nullable => true;
+}
 
 class _Cat extends _Node {
   _Cat(this.parts);
   final List<_Node> parts;
+  @override
+  late final nullable = parts.every((p) => p.nullable);
 }
 
 class _Alt extends _Node {
   _Alt(this.options);
   final List<_Node> options;
+  @override
+  late final nullable = options.any((o) => o.nullable);
 }
 
 class _Repeat extends _Node {
-  _Repeat(this.node, this.min, this.max);
+  _Repeat(this.node, this.min, this.max, {this.lazy = false});
   final _Node node;
   final int min;
 
   /// null = tanpa batas.
   final int? max;
+
+  /// Sesedikit mungkin; hanya berpengaruh pada letak kecocokan.
+  final bool lazy;
+  @override
+  late final nullable = min == 0 || node.nullable;
 }
 
 enum _Edge { start, end, word, notWord }
@@ -124,6 +157,8 @@ enum _Edge { start, end, word, notWord }
 class _Assert extends _Node {
   _Assert(this.edge);
   final _Edge edge;
+  @override
+  bool get nullable => true;
 }
 
 bool _isWord(int c) =>
@@ -137,8 +172,13 @@ class _Chars extends _Node {
   _Chars(this.ranges, {this.negated = false});
   final List<(int, int)> ranges;
   final bool negated;
+  @override
+  bool get nullable => false;
 
-  bool has(int c) {
+  late final _ascii = [for (var c = 0; c < 128; c++) _has(c)];
+  bool has(int c) => c < 128 ? _ascii[c] : _has(c);
+
+  bool _has(int c) {
     if (_in(c)) return !negated;
     final s = String.fromCharCode(c);
     for (final f in [s.toLowerCase(), s.toUpperCase()]) {
@@ -248,9 +288,10 @@ class _Parser {
     if (q == null) return n;
     if (n is _Assert) throw _Bad('pengulang pada penanda posisi');
     i += q.$3;
-    if (_more && s[i] == '?') i++; // malas/rakus sama saja untuk "cocok?"
+    final lazy = _more && s[i] == '?';
+    if (lazy) i++;
     if (_quantifier() != null) throw _Bad('pengulang berurutan');
-    return _Repeat(n, q.$1, q.$2);
+    return _Repeat(n, q.$1, q.$2, lazy: lazy);
   }
 
   _Node _atom() {
@@ -463,6 +504,17 @@ class _Machine {
           _x[e] = _ops.length;
         }
       case _Repeat():
+        if (n.max != n.min && n.node.nullable) _exact = false;
+        // Cabang yang dicoba lebih dulu ada di _x.
+        void branch(int split, int skip) {
+          if (n.lazy) {
+            _y[split] = _x[split];
+            _x[split] = skip;
+          } else {
+            _y[split] = skip;
+          }
+        }
+
         for (var i = 0; i < n.min; i++) {
           _emit(n.node);
         }
@@ -471,7 +523,7 @@ class _Machine {
           _x[split] = split + 1;
           _emit(n.node);
           _op(null, split);
-          _y[split] = _ops.length;
+          branch(split, _ops.length);
         } else {
           final splits = <int>[];
           for (var i = n.min; i < n.max!; i++) {
@@ -481,7 +533,7 @@ class _Machine {
             _emit(n.node);
           }
           for (final s in splits) {
-            _y[s] = _ops.length;
+            branch(s, _ops.length);
           }
         }
     }
@@ -497,6 +549,88 @@ class _Machine {
       _first = _intern(const [], start: true, word: false);
     }
     return _states[key] = _State(at, start: start, word: word);
+  }
+
+  // --- Letak kecocokan ---
+
+  /// Urutan cabang di program sama dengan urutan coba RegExp.
+  bool _exact = true;
+
+  /// Semua jalur dijalankan bersamaan, terurut menurut yang lebih diutamakan
+  /// RegExp; tiap langkah paling banyak satu jalur per instruksi. Satu
+  /// kecocokan bisa harus melihat sampai akhir baris, jadi jumlah langkah
+  /// seluruhnya dibatasi.
+  List<(int, int)>? ranges(String line, int maxSteps, int maxRanges) {
+    if (!_exact) return null;
+    final out = <(int, int)>[];
+    var steps = 0;
+    var now = <(int pc, int start)>[], next = <(int, int)>[];
+
+    /// Ikuti cabang dan penanda posisi dari [pc] tepat sebelum karakter [at].
+    void follow(List<(int, int)> into, int pc, int start, int at) {
+      _stack
+        ..clear()
+        ..add(pc);
+      while (_stack.isNotEmpty) {
+        final pc = _stack.removeLast();
+        if (pc < 0 || _mark[pc] == _stamp) continue;
+        _mark[pc] = _stamp;
+        steps++;
+        final op = _ops[pc];
+        if (op is _Chars || _x[pc] == _match) {
+          into.add((pc, start));
+        } else if (op is _Edge) {
+          final before = at > 0 && _isWord(line.codeUnitAt(at - 1));
+          final after = at < line.length && _isWord(line.codeUnitAt(at));
+          final ok = switch (op) {
+            _Edge.start => at == 0,
+            _Edge.end => at == line.length,
+            _Edge.word => before != after,
+            _Edge.notWord => before == after,
+          };
+          if (ok) _stack.add(pc + 1);
+        } else {
+          _stack
+            ..add(_y[pc])
+            ..add(_x[pc]);
+        }
+      }
+    }
+
+    var from = 0;
+    while (from <= line.length) {
+      var start = -1, end = -1;
+      now.clear();
+      _stamp++;
+      for (var i = from; ; i++) {
+        // Yang mulai lebih kiri selalu diutamakan.
+        if (start < 0) follow(now, 0, i, i);
+        _stamp++;
+        next.clear();
+        for (final (pc, at) in now) {
+          if (_x[pc] == _match) {
+            (start, end) = (at, i);
+            break; // jalur sesudahnya kalah utama
+          }
+          if (i < line.length &&
+              (_ops[pc]! as _Chars).has(line.codeUnitAt(i))) {
+            follow(next, pc + 1, at, i + 1);
+          }
+        }
+        if (++steps > maxSteps) return null;
+        (now, next) = (next, now);
+        if (i >= line.length || (start >= 0 && now.isEmpty)) break;
+      }
+      if (start < 0) break;
+      if (end > start) {
+        if (out.length >= maxRanges) return null;
+        out.add((start, end));
+        from = end;
+      } else {
+        from = end + 1;
+      }
+    }
+    return out;
   }
 
   /// Keadaan baris yang sedang diperiksa.

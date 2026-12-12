@@ -273,7 +273,7 @@ class _ShortcutList extends StatelessWidget {
     ('Split kanan', WorkspaceCommand.splitRight),
     ('Split bawah', WorkspaceCommand.splitDown),
     ('Tampil/sembunyi daftar host', WorkspaceCommand.toggleSidebar),
-    ('Cari (host di beranda, teks di terminal)', WorkspaceCommand.find),
+    ('Cari (host di beranda, teks di terminal dan log)', WorkspaceCommand.find),
     ('Pengaturan', WorkspaceCommand.settings),
   ];
 
