@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../workspace/workspace_shortcuts.dart' show kDockSwitchShortcut;
+import 'resource_summary.dart' show kubeToast;
 
 /// Satu tab di dock.
 ///
@@ -59,6 +60,7 @@ class DockController extends ChangeNotifier {
   set active(DockItem? i) {
     if (i == null || identical(i, _active) || !_items.contains(i)) return;
     _active = i;
+    _quiet = null;
     notifyListeners();
   }
 
@@ -110,15 +112,21 @@ class DockController extends ChangeNotifier {
     if (_disposed) return i.dispose();
     if (!_items.contains(i)) _items.add(i);
     _active = i;
+    _quiet = null;
     notifyListeners();
   }
 
-  /// Tambahkan [i] tanpa memindahkan pengguna dari item yang sedang dilihat.
+  /// Tampil tanpa diminta pengguna: [claimDockFocus] pertama dari tampilannya
+  /// diabaikan.
+  DockItem? _quiet;
+
+  /// Tambahkan [i] tanpa memindahkan pengguna dari item yang sedang dilihat
+  /// atau dari tempatnya mengetik.
   void add(DockItem i) {
     if (_disposed) return i.dispose();
     if (_items.contains(i)) return;
     _items.add(i);
-    _active ??= i;
+    _active ??= _quiet = i;
     notifyListeners();
   }
 
@@ -152,11 +160,53 @@ class DockController extends ChangeNotifier {
   }
 }
 
+/// Tempat pengguna saat meminta sesuatu yang baru jadi setelah menunggu
+/// server. Buat tepat saat diminta, sebelum menunggu apa pun.
+///
+/// Bila ia sudah pindah, ketikannya milik tempatnya yang baru: sisa ketikan
+/// berikut Enter tidak boleh sampai ke shell yang baru terbuka.
+class DockRequest {
+  DockRequest(this._dock)
+    : _active = _dock.active,
+      _focus = FocusManager.instance.primaryFocus;
+
+  final DockController _dock;
+  final DockItem? _active;
+  final FocusNode? _focus;
+
+  bool get _moved {
+    final now = FocusManager.instance.primaryFocus;
+    return !identical(_dock.active, _active) ||
+        // Lingkup atau null: tidak ada yang menerima ketikan.
+        !(now == null || now is FocusScopeNode || identical(now, _focus));
+  }
+
+  /// Tampilkan [i] dan beri fokus; bila pengguna sudah pindah, hanya
+  /// tambahkan dan katakan. [context]: di dalam tab cluster.
+  void show(BuildContext context, DockItem i) {
+    if (_moved) {
+      _dock.add(i);
+      if (!_dock.disposed && context.mounted && !identical(_dock.active, i)) {
+        kubeToast(context, 'Siap di dock: ${i.title}');
+      }
+      return;
+    }
+    _dock.open(i);
+    claimDockFocus(context, i);
+  }
+}
+
 /// Beri fokus ke isi [item], kecuali tab cluster-nya tersembunyi atau ada
 /// dialog di atasnya: ketikannya milik dialog itu, mis. pertanyaan host key
 /// dari tab SSH yang sedang menyambung. [context]: di dalam tab cluster.
 void claimDockFocus(BuildContext context, DockItem item) {
-  if (!context.mounted || !Visibility.of(context)) return;
+  if (!context.mounted) return;
+  final dock = context.findAncestorWidgetOfExactType<ClusterDock>()?.controller;
+  if (dock != null && identical(dock._quiet, item)) {
+    dock._quiet = null;
+    return;
+  }
+  if (!Visibility.of(context)) return;
   if (ModalRoute.isCurrentOf(context) ?? true) item.focusNode.requestFocus();
 }
 

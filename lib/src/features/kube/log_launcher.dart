@@ -61,11 +61,10 @@ class LogLauncher extends ChangeNotifier {
     bool again = false,
   }) => _permission.check(type, object, again: again);
 
-  bool _show(String identity, void Function(DockItem) focus) {
+  bool _show(String identity, void Function(DockItem) show) {
     for (final i in dock.items) {
       if (i is LogDockItem && i.identity == identity) {
-        dock.open(i);
-        focus(i);
+        show(i);
         return true;
       }
     }
@@ -81,8 +80,9 @@ class LogLauncher extends ChangeNotifier {
   ) async {
     if (!LogSession.supports(type)) return;
     final identity = LogDockItem.identityOf(type, object);
-    void focus(DockItem i) => claimDockFocus(context, i);
-    if (_show(identity, focus)) return;
+    final from = DockRequest(dock);
+    void show(DockItem i) => from.show(context, i);
+    if (_show(identity, show)) return;
     final allowed = await check(type, object, again: true);
     if (_disposed) return;
     final meta = metaOf(object);
@@ -100,11 +100,11 @@ class LogLauncher extends ChangeNotifier {
       if (context.mounted) kubeToast(context, reason);
       return;
     }
-    if (_show(identity, focus)) return; // ditekan dua kali
+    if (_show(identity, show)) return; // ditekan dua kali
     grant.consume(KubeAction.viewLogs);
     final context0 = session.context.key;
     final workload = logWorkloadKey(type, object);
-    dock.open(
+    show(
       LogDockItem(
         session,
         type: type,
