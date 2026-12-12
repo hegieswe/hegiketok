@@ -411,6 +411,87 @@ void main() {
       await until(() => logs.openFollowers == 50);
     });
 
+    for (final policy in ['Always', 'OnFailure']) {
+      test('init container gagal di pod $policy akan dimulai lagi, jadi '
+          'tempatnya tidak dilepas', () async {
+        Map<String, dynamic> pod(String n) => fakePod(
+          logs,
+          n,
+          owner: 'w1',
+          init: ['init'],
+          restartPolicy: policy,
+          phase: 'Pending',
+        );
+        for (var i = 0; i < 60; i++) {
+          put(pod('p$i'));
+        }
+        final l = start(
+          FakeKubeApi.replicaSets,
+          workload('w1', kind: 'ReplicaSet'),
+          options: const LogOptions(containers: {'init'}),
+        );
+        await until(() => logs.openFollowers == 50);
+        final failing = [for (final s in l.sources.take(10)) s.pod];
+        for (final p in failing) {
+          await logs.stop(p, 'init');
+          put(pod(p));
+        }
+        await until(() => l.sources
+            .where((s) => s.state == LogSourceState.ended).length == 10);
+        await wait(150);
+        expect((l.sources.length, l.omitted), (50, 10));
+      });
+    }
+
+    test('init container yang gagal di pod Never melepas tempatnya', () async {
+      Map<String, dynamic> pod(String n) => fakePod(logs, n,
+          owner: 'w1', init: ['init'], restartPolicy: 'Never',
+          phase: 'Pending');
+      for (var i = 0; i < 51; i++) {
+        put(pod('p$i'));
+      }
+      final l = start(
+        FakeKubeApi.replicaSets,
+        workload('w1', kind: 'ReplicaSet'),
+        options: const LogOptions(containers: {'init'}),
+      );
+      await until(() => logs.openFollowers == 50);
+      final p = l.sources.first.pod;
+      await logs.stop(p, 'init');
+      put(pod(p));
+      await until(() => l.omitted == 0);
+    });
+
+    test('hidup lagi, menunggu tempat, lalu pod-nya dihapus: ada penanda',
+        () async {
+      Map<String, dynamic> pod(String n) =>
+          fakePod(logs, n, owner: 'w1', restartPolicy: 'Never');
+      logs.write('lama', 'instans pertama');
+      logs.log('lama').current.running = false;
+      put(pod('lama'));
+      for (var i = 0; i < 49; i++) {
+        put(pod('hidup$i'));
+      }
+      final l = start(
+        FakeKubeApi.replicaSets,
+        workload('w1', kind: 'ReplicaSet'),
+      );
+      await until(() => logs.openFollowers == 49);
+      final lama = l.sources.singleWhere((s) => s.pod == 'lama');
+      await until(() => lama.state == LogSourceState.ended);
+      put(pod('tambah'));
+      await until(() => logs.openFollowers == 50);
+      logs.restart('lama');
+      logs.write('lama', 'tidak sempat dibaca');
+      put(pod('lama'));
+      await until(() => lama.state == LogSourceState.waiting);
+      put(pod('lama'), event: 'DELETED');
+      await until(() => lama.state == LogSourceState.ended);
+      await wait(80);
+      expect(plain(l), ['instans pertama']);
+      expect(markers(l).single, contains('mungkin hilang'));
+    });
+
     test('nama container baru diberitahukan walau tidak dipilih', () async {
       put(fakePod(logs, 'p', containers: ['app']));
       final l = start(FakeKubeApi.pods, fakePod(logs, 'p'),
