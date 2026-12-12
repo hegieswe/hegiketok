@@ -445,6 +445,7 @@ ClusterSession labSession([
 /// dijalankan app (HOME-nya wajib folder sementara).
 ClusterSession labBastionSession({
   String? tlsServerName,
+  String? namespace,
   Map<String, String> environment = const {},
 }) {
   final ctx = labBastionContext();
@@ -457,7 +458,7 @@ ClusterSession labBastionSession({
         sourcePath: ctx.sourcePath,
         name: ctx.name,
         user: ctx.user,
-        namespace: ctx.namespace,
+        namespace: namespace ?? ctx.namespace,
         cluster: KubeCluster(
           name: c.name,
           server: c.server,
