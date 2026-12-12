@@ -1,0 +1,834 @@
+// Sesi shell container: ukuran, masukan bertahap, penguncian, keluaran deras,
+// dan satu alasan berakhir yang jelas.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_term/src/kube/exec_session.dart';
+import 'package:nexus_term/src/kube/kube_access.dart';
+import 'package:nexus_term/src/kube/kube_client.dart';
+import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
+import 'package:nexus_term/src/kube/kubeconfig.dart';
+import 'package:nexus_term/src/kube/protection.dart';
+
+import '../support/fake_kube_api.dart';
+
+const _execPath = '/api/v1/namespaces/shop/pods/api-0/exec';
+const _secret = 'ISI-RAHASIA';
+
+Future<void> _until(bool Function() cond, String what) async {
+  final sw = Stopwatch()..start();
+  while (!cond()) {
+    if (sw.elapsed > const Duration(seconds: 10)) fail('Menunggu $what');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+Future<void> _settle([int ms = 150]) =>
+    Future<void>.delayed(Duration(milliseconds: ms));
+
+Map<String, Object> _exit(int code) => {
+  'status': 'Failure',
+  'message': 'command terminated with non-zero exit code: exit status $code',
+  'reason': 'NonZeroExitCode',
+  'details': {
+    'causes': [
+      {'reason': 'ExitCode', 'message': '$code'},
+    ],
+  },
+};
+
+Map<String, Object> _internal(String message) => {
+  'status': 'Failure',
+  'message': message,
+  'reason': 'InternalError',
+  'code': 500,
+};
+
+extension on FakeChannel {
+  void out(String s) => send(1, utf8.encode(s));
+  void status(Object json) => send(3, utf8.encode(jsonEncode(json)));
+
+  List<(int, int)> get sizes => [
+    for (final (n, d) in received)
+      if (n == 4)
+        switch (jsonDecode(utf8.decode(d))) {
+          {'Width': final int w, 'Height': final int h} => (w, h),
+          _ => (-1, -1),
+        },
+  ];
+  List<Uint8List> get inputs => [
+    for (final (n, d) in received)
+      if (n == 0) d,
+  ];
+  int get inputBytes => inputs.fold(0, (a, d) => a + d.length);
+  String get input => utf8.decode([for (final d in inputs) ...d]);
+}
+
+void main() {
+  late FakeKubeApi api;
+  late KubeClient client;
+  late KubeAccess access;
+  var level = ProtectionLevel.careful;
+  var readOnly = false;
+  var route = 'a';
+  var confirms = 0;
+  final sessions = <ExecSession>[];
+
+  KubeClient newClient({RawDialer? dial}) {
+    const user = KubeUser(name: 'u', token: 'tok-1');
+    final ctx = KubeContext(
+      sourcePath: '/tes/config',
+      name: 'fake',
+      cluster: KubeCluster(name: 'fake', server: api.url),
+      user: user,
+    );
+    final c = KubeClient(
+      context: ctx,
+      transport: KubeTransport(
+        cluster: ctx.cluster,
+        dial: dial ?? directDialer(),
+      ),
+      credentials: KubeCredentialProvider(user),
+    );
+    addTearDown(c.close);
+    return c;
+  }
+
+  setUp(() async {
+    api = await FakeKubeApi.start();
+    level = ProtectionLevel.careful;
+    readOnly = false;
+    route = 'a';
+    confirms = 0;
+    access = KubeAccess(
+      level: () => level,
+      globalReadOnly: () => readOnly,
+      routeIdentity: () => route,
+    );
+    client = newClient();
+  });
+  tearDown(() async {
+    for (final s in sessions) {
+      s.dispose();
+    }
+    sessions.clear();
+    await api.close();
+  });
+
+  Future<ExecSession> create({
+    KubeClient? c,
+    String target = 'shop/api-0/app',
+  }) async {
+    final grant = await access.request(
+      KubeAction.shell,
+      target: target,
+      confirm: (_) async {
+        confirms++;
+        return true;
+      },
+    );
+    final s = ExecSession(
+      client: c ?? client,
+      access: access,
+      grant: grant!,
+      namespace: 'shop',
+      pod: 'api-0',
+      container: 'app',
+    );
+    sessions.add(s);
+    return s;
+  }
+
+  Future<(ExecSession, FakeChannel)> open() async {
+    final s = await create();
+    s
+      ..start()
+      ..terminal.resize(100, 30);
+    await _until(() => s.connected.value, 'shell terbuka');
+    final ch = api.channels.last;
+    await _until(() => ch.sizes.isNotEmpty, 'ukuran pertama');
+    return (s, ch);
+  }
+
+  Future<ExecEnd> end(ExecSession s) async {
+    await _until(() => s.ended.value != null, 'shell berakhir');
+    expect(s.connected.value, isFalse);
+    return s.ended.value!;
+  }
+
+  String screen(ExecSession s) => s.terminal.buffer.getText();
+
+  group('membuka', () {
+    test('menunggu ukuran nyata, lalu satu permintaan exec', () async {
+      final s = await create();
+      s.start();
+      await _settle();
+      expect(api.requestCount(''), 0);
+      expect(s.connected.value, isFalse);
+
+      s.terminal.resize(101, 31);
+      await _until(() => s.connected.value, 'terbuka');
+      expect(api.requestCount(''), 1);
+      final q = api.channels.single.uri.queryParametersAll;
+      expect(q['container'], ['app']);
+      expect(q['tty'], ['true']);
+      expect(q['stdin'], ['true']);
+      expect(q['command'], [
+        '/bin/sh',
+        '-c',
+        'TERM=xterm-256color; export TERM; '
+            'if command -v bash >/dev/null 2>&1; then exec bash; '
+            'else exec sh; fi',
+      ]);
+    });
+
+    test('ukuran yang datang sebelum start() ikut dipakai', () async {
+      final s = await create();
+      s.terminal.resize(90, 20);
+      s.start();
+      await _until(() => s.connected.value, 'terbuka');
+      final ch = api.channels.single;
+      await _until(() => ch.sizes.isNotEmpty, 'ukuran');
+      expect(ch.sizes, [(90, 20)]);
+    });
+
+    test('ukuran terbaru mendahului masukan pertama', () async {
+      final s = await create();
+      s.start();
+      s.connected.addListener(() {
+        if (s.connected.value) s.terminal.textInput('ls\r');
+      });
+      s.terminal
+        ..resize(80, 24)
+        ..resize(120, 40);
+      await _until(
+        () => api.channels.isNotEmpty && api.channels.single.input == 'ls\r',
+        'masukan',
+      );
+      expect(api.channels.single.received.first.$1, 4);
+      expect(api.channels.single.sizes, [(120, 40)]);
+    });
+
+    test('ketikan sebelum terbuka tidak dikirim belakangan', () async {
+      final s = await create();
+      s
+        ..start()
+        ..writeInput('awal')
+        ..terminal.textInput('awal')
+        ..terminal.resize(80, 24)
+        ..writeInput('awal');
+      await _until(() => s.connected.value, 'terbuka');
+      s.writeInput('x');
+      await _until(() => api.channels.single.input.isNotEmpty, 'x');
+      expect(api.channels.single.input, 'x');
+    });
+
+    test('start() dua kali tetap satu shell', () async {
+      final (s, _) = await open();
+      s
+        ..start()
+        ..terminal.resize(70, 20);
+      await _settle();
+      expect(api.channels, hasLength(1));
+    });
+
+    test('izin untuk container lain ditolak tanpa permintaan', () async {
+      final s = await create(target: 'shop/api-0/lain');
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      expect((await end(s)).reason, contains('tujuan lain'));
+      expect(api.requestCount(''), 0);
+    });
+
+    test('hanya-baca menyala sebelum ukuran diketahui: tidak dibuka', () async {
+      final s = await create();
+      s.start();
+      readOnly = true;
+      s.terminal.resize(80, 24);
+      expect((await end(s)).reason, contains('hanya-baca'));
+      expect(api.requestCount(''), 0);
+    });
+
+    test('websocket tidak dilayani: ditandai, tidak diulang sendiri', () async {
+      api.override(_execPath, '', status: 426);
+      final s = await create();
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      final e = await end(s);
+      expect(e.websocketUnsupported, isTrue);
+      expect(e.noShell, isFalse);
+      expect(api.requestCount(''), 1);
+    });
+
+    test('404: alasan jelas, bukan websocketUnsupported', () async {
+      api.override(
+        _execPath,
+        jsonEncode({
+          'kind': 'Status',
+          'message': 'pods "api-0" not found',
+          'reason': 'NotFound',
+        }),
+        status: 404,
+      );
+      final s = await create();
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      final e = await end(s);
+      expect(e.reason, contains('tidak ditemukan'));
+      expect(e.websocketUnsupported, isFalse);
+    });
+  });
+
+  group('ukuran', () {
+    test('perubahan beruntun digabung, yang terakhir selalu sampai', () async {
+      final (s, ch) = await open();
+      for (var i = 0; i < 60; i++) {
+        s.terminal.resize(100 + i, 30);
+        await Future<void>.delayed(const Duration(milliseconds: 4));
+      }
+      await _until(() => ch.sizes.last == (159, 30), 'ukuran terakhir');
+      expect(ch.sizes.length, lessThan(12));
+    });
+
+    test('ukuran yang sama tidak dikirim ulang', () async {
+      final (s, ch) = await open();
+      s.terminal.resize(100, 30);
+      await _settle();
+      expect(ch.sizes, [(100, 30)]);
+    });
+  });
+
+  group('keluaran', () {
+    test('UTF-8 terbelah utuh, stdout dan stderr terpisah', () async {
+      final (s, ch) = await open();
+      final a = utf8.encode('é漢😀');
+      final b = utf8.encode('ü');
+      ch.send(1, const []);
+      ch.send(1, a.sublist(0, 1));
+      ch.send(2, b.sublist(0, 1));
+      ch.send(1, a.sublist(1, 4));
+      ch.send(2, b.sublist(1));
+      for (final x in a.sublist(4)) {
+        ch.send(1, [x]);
+      }
+      await _until(() => screen(s).contains('😀'), 'keluaran');
+      final text = screen(s);
+      expect(text, contains('é'));
+      expect(text, contains('漢'));
+      expect(text, contains('ü'));
+      expect(text, isNot(contains('�')));
+    });
+
+    test('keluaran deras: server tertahan, event loop tetap jalan', () async {
+      final (s, ch) = await open();
+      var worst = Duration.zero;
+      final gap = Stopwatch()..start();
+      final t = Timer.periodic(const Duration(milliseconds: 5), (_) {
+        if (gap.elapsed > worst) worst = gap.elapsed;
+        gap.reset();
+      });
+      final line = utf8.encode('${'x' * 98}\r\n' * 320);
+      var sent = 0;
+      for (var i = 0; i < 400; i++) {
+        ch.send(1, line);
+        sent += line.length;
+      }
+      ch
+        ..out('SELESAI')
+        ..status(_exit(0));
+      await ch.close();
+      final sw = Stopwatch()..start();
+      while (s.ended.value == null) {
+        expect(s.outputBacklog, lessThan(2 * 1024 * 1024));
+        if (sw.elapsed > const Duration(seconds: 60)) fail('tak selesai');
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      t.cancel();
+      expect(sent, greaterThan(12 * 1000 * 1000));
+      expect(screen(s), contains('SELESAI'));
+      expect(worst, lessThan(const Duration(milliseconds: 300)));
+    }, timeout: const Timeout(Duration(seconds: 90)));
+
+    test('urutan escape tanpa akhir tidak membekukan', () async {
+      final (s, ch) = await open();
+      final sw = Stopwatch()..start();
+      ch.out('\x1b]0;');
+      for (var i = 0; i < 100; i++) {
+        ch.send(1, List.filled(32 * 1024, 65));
+      }
+      ch
+        ..out('\x07\x1b[')
+        ..send(1, List.filled(256 * 1024, 49))
+        ..out('mx\x1b[999999999b\r\nAKHIR');
+      await _until(() => screen(s).contains('AKHIR'), 'keluaran');
+      expect(sw.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(screen(s), isNot(contains('A' * 20)));
+    });
+
+    test('urutan escape yang terbelah tetap dikenali', () async {
+      final (s, ch) = await open();
+      String? title;
+      s.terminal.onTitleChange = (t) => title = t;
+      for (final c in '\x1b]2;judul\x1b\\\x1b[31mmerah\x1b(B.'.split('')) {
+        ch.out(c);
+      }
+      await _until(() => screen(s).contains('merah.'), 'keluaran');
+      expect(title, 'judul');
+      expect(screen(s).trim(), 'merah.');
+    });
+
+    test('balasan terminal terkirim, tidak masuk keran, dibatasi', () async {
+      final (s, ch) = await open();
+      final tapped = <String>[];
+      s.onUserInput = tapped.add;
+      ch.out('\x1b[c');
+      await _until(() => ch.inputs.isNotEmpty, 'balasan');
+      ch.pauseReading();
+      ch.out('\x1b[c' * 200000);
+      await _until(() => s.outputBacklog > 0, 'mulai');
+      await _until(() => s.outputBacklog == 0, 'habis');
+      expect(s.queuedInputBytes, lessThan(8 * 1024));
+      expect(tapped, isEmpty);
+    });
+  });
+
+  group('masukan', () {
+    test('ketikan dan writeInput urut; keran hanya untuk ketikan', () async {
+      final (s, ch) = await open();
+      final tapped = <String>[];
+      s.onUserInput = tapped.add;
+      s.terminal.textInput('a');
+      s.writeInput('b');
+      s.terminal.paste('cé');
+      await _until(() => ch.inputBytes == 5, 'masukan');
+      expect(ch.input, 'abcé');
+      expect(tapped, ['a', 'cé']);
+    });
+
+    test('tempelan 1 MB utuh, bertahap, lalu ketikan sesudahnya', () async {
+      final (s, ch) = await open();
+      final text = '${'漢é' * 30}\n' * 7200;
+      s.terminal.paste(text);
+      s.terminal.textInput('Z');
+      final want = utf8.encode(text).length + 1;
+      await _until(() => ch.inputBytes == want, 'semua');
+      expect(want, greaterThan(1024 * 1024));
+      expect(ch.input, '${text}Z');
+      for (final p in ch.inputs) {
+        expect(p.length, lessThanOrEqualTo(32 * 1024));
+        utf8.decode(p); // tidak ada karakter terbelah
+      }
+    });
+
+    test('tempelan besar mengikuti gema, jadi Ctrl+C cepat sampai', () async {
+      final (s, ch) = await open();
+      // Proses lambat: tty menggemakan 2 KB tiap 20 ms.
+      final text = '${'x' * 63}\n' * 16384;
+      s.terminal.paste(text);
+      var echoed = 0;
+      for (var i = 0; i < 40; i++) {
+        await _settle(20);
+        ch.send(1, List.filled(2048, 46));
+        echoed += 2048;
+      }
+      expect(ch.inputBytes, lessThan(echoed + 64 * 1024));
+      expect(ch.inputBytes, greaterThan(32 * 1024));
+      s.terminal.textInput('\x03');
+      expect(s.queuedInputBytes, 1);
+      await _until(() => ch.inputs.last.last == 3, 'ctrl+c');
+      // Yang terpotong berakhir di akhir baris.
+      expect(ch.input, endsWith('x\n\x03'));
+    });
+
+    test('proses yang tidak menggemakan tetap menerima semuanya', () async {
+      final (s, ch) = await open();
+      final sw = Stopwatch()..start();
+      s.terminal.paste('x' * (512 * 1024));
+      await _until(() => ch.inputBytes == 512 * 1024, 'semua');
+      expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
+    });
+
+    test('proses yang menggemakan menerima 1 MB tanpa jeda berarti', () async {
+      final (s, ch) = await open();
+      final sw = Stopwatch()..start();
+      var echoed = 0;
+      final echo = Timer.periodic(const Duration(milliseconds: 1), (_) {
+        final n = ch.inputBytes - echoed;
+        if (n > 0) ch.send(1, List.filled(n, 46));
+        echoed += n;
+      });
+      s.terminal.paste('x' * (1024 * 1024));
+      await _until(() => ch.inputBytes == 1024 * 1024, 'semua');
+      echo.cancel();
+      expect(sw.elapsed, lessThan(const Duration(milliseconds: 1400)));
+    });
+
+    test('Ctrl+C membuang sisa tempelan yang belum terkirim', () async {
+      final (s, ch) = await open();
+      ch.pauseReading();
+      s.terminal.paste('x' * (20 * 1024 * 1024));
+      await _settle(300);
+      expect(s.queuedInputBytes, greaterThan(1024 * 1024));
+      s.terminal.textInput('\x03');
+      expect(s.queuedInputBytes, 1);
+      s.terminal.textInput('y');
+      ch.resumeReading();
+      await _until(
+        () => ch.inputs.isNotEmpty && ch.inputs.last.last == 121,
+        'y',
+      );
+      expect(ch.inputBytes, lessThan(19 * 1024 * 1024));
+      expect(ch.input, endsWith('x\x03y'));
+    });
+
+    test('Ctrl+C menutup dulu tempelan berkurung yang terpotong', () async {
+      final (s, ch) = await open();
+      ch.out('\x1b[?2004h');
+      await _until(() => s.terminal.bracketedPasteMode, 'mode');
+      ch.pauseReading();
+      s.terminal.paste('x' * (20 * 1024 * 1024));
+      await _settle(300);
+      s.terminal.textInput('\x03');
+      ch.resumeReading();
+      await _until(
+        () => ch.inputs.isNotEmpty && ch.inputs.last.last == 3,
+        'ctrl+c',
+      );
+      expect(ch.input, startsWith('\x1b[200~x'));
+      expect(ch.input, endsWith('x\x1b[201~\x03'));
+    });
+
+    test('Ctrl+C biasa tidak membuang ketikan sebelumnya', () async {
+      final (s, ch) = await open();
+      s.terminal
+        ..textInput('\x18')
+        ..textInput('\x03');
+      await _until(() => ch.inputBytes == 2, 'masukan');
+      expect(ch.input, '\x18\x03');
+    });
+  });
+
+  group('terkunci', () {
+    test('hanya-baca global: tidak ada yang terkirim, lalu terbuka', () async {
+      final (s, ch) = await open();
+      final tapped = <String>[];
+      s.onUserInput = tapped.add;
+      readOnly = true;
+      access.refresh();
+      expect(s.inputLocked.value, isTrue);
+      expect(s.lockReason, contains('hanya-baca'));
+      s.terminal
+        ..textInput('rm\r')
+        ..paste('rm\r');
+      s.writeInput('rm\r');
+      ch.out('tetap mengalir');
+      await _until(() => screen(s).contains('tetap mengalir'), 'keluaran');
+      ch.out('\x1b[c');
+      s.terminal.resize(60, 20);
+      await _until(() => ch.sizes.last == (60, 20), 'ukuran');
+      expect(ch.inputs, isEmpty);
+      expect(tapped, isEmpty);
+      expect(s.connected.value, isTrue);
+
+      readOnly = false;
+      access.refresh();
+      expect(s.inputLocked.value, isFalse);
+      expect(s.lockReason, isNull);
+      s.writeInput('ok');
+      await _until(() => ch.inputs.isNotEmpty, 'ok');
+      expect(ch.input, 'ok');
+    });
+
+    test('berlaku walau gerbang belum sempat memberi tahu', () async {
+      final (s, ch) = await open();
+      level = ProtectionLevel.readOnly;
+      s.writeInput('rm');
+      expect(s.inputLocked.value, isTrue);
+      await _settle();
+      expect(ch.inputs, isEmpty);
+    });
+
+    test('antrean yang belum terkirim dibuang, tidak menyusul', () async {
+      final (s, ch) = await open();
+      ch.out('\x1b[?2004h');
+      await _until(() => s.terminal.bracketedPasteMode, 'mode');
+      ch.pauseReading();
+      s.terminal.paste('x' * (20 * 1024 * 1024));
+      s.writeInput('ekor');
+      await _settle(300);
+      readOnly = true;
+      access.refresh();
+      expect(s.queuedInputBytes, 0);
+      ch.resumeReading();
+      await _settle(500);
+      final before = ch.inputBytes;
+      expect(before, lessThan(19 * 1024 * 1024));
+      readOnly = false;
+      access.refresh();
+      await _settle();
+      expect(ch.inputBytes, before);
+      s.writeInput('k');
+      await _until(() => ch.inputs.last.last == 107, 'k');
+      expect(ch.input, endsWith('x\x1b[201~k'));
+      expect(ch.input, isNot(contains('ekor')));
+    });
+
+    test('satu potong yang masih menunggu giliran ikut dibuang', () async {
+      final (s, ch) = await open();
+      s.writeInput('rm\r');
+      readOnly = true;
+      access.refresh();
+      await _settle();
+      expect(ch.inputs, isEmpty);
+    });
+
+    test('pindah server atau jalur: terkunci untuk seterusnya', () async {
+      final (s, ch) = await open();
+      route = 'b';
+      access.refresh();
+      expect(s.inputLocked.value, isTrue);
+      route = 'a';
+      access.refresh();
+      expect(s.inputLocked.value, isTrue);
+      s.writeInput('rm');
+      await _settle();
+      expect(ch.inputs, isEmpty);
+      expect(s.lockReason, contains('jalur lain'));
+    });
+
+    test(
+      'menjadi Produksi: shell masih diizinkan tabel, tetap terbuka',
+      () async {
+        final (s, ch) = await open();
+        level = ProtectionLevel.production;
+        access.refresh();
+        expect(s.inputLocked.value, isFalse);
+        s.writeInput('a');
+        await _until(() => ch.inputs.isNotEmpty, 'a');
+        expect(confirms, 0);
+      },
+    );
+  });
+
+  group('berakhir', () {
+    test('kode keluar 0 dan bukan 0 dari kanal 3', () async {
+      var (s, ch) = await open();
+      ch
+        ..out('dadah')
+        ..status({'status': 'Success'});
+      await ch.close();
+      var e = await end(s);
+      expect((e.exitCode, e.reason, e.noShell), (0, null, false));
+      expect(screen(s), contains('dadah'));
+
+      (s, ch) = await open();
+      ch.status(_exit(3));
+      await ch.close();
+      e = await end(s);
+      expect((e.exitCode, e.reason, e.noShell), (3, null, false));
+    });
+
+    test('status datang tetapi server tidak menutup: tetap berakhir', () async {
+      final (s, ch) = await open();
+      ch.status(_exit(7));
+      expect((await end(s)).exitCode, 7);
+      await _until(() => ch.closed, 'soket tertutup');
+    });
+
+    for (final m in [
+      'error executing command in container: failed to exec in container: '
+          'failed to start exec "abc": OCI runtime exec failed: exec failed: '
+          'unable to start container process: exec: "/bin/sh": stat /bin/sh: '
+          'no such file or directory: unknown',
+      'error executing command in container: executable file `/bin/sh` not '
+          'found: No such file or directory',
+      'exec: "/bin/sh": executable file not found in \$PATH: unknown',
+    ]) {
+      test('tanpa shell: ${m.substring(m.length - 40)}', () async {
+        final (s, ch) = await open();
+        ch
+          ..send(1, const [])
+          ..status(_internal(m));
+        await ch.close();
+        final e = await end(s);
+        expect(e.noShell, isTrue);
+        expect(e.exitCode, isNull);
+        expect(e.reason, contains('tidak punya shell'));
+        expect(e.reason, contains('"app"'));
+      });
+    }
+
+    test(
+      'keluar 127 sebelum ada masukan = tanpa shell; sesudahnya bukan',
+      () async {
+        var (s, ch) = await open();
+        ch.status(_exit(127));
+        expect((await end(s)).noShell, isTrue);
+        (s, ch) = await open();
+        s.writeInput('salahketik\rexit\r');
+        await _until(() => ch.inputs.isNotEmpty, 'masukan');
+        ch.status(_exit(127));
+        final e = await end(s);
+        expect((e.exitCode, e.noShell, e.reason), (127, false, null));
+      },
+    );
+
+    test('container belum berjalan', () async {
+      final (s, ch) = await open();
+      ch.status(
+        _internal('unable to upgrade connection: container not found ("app")'),
+      );
+      await ch.close();
+      final e = await end(s);
+      expect(e.noShell, isFalse);
+      expect(e.reason, contains('belum berjalan'));
+    });
+
+    test('keluaran yang mirip galat tidak dianggap tanpa shell', () async {
+      final (s, ch) = await open();
+      ch
+        ..out('exec: "/bin/sh": no such file or directory $_secret')
+        ..status(_internal('runtime mati'));
+      await ch.close();
+      final e = await end(s);
+      expect(e.noShell, isFalse);
+      expect(e.reason, contains('runtime mati'));
+      expect(e.reason, isNot(contains(_secret)));
+    });
+
+    test(
+      'status yang tidak terbaca: ada alasan, isinya tidak dikutip',
+      () async {
+        final (s, ch) = await open();
+        ch.send(3, utf8.encode('{$_secret'));
+        await ch.close();
+        final e = await end(s);
+        expect(e.exitCode, isNull);
+        expect(e.reason, isNotNull);
+        expect(e.reason, isNot(contains(_secret)));
+      },
+    );
+
+    test('koneksi putus: alasan, satu laporan, tidak membuka lagi', () async {
+      final (s, ch) = await open();
+      var reports = 0;
+      s.ended.addListener(() => reports++);
+      ch
+        ..out('baris terakhir')
+        ..destroy();
+      final e = await end(s);
+      expect(e.exitCode, isNull);
+      expect(e.reason, contains('terputus'));
+      s
+        ..writeInput('x')
+        ..terminal.resize(50, 20);
+      await _settle(300);
+      expect(api.channels, hasLength(1));
+      expect(reports, 1);
+    });
+
+    test('ditutup rapi tanpa status: ada alasan', () async {
+      final (s, ch) = await open();
+      await ch.close();
+      final e = await end(s);
+      expect(e.exitCode, isNull);
+      expect(e.reason, contains('tanpa'));
+    });
+
+    test('klien ditutup (tab atau sesi berganti)', () async {
+      final (s, _) = await open();
+      client.close();
+      expect((await end(s)).reason, isNotNull);
+    });
+  });
+
+  group('dispose', () {
+    test('menutup soket, sewa, dan pendengar', () async {
+      final (s, ch) = await open();
+      sessions.remove(s);
+      s
+        ..dispose()
+        ..dispose()
+        ..writeInput('x');
+      s.terminal
+        ..textInput('x')
+        ..resize(40, 10);
+      // ignore: invalid_use_of_protected_member
+      expect(access.hasListeners, isFalse);
+      await _until(() => ch.closed, 'soket tertutup');
+      expect(ch.inputs, isEmpty);
+    });
+
+    test('langsung walau proses tidak membaca masukan', () async {
+      final (s, ch) = await open();
+      ch.pauseReading();
+      s.terminal.paste('x' * (20 * 1024 * 1024));
+      await _settle(300);
+      sessions.remove(s);
+      final sw = Stopwatch()..start();
+      s.dispose();
+      expect(sw.elapsed, lessThan(const Duration(milliseconds: 100)));
+      expect(s.queuedInputBytes, 0);
+      ch.resumeReading();
+      await _until(() => ch.closed, 'soket tertutup');
+      expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
+      expect(ch.inputBytes, lessThan(19 * 1024 * 1024));
+    });
+
+    test('saat masih menyambung: perintahnya tidak pernah dikirim', () async {
+      final gate = Completer<void>();
+      final s = await create(
+        c: newClient(
+          dial: (h, p) async {
+            await gate.future;
+            return Socket.connect(h, p);
+          },
+        ),
+      );
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      await _settle(50);
+      sessions.remove(s);
+      s.dispose();
+      gate.complete();
+      await _settle(300);
+      expect(api.requestCount(''), 0);
+      expect(api.channels, isEmpty);
+    });
+
+    test('tepat setelah permintaan terkirim: kanalnya ikut ditutup', () async {
+      final s = await create();
+      sessions.remove(s);
+      // Server sudah menjawab 101, klien belum membacanya.
+      api.onChannel = (_) => s.dispose();
+      s
+        ..start()
+        ..terminal.resize(80, 24);
+      await _until(() => api.channels.isNotEmpty, 'permintaan');
+      await _until(() => api.channels.single.closed, 'soket tertutup');
+      expect(api.channels.single.inputs, isEmpty);
+    });
+
+    test('selagi keluaran masih banyak', () async {
+      final (s, ch) = await open();
+      for (var i = 0; i < 100; i++) {
+        ch.send(1, List.filled(32 * 1024, 65));
+      }
+      await _until(() => s.outputBacklog > 0, 'keluaran');
+      sessions.remove(s);
+      s.dispose();
+      final height = s.terminal.buffer.height;
+      await _until(() => ch.closed, 'soket tertutup');
+      expect(s.terminal.buffer.height, height);
+      expect(s.outputBacklog, 0);
+    });
+  });
+}
