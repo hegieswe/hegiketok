@@ -61,6 +61,10 @@ const _drawGap = Duration(milliseconds: 2);
 /// dan tampilkan teksnya.
 const _holdLimit = Duration(seconds: 2);
 
+/// Batas yang sama dihitung dari awal OSC, untuk program yang terus mencetak
+/// sedikit-sedikit. Cukup longgar untuk OSC 52 lewat jaringan lambat.
+const _holdTotal = Duration(seconds: 6);
+
 /// Jarak terpendek antara dua pesan ukuran (pembatas sedang diseret).
 const _resizeGap = Duration(milliseconds: 100);
 
@@ -313,6 +317,7 @@ class ExecSession implements TerminalSession {
     }
     if (reason != null) _dropInput();
     _lockReason.value = reason;
+    if (_disposed) return; // ditutup oleh pendengarnya
     _inputLocked.value = reason != null;
   }
 
@@ -362,6 +367,10 @@ class ExecSession implements TerminalSession {
   late final _stderr = _decoder();
   final _filter = TerminalOutputFilter();
   Timer? _holdTimer;
+
+  /// Lama OSC bernomor [_heldSequence] tertahan.
+  final _heldFor = Stopwatch();
+  int? _heldSequence;
   final _pending = ListQueue<String>();
   int _drawn = 0;
   Timer? _drawTimer;
@@ -396,12 +405,22 @@ class ExecSession implements TerminalSession {
     _queueOutput(_filter.add(text));
     if (_disposed) return;
     _holdTimer?.cancel();
-    _holdTimer = _filter.holdsText ? Timer(_holdLimit, _releaseHeld) : null;
+    _holdTimer = null;
+    if (!_filter.holdsText) return;
+    if (_heldSequence != _filter.sequence) {
+      _heldSequence = _filter.sequence;
+      _heldFor
+        ..reset()
+        ..start();
+    }
+    final left = _holdTotal - _heldFor.elapsed;
+    _holdTimer = Timer(left < _holdLimit ? left : _holdLimit, _releaseHeld);
   }
 
   void _releaseHeld() {
     // Selama dijeda, lanjutannya mungkin sudah menunggu di soket.
     if (_frames?.isPaused ?? false) {
+      _heldFor.reset();
       _holdTimer = Timer(_holdLimit, _releaseHeld);
     } else {
       _queueOutput(_filter.release());
@@ -459,6 +478,7 @@ class ExecSession implements TerminalSession {
     if (_status != null) return;
     _status = _describeStatus(data);
     _stop();
+    if (_disposed) return; // ditutup oleh pendengar [connected]
     _statusTimer = Timer(_statusGrace, _complete);
   }
 
@@ -590,10 +610,14 @@ class ExecSession implements TerminalSession {
     terminal
       ..onResize = null
       ..onOutput = null;
-    _connected.dispose();
-    _inputLocked.dispose();
-    _lockReason.dispose();
-    _ended.dispose();
+    // Bisa dipanggil dari salah satu pendengarnya, dan pemberitahu tidak boleh
+    // dibuang selagi berbunyi.
+    scheduleMicrotask(() {
+      _connected.dispose();
+      _inputLocked.dispose();
+      _lockReason.dispose();
+      _ended.dispose();
+    });
   }
 }
 
