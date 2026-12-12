@@ -40,6 +40,11 @@ enum ShellState {
   /// sini memakai konteks app.
   guaranteed,
 
+  /// Prompt shell kita aktif dan sudah diperiksa, tetapi masukan yang datang
+  /// lebih dulu mungkin sedang membuka shell lain tanpa dilaporkan. Hanya di
+  /// bash di bawah 4.4; satu Enter di prompt yang sepi memastikannya.
+  unconfirmed,
+
   /// Sebuah program berjalan (bisa juga shell lain): netral.
   running,
 
@@ -128,7 +133,11 @@ class ShellLaunch {
     switch (args[2]) {
       case 'prompt':
         _set(ShellState.guaranteed);
+      case 'oldprompt':
+        _old = _atPrompt = true;
+        _set(_ahead ? ShellState.unconfirmed : ShellState.guaranteed);
       case 'run':
+        _atPrompt = false;
         _set(ShellState.running);
       case 'changed':
         _set(ShellState.changed);
@@ -138,12 +147,29 @@ class ShellLaunch {
   static final _pasted = RegExp('\x1b\\[200~.*?\x1b\\[201~', dotAll: true);
   static final _enter = RegExp('[\r\n\x0f]');
 
+  // bash di bawah 4.4 tidak melaporkan `( … )`, jadi `(zsh)` yang sudah
+  // diketik sebelum prompt muncul membuka shell lain tanpa diketahui. Yang
+  // bisa diketahui app: apakah ada Enter yang dikirim saat prompt belum
+  // tampil. Enter di sini termasuk yang di dalam tempelan, karena bash lama
+  // menjalankannya juga.
+  bool _old = false, _atPrompt = false;
+
+  /// Mungkin ada baris yang belum dijalankan sejak prompt terakhir.
+  bool _ahead = false;
+
   /// Panggil untuk setiap masukan pengguna, sebelum dikirim ke PTY. Enter
   /// mengakhiri jaminan sampai prompt berikutnya, tanpa menunggu laporan
   /// shell.
   void onInput(String data) {
-    if (_state.value == ShellState.guaranteed &&
-        data.replaceAll(_pasted, '').contains(_enter)) {
+    final enters = _enter.allMatches(data).length;
+    if (enters > 0) {
+      // Dari prompt yang sepi: baris sebelumnya sudah habis dijalankan.
+      _ahead = !_atPrompt || enters > 1;
+      _atPrompt = false;
+    }
+    final state = _state.value;
+    if ((state == ShellState.guaranteed || state == ShellState.unconfirmed) &&
+        (_old ? data : data.replaceAll(_pasted, '')).contains(_enter)) {
       _set(ShellState.running);
     }
   }
@@ -1016,7 +1042,10 @@ _hegiketok_last() {
   if [[ $_hegiketok_state == start ]]; then _hegiketok_begin; fi
   _hegiketok_check
   _hegiketok_check_path
-  if [[ $_hegiketok_state == ok ]]; then _hegiketok_signal prompt; fi
+  if [[ $_hegiketok_state == ok ]]; then
+    # Tanpa PS0, `( … )` tidak dilaporkan: app memakai aturan lain.
+    if (( _hegiketok_version >= 404 )); then _hegiketok_signal prompt; else _hegiketok_signal oldprompt; fi
+  fi
   _hegiketok_stale
 }
 _hegiketok_finish() {

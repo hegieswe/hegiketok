@@ -314,7 +314,10 @@ class KubectlContext {
     }
     _shells.add(l);
     l.state.addListener(() {
-      if (l.state.value == ShellState.guaranteed) unawaited(verify());
+      final s = l.state.value;
+      if (s == ShellState.guaranteed || s == ShellState.unconfirmed) {
+        unawaited(verify());
+      }
     });
     return l;
   }

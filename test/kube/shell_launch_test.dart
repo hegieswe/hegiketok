@@ -513,6 +513,56 @@ echo PALSU-"OK"
     expect(l.state.value, ShellState.changed);
   });
 
+  test('bash lama: prompt sesudah Enter yang mendahuluinya belum dipastikan',
+      () async {
+    final l = await launch('/bin/bash');
+    final nonce = RegExp(r'hegiketok;([0-9a-f]{32});')
+        .firstMatch(File('${l.cleanup.single}/bashrc').readAsStringSync())![1]!;
+    var seq = 0;
+    ShellState osc(String kind) {
+      l.onOsc(kShellSignalOsc, ['hegiketok', nonce, kind, '${++seq}']);
+      return l.state.value;
+    }
+
+    ShellState input(String data) {
+      l.onInput(data);
+      return l.state.value;
+    }
+
+    expect(osc('oldprompt'), ShellState.guaranteed);
+    // Diketik biasa: tetap dijamin.
+    expect(input('ls'), ShellState.guaranteed);
+    expect(input('\r'), ShellState.running);
+    osc('run');
+    expect(osc('oldprompt'), ShellState.guaranteed);
+    // Enter dalam bentuk apa pun selagi perintah berjalan, atau sekaligus.
+    for (final enter in [
+      '(zsh)\r', '(zsh)\n', '\x0f', '\x1b[200~(zsh)\n\x1b[201~', //
+    ]) {
+      input('sleep 1\r');
+      osc('run');
+      expect(input(enter), ShellState.running);
+      expect(osc('oldprompt'), ShellState.unconfirmed, reason: enter);
+      expect(input('x'), ShellState.unconfirmed);
+      // Satu Enter di prompt yang sepi memulihkannya.
+      expect(input('\r'), ShellState.running);
+      expect(osc('oldprompt'), ShellState.guaranteed, reason: enter);
+    }
+    for (final paste in [
+      'true\r(zsh)\r',
+      'true\n(zsh)\n',
+      '\x1b[200~true\n(zsh)\n\x1b[201~',
+    ]) {
+      expect(input(paste), ShellState.running);
+      osc('run');
+      expect(osc('oldprompt'), ShellState.unconfirmed, reason: paste);
+      input('\r');
+      expect(osc('oldprompt'), ShellState.guaranteed);
+    }
+    osc('changed');
+    expect(osc('oldprompt'), ShellState.changed);
+  });
+
   for (final shell in ['zsh', 'bash', 'fish']) {
     final exe = _find(shell);
     final rcFile = switch (shell) {

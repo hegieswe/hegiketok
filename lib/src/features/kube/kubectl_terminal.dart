@@ -299,7 +299,9 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
   }
 
   void _onState() {
-    if (state == ShellState.guaranteed) _wasReady = true;
+    if (state == ShellState.guaranteed || state == ShellState.unconfirmed) {
+      _wasReady = true;
+    }
     _notify();
   }
 
