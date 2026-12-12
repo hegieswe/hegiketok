@@ -160,7 +160,11 @@ class _Status {
       for (final e in _maps(status[k])) {
         if (e['name'] != container) continue;
         c = e;
-        policy = specs == 'containers' ? spec['restartPolicy'] : null;
+        // Init container biasa yang gagal diulang, kecuali di pod `Never`.
+        policy = switch (spec['restartPolicy']) {
+          'Always' || 'OnFailure' when specs == 'initContainers' => 'OnFailure',
+          final p => specs.isEmpty ? null : p,
+        };
         // Sidecar: init container dengan restartPolicy sendiri.
         for (final s in _maps(spec[specs])) {
           if (s['name'] == container) policy = s['restartPolicy'] ?? policy;
@@ -1000,7 +1004,7 @@ class LogSession extends ChangeNotifier {
 
   /// [cut]: stream-nya masih mengalir saat diputus.
   void _endGone(_Reader r, {bool cut = false}) {
-    final lost = cut || r.broken || r.cursor.catching;
+    final lost = cut || r.broken || r.cursor.catching || _unopened(r);
     r.cut();
     if (lost && !r.done) {
       _mark(r, 'pod dihapus sebelum log-nya selesai dibaca; baris '
@@ -1009,6 +1013,22 @@ class LogSession extends ChangeNotifier {
     _unsettle(r);
     _state(r, LogSourceState.ended, 'Pod sudah dihapus.');
     _streamFreed();
+  }
+
+  /// Container-nya punya instans yang belum pernah dibuka (mis. hidup lagi
+  /// lalu menunggu tempat).
+  bool _unopened(_Reader r) {
+    final s = r.status;
+    if (_options.previous || s.instance == null) return false;
+    if (s.instance == r.finished || s.instance == r.instance) return false;
+    if (!r.everOpened) return true;
+    if (r.instance == null) return false; // tidak pasti, sudah ditandai
+    // Baris dari sesudah instans ini mulai: yang terbaca sudah dia.
+    final anchor = r.cursor.anchor;
+    final started = s.startedNanos;
+    return anchor == null ||
+        started == null ||
+        anchor < started + 1000000000;
   }
 
   void _statusChanged(_Reader r, _Status s) {
