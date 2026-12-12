@@ -11,9 +11,9 @@
 //    dalamnya tetap benar;
 // 4. berkas `KUBECONFIG` pengguna yang lain.
 //
-// Batas yang diketahui: kubectl membaca (3) dan (4) setiap kali dijalankan.
-// Berkas yang diubah sesudah [KubectlContext.create] langsung berlaku di
-// kubectl, sedangkan app baru mengikutinya saat disambungkan ulang.
+// kubectl membaca (3) dan (4) setiap kali dijalankan, sedangkan app baru
+// mengikuti perubahannya saat disambungkan ulang. [KubectlContext.verify]
+// membandingkan keduanya; shell memanggilnya di setiap prompt.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -26,6 +26,7 @@ import 'kube_access.dart';
 import 'kubeconfig.dart';
 import 'private_temp_dir.dart';
 import 'protection.dart';
+import 'shell_launch.dart';
 
 /// Konteks kubectl tidak bisa dijamin; [reason] untuk pengguna.
 class KubectlRefused implements Exception {
@@ -45,6 +46,10 @@ apiVersion: v1
 kind: Config
 current-context: hegiketok-terminal-sudah-ditutup
 ''';
+
+const _notWritten =
+    'Berkas konteks untuk kubectl tidak bisa dibuat. Periksa ruang disk dan '
+    'izin folder sementara, lalu coba lagi.';
 
 /// Koneksi serentak paling banyak lewat terowongan satu terminal.
 const _maxConnections = 64;
@@ -122,6 +127,17 @@ class KubectlContext {
   _ApiTunnel? _tunnel;
   Future<void>? _disposing;
 
+  /// Isi berkas konteks seperti ditulis app.
+  late final String _text;
+
+  /// Letak kubeconfig saat dibuat, untuk [verify].
+  late final ({String home, String? kubeconfig}) _location;
+  late final List<String> _files;
+  List<Object?>? _stamp;
+  Future<void>? _verifying;
+  final _shells = <ShellLaunch>[];
+  int _shellCount = 0;
+
   /// Nilai `KUBECONFIG`. Pakai lewat `kubectlShell` (terminal) atau
   /// `kubectlEnvironment` (kubectl yang dijalankan app).
   late final String kubeconfigEnv;
@@ -181,7 +197,15 @@ class KubectlContext {
     }
 
     try {
-      final files = await _files(ctx, await s.environment());
+      k._location = kubeconfigLocation(await s.environment());
+      check();
+      final merged = k._merged;
+      final extra = !merged.contains(ctx.sourcePath);
+      final files = k._files = {
+        for (final p in [ctx.sourcePath, if (!extra) ...merged])
+          File(p).absolute.path,
+      }.toList();
+      await k.verify();
       check();
       Uri? tunnel;
       if (viaBastion) {
@@ -202,7 +226,7 @@ class KubectlContext {
       check();
       final overlay = await dir.write(
         'konteks.yaml',
-        buildOverlay(ctx, namespace: namespace, tunnel: tunnel),
+        k._text = buildOverlay(ctx, namespace: namespace, tunnel: tunnel),
       );
       final paths = [overlay, closed, ...files];
       for (final p in paths) {
@@ -223,10 +247,7 @@ class KubectlContext {
       if (e is IOException) {
         // Teks galatnya hanya path dan alasan sistem, tetapi tidak berguna
         // bagi pengguna; sebutkan akibatnya.
-        throw const KubectlRefused(
-          'Berkas konteks untuk kubectl tidak bisa dibuat. Periksa ruang '
-          'disk dan izin folder sementara, lalu coba lagi.',
-        );
+        throw const KubectlRefused(_notWritten);
       }
       rethrow;
     }
@@ -239,6 +260,9 @@ class KubectlContext {
   /// Tutup terowongan dan hapus berkas konteksnya. Boleh berulang.
   Future<void> dispose() => _disposing ??= () async {
     _session.removeListener(_sync);
+    for (final l in _shells) {
+      l.invalidate();
+    }
     try {
       await _tunnel?.close();
     } finally {
@@ -246,53 +270,126 @@ class KubectlContext {
     }
   }();
 
+  /// Buka [shell] untuk konteks ini (lihat [kubectlShell]).
+  /// [ShellLaunch.state] sudah mencakup segalanya: juga [expired] dan
+  /// kubeconfig yang berubah di disk.
+  Future<ShellLaunch> openShell({
+    required String shell,
+    required String home,
+    Map<String, String>? environment,
+    @visibleForTesting Directory? base,
+  }) async {
+    void check() {
+      _sync();
+      if (_disposing != null || _expired.value != null) {
+        throw KubectlRefused(
+          _expired.value ?? 'Konteks kubectl ini sudah ditutup.',
+        );
+      }
+    }
+
+    check();
+    // Berkas konteks sendiri per shell: `use-context` di satu terminal, atau
+    // pemulihannya, tidak boleh memindahkan terminal lain.
+    final String own;
+    try {
+      own = await _dir!.write('konteks-${++_shellCount}.yaml', _text);
+    } on IOException {
+      throw const KubectlRefused(_notWritten);
+    }
+    check();
+    final l = await kubectlShell(
+      shell: shell,
+      kubeconfigEnv: [own, ...kubeconfigEnv.split(':').skip(1)].join(':'),
+      contextText: _text,
+      home: home,
+      environment: environment,
+      base: base,
+    );
+    try {
+      check();
+    } catch (_) {
+      await l.dispose();
+      rethrow;
+    }
+    _shells.add(l);
+    l.state.addListener(() {
+      if (l.state.value == ShellState.guaranteed) unawaited(verify());
+    });
+    return l;
+  }
+
+  List<String> get _merged => kubeconfigPaths(
+    home: _location.home,
+    kubeconfigEnv: _location.kubeconfig,
+  );
+
+  /// Bandingkan kubeconfig di disk dengan yang dipakai sesi, dan gugurkan
+  /// konteks ini bila server atau loginnya berbeda. Murah selama berkasnya
+  /// tidak berubah (satu `stat` per berkas). Perubahan entri lain tidak
+  /// menggugurkan. Panggil sebelum menjalankan kubectl tanpa shell.
+  Future<void> verify() => _verifying ??= _verify().whenComplete(
+    () => _verifying = null,
+  );
+
+  Future<void> _verify() async {
+    if (_expired.value != null || _disposing != null) return;
+    final stats = [for (final p in _files) await FileStat.stat(p)];
+    final stamp = <Object?>[
+      _session.context,
+      for (final s in stats) (s.type, s.modified, s.changed, s.size),
+    ];
+    if (listEquals(stamp, _stamp)) return;
+    final merged = _merged;
+    final source = _context.sourcePath;
+    // App mencari cluster dan pengguna di berkas konteksnya dulu, lalu di
+    // berkas KUBECONFIG lain menurut urutannya; urutan yang sama di [_files]
+    // membuat aturan "yang pertama menang" kubectl memberi hasil yang sama.
+    final load = await loadKubeconfigs(
+      home: _location.home,
+      kubeconfigEnv: _location.kubeconfig,
+      extraFiles: [if (!merged.contains(source)) source],
+    );
+    final now = load.contexts.where((c) => c.key == _context.key).firstOrNull;
+    if (_disposing != null) return;
+    if (now == null || !sameConnection(now, _session.context)) {
+      _expire(
+        'Kubeconfig untuk konteks "${_context.name}" sudah berubah sejak tab '
+        'ini tersambung, jadi kubectl bisa memakai cluster atau login lain. '
+        'Tekan "Sambungkan ulang", lalu coba lagi.',
+      );
+      return;
+    }
+    // Cap waktunya hanya sampai detik: berkas yang baru saja diubah bisa
+    // berubah lagi tanpa terlihat, jadi yang itu dibaca lagi lain kali.
+    final settled = DateTime.now().subtract(const Duration(seconds: 2));
+    _stamp = stats.every((s) => s.changed.isBefore(settled)) ? stamp : null;
+  }
+
+  void _expire(String why) {
+    if (_expired.value != null) return;
+    for (final l in _shells) {
+      l.invalidate();
+    }
+    _expired.value = why;
+  }
+
   void _sync() {
     if (_expired.value != null || _disposing != null) return;
     final now = _session.context;
     if (_session.disposed) {
-      _expired.value = 'Tab cluster ini sudah ditutup.';
+      _expire('Tab cluster ini sudah ditutup.');
     } else if (_session.routeIdentity != _route ||
         now.key != _context.key ||
         now.cluster.name != _context.cluster.name ||
         now.user.name != _context.user.name ||
         !sameEndpoint(now.cluster, _context.cluster)) {
-      _expired.value =
-          'Tab ini sudah pindah ke server, jalur, atau konteks lain, jadi '
-          'konteks kubectl ini tidak berlaku lagi. Buka yang baru.';
-    }
-    _tunnel?.sync();
-  }
-
-  /// Berkas kubeconfig untuk kubectl, berurutan, setelah dipastikan isinya
-  /// saat ini menghasilkan koneksi dan login yang sama dengan [ctx].
-  ///
-  /// App mencari cluster dan pengguna di berkas konteksnya dulu, lalu di
-  /// berkas `KUBECONFIG` lain menurut urutannya; urutan yang sama di sini
-  /// membuat aturan "yang pertama menang" kubectl memberi hasil yang sama.
-  static Future<List<String>> _files(
-    KubeContext ctx,
-    Map<String, String> environment,
-  ) async {
-    final (:home, :kubeconfig) = kubeconfigLocation(environment);
-    final merged = kubeconfigPaths(home: home, kubeconfigEnv: kubeconfig);
-    final extra = !merged.contains(ctx.sourcePath);
-    final load = await loadKubeconfigs(
-      home: home,
-      kubeconfigEnv: kubeconfig,
-      extraFiles: [if (extra) ctx.sourcePath],
-    );
-    final now = load.contexts.where((c) => c.key == ctx.key).firstOrNull;
-    if (now == null || !sameConnection(now, ctx)) {
-      throw KubectlRefused(
-        'Kubeconfig untuk konteks "${ctx.name}" sudah berubah sejak tab ini '
-        'tersambung, jadi kubectl bisa memakai cluster atau login lain. '
-        'Tekan "Sambungkan ulang", lalu coba lagi.',
+      _expire(
+        'Tab ini sudah pindah ke server, jalur, atau konteks lain, jadi '
+        'konteks kubectl ini tidak berlaku lagi. Buka yang baru.',
       );
     }
-    return {
-      for (final p in [ctx.sourcePath, if (!extra) ...merged])
-        File(p).absolute.path,
-    }.toList();
+    _tunnel?.sync();
   }
 
   /// Login yang dipilih app harus pasti sama dengan pilihan kubectl.
@@ -310,8 +407,10 @@ class KubectlContext {
       u.token != null || u.tokenFile != null,
       u.username != null || u.password != null,
       u.authProviderName != null,
-      // Sertifikat bersama token dikirim keduanya, oleh app dan kubectl.
-      exec && (u.clientCertData != null || u.clientCertFile != null),
+      // Sertifikat bersama token dikirim keduanya, oleh app dan kubectl;
+      // bersama plugin, app hanya memakai salah satunya.
+      (exec || u.authProviderName != null) &&
+          (u.clientCertData != null || u.clientCertFile != null),
     ].where((x) => x).length;
     if (ways > 1) {
       throw KubectlRefused(

@@ -1,18 +1,21 @@
 // Menjalankan shell pengguna sehingga `kubectl` di dalamnya memakai
 // KUBECONFIG dari app, walau rc pengguna menyetel yang lain.
 //
-// rc pengguna tetap dibaca, dari berkas pembungkus yang dibuat di folder
-// sementara. Sesudahnya KUBECONFIG dipasang lagi, dan penjaga di hook prompt
-// membedakan dua hal:
+// rc pengguna tetap dibaca, dari berkas pembungkus di folder sementara.
+// Sesudahnya KUBECONFIG dan berkas konteksnya dipastikan lagi, dan penjaga di
+// hook prompt membedakan dua hal:
 // - diubah hook (mis. direnv, kerangka prompt): dikembalikan;
 // - diubah perintah yang diketik (`export KUBECONFIG=…`): dihormati dan
 //   diberitahukan. Mengembalikannya diam-diam justru berbahaya: pengguna
 //   mengira sudah pindah cluster.
 //
-// Jaminan baru berlaku setelah [ShellSignal.ready]: rc yang menjalankan
-// `exec` ke shell lain atau tmux tidak pernah sampai ke penjaga.
+// Jaminannya berlaku per prompt ([ShellLaunch.state]): penjaga melapor di
+// setiap prompt, sesudah memeriksa. Shell lain (`exec zsh`, tmux, shell
+// bersarang) tidak punya penjaga, jadi tidak pernah kembali "dijamin".
 import 'dart:io';
 import 'dart:math';
+
+import 'package:flutter/foundation.dart';
 
 import 'private_temp_dir.dart';
 
@@ -25,22 +28,30 @@ class ShellRefused implements Exception {
   String toString() => reason;
 }
 
-/// Kode OSC privat yang dipakai penjaga untuk memberi tahu app.
+/// Kode OSC privat yang dipakai penjaga untuk melapor ke app.
 const kShellSignalOsc = '7717';
 
-enum ShellSignal {
-  /// rc selesai dan KUBECONFIG sudah dipastikan. Sebelum ini, app tidak boleh
-  /// mengatakan terminalnya menunjuk ke cluster mana pun.
-  ready,
+/// Yang boleh dikatakan app tentang terminal ini.
+enum ShellState {
+  /// rc masih berjalan, atau mengganti shell-nya: belum ada jaminan.
+  starting,
 
-  /// Pengguna mengubah KUBECONFIG atau berkas konteksnya (`use-context`):
-  /// tidak ada jaminan lagi.
+  /// Prompt shell kita aktif dan sudah diperiksa: `kubectl` yang diketik di
+  /// sini memakai konteks app.
+  guaranteed,
+
+  /// Sebuah program berjalan (bisa juga shell lain): netral.
+  running,
+
+  /// Kubeconfig, konteks, atau alias kubectl diubah: tidak ada jaminan lagi.
+  /// Final.
   changed,
 }
 
 /// Variabel yang mengalihkan kubectl atau helm dari kubeconfig-nya.
 const _redirects = [
   'KUBERNETES_MASTER',
+  'KUBECTL_COMMAND', // kubectl yang dijalankan kubecolor
   'HELM_KUBECONTEXT',
   'HELM_KUBEAPISERVER',
   'HELM_KUBETOKEN',
@@ -51,6 +62,14 @@ const _redirects = [
   'HELM_KUBEINSECURE_SKIP_TLS_VERIFY',
   'HELM_NAMESPACE',
 ];
+
+/// Milik terminal tempat app dijalankan, bukan terminal ini. rc memakainya
+/// untuk integrasi; `Apple_Terminal` misalnya memindahkan berkas riwayat.
+final _terminalOwned = RegExp(
+  r'^(TERM_PROGRAM.*|TERM_SESSION_ID|LC_TERMINAL.*|SHELL_SESSION.*|ITERM_.*'
+  r'|VSCODE_.*|KITTY_.*|WEZTERM_.*|GHOSTTY_.*|ALACRITTY_.*|KONSOLE_.*'
+  r'|WT_SESSION|VTE_VERSION|WINDOWID|TMUX|TMUX_PANE|STY)$',
+);
 
 /// [base] dengan kubeconfig kita dan tanpa variabel yang mengalihkannya.
 ///
@@ -69,41 +88,83 @@ Map<String, String> kubectlEnvironment(
 /// Cara menjalankan shell. [env] lengkap: jangan digabung dengan environment
 /// lain.
 class ShellLaunch {
-  ShellLaunch._(
-    this.executable,
-    this.args,
-    this.env,
-    this._dir,
-    this._nonce,
-  );
+  ShellLaunch._(this.executable, this.args, this.env, this._dir, this._nonce);
 
   final String executable;
   final List<String> args;
   final Map<String, String> env;
   final PrivateTempDir _dir;
 
-  /// Membuat keluaran program lain tidak bisa mengaku [ShellSignal.ready].
+  /// Membuat keluaran program lain tidak bisa mengaku sebagai penjaga.
   final String _nonce;
+
+  /// Nomor laporan terakhir. Laporan lama yang diputar ulang (mis. `cat`
+  /// rekaman sesi ini) diabaikan.
+  int _seq = 0;
+
+  /// Satu-satunya sumber untuk tampilan: hanya [ShellState.guaranteed] yang
+  /// boleh tampil sebagai "menunjuk ke cluster ini".
+  ValueListenable<ShellState> get state => _state;
+  final _state = ValueNotifier(ShellState.starting);
 
   /// Yang dihapus [dispose].
   List<String> get cleanup => [_dir.path];
 
-  /// Arti OSC [code] dengan [args] (`Terminal.onPrivateOSC`); null bila bukan
-  /// dari penjaga shell ini.
-  ShellSignal? signal(String code, List<String> args) =>
-      code == kShellSignalOsc &&
-          args.length == 3 &&
-          args[0] == 'hegiketok' &&
-          args[1] == _nonce
-      ? ShellSignal.values.asNameMap()[args[2]]
-      : null;
+  void _set(ShellState s) {
+    if (_state.value != ShellState.changed) _state.value = s;
+  }
+
+  /// Sambungkan ke `Terminal.onPrivateOSC`. OSC lain diabaikan.
+  void onOsc(String code, List<String> args) {
+    if (code != kShellSignalOsc ||
+        args.length != 4 ||
+        args[0] != 'hegiketok' ||
+        args[1] != _nonce) {
+      return;
+    }
+    final seq = int.tryParse(args[3]);
+    if (seq == null || seq <= _seq) return;
+    _seq = seq;
+    switch (args[2]) {
+      case 'prompt':
+        _set(ShellState.guaranteed);
+      case 'run':
+        _set(ShellState.running);
+      case 'changed':
+        _set(ShellState.changed);
+    }
+  }
+
+  static final _pasted = RegExp('\x1b\\[200~.*?\x1b\\[201~', dotAll: true);
+  static final _enter = RegExp('[\r\n\x0f]');
+
+  /// Panggil untuk setiap masukan pengguna, sebelum dikirim ke PTY. Enter
+  /// mengakhiri jaminan sampai prompt berikutnya, tanpa menunggu laporan
+  /// shell.
+  void onInput(String data) {
+    if (_state.value == ShellState.guaranteed &&
+        data.replaceAll(_pasted, '').contains(_enter)) {
+      _set(ShellState.running);
+    }
+  }
+
+  /// Jaminan gugur karena hal di luar shell (mis. sesinya pindah server).
+  void invalidate() => _set(ShellState.changed);
 
   /// Panggil setelah shell berhenti.
-  Future<void> dispose() => _dir.dispose();
+  Future<void> dispose() {
+    invalidate();
+    return _dir.dispose();
+  }
 }
 
 /// Siapkan [shell] (path lengkap ke zsh, bash, atau fish) sebagai shell
 /// interaktif dengan rc di [home]. Melempar [ShellRefused] untuk shell lain.
+///
+/// [contextText] adalah isi berkas konteks (yang pertama di
+/// [kubeconfigEnv]) seperti ditulis app. Tidak dibaca dari berkasnya: rc atau
+/// terminal lain bisa sudah mengubahnya. Untuk konteks tab cluster, pakai
+/// `KubectlContext.openShell`.
 ///
 /// [environment] adalah environment dasarnya (bawaan: milik app). `ZDOTDIR`
 /// pengguna dibaca dari sana.
@@ -111,6 +172,7 @@ Future<ShellLaunch> kubectlShell({
   required String shell,
   required String kubeconfigEnv,
   required String home,
+  required String contextText,
   Map<String, String>? environment,
   Directory? base,
 }) async {
@@ -127,7 +189,7 @@ Future<ShellLaunch> kubectlShell({
       'Shell "$shell" tidak ditemukan. Periksa shell login Anda (\$SHELL).',
     );
   }
-  for (final v in [shell, kubeconfigEnv, home]) {
+  for (final v in [shell, kubeconfigEnv, home, contextText]) {
     if (v.isEmpty || v.contains('\x00')) {
       throw const ShellRefused('Path untuk terminal kubectl tidak valid.');
     }
@@ -135,7 +197,8 @@ Future<ShellLaunch> kubectlShell({
   final env = kubectlEnvironment(
     environment ?? Platform.environment,
     kubeconfigEnv,
-  )..['HOME'] = home;
+  )..removeWhere((k, _) => _terminalOwned.hasMatch(k));
+  env['HOME'] = home;
   final random = Random.secure();
   final nonce = [
     for (var i = 0; i < 16; i++)
@@ -144,14 +207,30 @@ Future<ShellLaunch> kubectlShell({
 
   final dir = await PrivateTempDir.create(base: base);
   try {
+    final zdotdir = env['ZDOTDIR'];
+    final quote = kind == 'fish' ? _fishQuote : _quote;
+    final values = {
+      'KUBECONFIG': quote(kubeconfigEnv),
+      'OVERLAY': quote(kubeconfigEnv.split(':').first),
+      // fish membandingkan tanpa baris baru di akhir.
+      'TEXT': quote(kind == 'fish' ? contextText.trimRight() : contextText),
+      'DIR': quote(dir.path),
+      'ZSET': zdotdir == null ? '0' : '1',
+      'ZDIR': quote(zdotdir ?? ''),
+      'OSC': kShellSignalOsc,
+      'NONCE': nonce,
+      'REDIRECTS': _redirects.join(' '),
+      'REDIRECTED': '"${_redirects.map((n) => '\${$n-}').join()}"',
+      for (final e in _notes.entries) e.key: quote('HegiKetok: ${e.value}'),
+    };
+    String fill(String script) => script.replaceAllMapped(
+      RegExp('@@([A-Z]+)@@'),
+      (m) => values[m[1]] ?? (throw StateError('@@${m[1]}@@')),
+    );
     final List<String> args;
     switch (kind) {
       case 'zsh':
-        final zdotdir = env['ZDOTDIR'];
-        await dir.write(
-          '.zshenv',
-          _zshenv(kubeconfigEnv, nonce, dir.path, zdotdir),
-        );
+        await dir.write('.zshenv', '${fill(_zsh)}\n${_zshFile('.zshenv')}');
         for (final name in ['.zprofile', '.zshrc', '.zlogin']) {
           await dir.write(name, _zshFile(name));
         }
@@ -159,10 +238,9 @@ Future<ShellLaunch> kubectlShell({
         // Login dan interaktif, sama seperti environment yang dibaca app.
         args = ['-l', '-i'];
       case 'bash':
-        final f = await dir.write('bashrc', _bash(kubeconfigEnv, nonce));
-        args = ['--init-file', f, '-i'];
+        args = ['--init-file', await dir.write('bashrc', fill(_bash)), '-i'];
       default:
-        final f = await dir.write('init.fish', _fish(kubeconfigEnv, nonce));
+        final f = await dir.write('init.fish', fill(_fish));
         args = ['-l', '-i', '--init-command', 'source ${_fishQuote(f)}'];
     }
     return ShellLaunch._(shell, args, env, dir, nonce);
@@ -178,207 +256,267 @@ String _quote(String s) => "'${s.replaceAll("'", r"'\''")}'";
 String _fishQuote(String s) =>
     "'${s.replaceAll(r'\', r'\\').replaceAll("'", r"\'")}'";
 
-String _overlayOf(String kubeconfigEnv) => kubeconfigEnv.split(':').first;
+const _notes = {
+  'NRC':
+      'berkas rc Anda menyetel KUBECONFIG. Di terminal ini yang berlaku tetap '
+      'cluster di judulnya, tetapi shell baru yang dibuka dari sini (zsh, '
+      'bash, tmux) membaca rc lagi dan memakai KUBECONFIG dari rc.',
+  'NRESTORED':
+      'berkas rc Anda mengubah konteks atau namespace kubectl (kubectl '
+      'config). Di terminal ini dikembalikan ke cluster di judulnya.',
+  'NHOOK':
+      'sebuah hook shell mengubah KUBECONFIG atau variabel kubectl/helm. '
+      'Nilainya dikembalikan ke cluster di judul terminal ini.',
+  'NCHANGED':
+      'KUBECONFIG atau variabel kubectl/helm diubah. kubectl di terminal ini '
+      'tidak lagi dijamin menunjuk ke cluster di judulnya. Buka terminal '
+      'baru untuk jaminan itu.',
+  'NCONTEXT':
+      'berkas konteks terminal ini berubah atau hilang (mis. karena kubectl '
+      'config use-context). kubectl di sini tidak lagi dijamin menunjuk ke '
+      'cluster di judulnya. Buka terminal baru untuk jaminan itu.',
+  'NREMOVED':
+      'alias atau fungsi ini tidak bisa dipastikan menjalankan kubectl pada '
+      'cluster di judul terminal, jadi tidak dipakai di sini:',
+  'NOTHERS':
+      'alias ini memilih cluster atau namespace sendiri, bukan yang di judul '
+      'terminal ini:',
+  'NLATE':
+      'alias atau fungsi ini berubah dan tidak bisa dipastikan menjalankan '
+      'kubectl pada cluster di judul terminal. Tidak ada jaminan lagi di '
+      'terminal ini:',
+  'NSCRIPT':
+      'kubectl di PATH adalah skrip, bukan program kubectl. App tidak bisa '
+      'memastikan cluster yang dipilihnya:',
+  'NREFUSED':
+      'berkas rc Anda mengunci (readonly) KUBECONFIG, variabel kubectl/helm, '
+      'atau fungsi kubectl, jadi app tidak bisa memastikan kubectl menunjuk '
+      'ke cluster ini. Terminal ditutup. Hapus kunci itu dari rc, lalu buka '
+      'lagi.',
+};
 
-// Teks untuk pengguna; tanpa kutip tunggal agar aman di ketiga shell.
-const _noteRc =
-    'HegiKetok: berkas rc Anda menyetel KUBECONFIG. Di terminal ini yang '
-    'berlaku tetap cluster di judulnya, tetapi shell baru yang dibuka dari '
-    'sini (zsh, bash, tmux) membaca rc lagi dan memakai KUBECONFIG dari rc.';
-const _noteHook =
-    'HegiKetok: sebuah hook shell mengubah KUBECONFIG. Nilainya '
-    'dikembalikan ke cluster di judul terminal ini.';
-const _noteChanged =
-    'HegiKetok: KUBECONFIG diubah. kubectl di terminal ini tidak lagi dijamin '
-    'menunjuk ke cluster di judulnya.';
-const _noteBack = 'HegiKetok: KUBECONFIG kembali ke cluster di judul terminal.';
-const _noteContext =
-    'HegiKetok: berkas konteks terminal ini berubah atau hilang (mis. karena '
-    'kubectl config use-context). kubectl di sini tidak lagi dijamin menunjuk '
-    'ke cluster di judulnya.';
-const _noteRemoved =
-    'HegiKetok: alias atau fungsi ini memilih cluster atau namespace sendiri, '
-    'jadi tidak dipakai di terminal ini:';
-const _noteOthers =
-    'HegiKetok: alias ini memilih cluster atau namespace sendiri, bukan yang '
-    'di judul terminal ini:';
-const _noteLate =
-    'HegiKetok: alias atau fungsi ini kini memilih cluster atau namespace '
-    'sendiri, bukan yang di judul terminal ini:';
-const _noteRefused =
-    'HegiKetok: KUBECONFIG dikunci (readonly) oleh berkas rc Anda, jadi app '
-    'tidak bisa memastikan kubectl menunjuk ke cluster ini. Terminal ditutup. '
-    'Hapus readonly/typeset -r untuk KUBECONFIG dari rc, lalu buka lagi.';
-
-const _tools = 'kubectl oc helm k';
-
-/// Awal tiap fungsi zsh: opsi pengguna tidak berlaku di dalamnya. Ditulis
-/// langsung, bukan lewat `eval`, yang akan memakai alias pengguna.
-const _zshSafe =
-    'builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset '
-    'no_xtrace no_all_export extended_glob';
+// Alias dan fungsi bernama kubectl, k, oc, dan helm memakai daftar yang
+// DIIZINKAN: hanya yang berujung di alat aslinya (atau kubecolor) tanpa
+// pilihan cluster/namespace. Argumen lain boleh asal polos; opsi pendek
+// hanya -o dan -v, karena -s, -n, dan -A bisa digabung dengan yang lain.
 
 // --- zsh --------------------------------------------------------------------
 
 /// Dibaca paling awal: fungsinya di-parse sebelum alias dan opsi pengguna ada.
-String _zshenv(
-  String kubeconfigEnv,
-  String nonce,
-  String dir,
-  String? zdotdir,
-) =>
-    '''
+const _zsh = r'''
 # Dibuat HegiKetok, dihapus saat terminal ditutup.
-typeset -g _hegiketok_bound=1 _hegiketok_ready=0 _hegiketok_rc=0
-typeset -g _hegiketok_hooked=0 _hegiketok_edited=0 _hegiketok_seen= _hegiketok_text=
-typeset -g _hegiketok_zset=${zdotdir == null ? 0 : 1} _hegiketok_zdir=${_quote(zdotdir ?? '')}
+typeset -g _hegiketok_state=start _hegiketok_rc=0 _hegiketok_hooked=0 _hegiketok_seq=0
+typeset -g _hegiketok_text= _hegiketok_word= _hegiketok_path= _hegiketok_script=
+typeset -g _hegiketok_zset=@@ZSET@@ _hegiketok_zdir=@@ZDIR@@
 
+# Opsi pengguna tidak berlaku di fungsi-fungsi ini dan yang dipanggilnya.
+# Ditulis di tiap pintu masuk, bukan lewat eval: eval memakai alias pengguna.
 _hegiketok_user_dir() {
-  if [[ \$_hegiketok_zset == 1 ]]; then ZDOTDIR="\$_hegiketok_zdir"; else builtin unset ZDOTDIR; fi
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var
+  if [[ $_hegiketok_zset == 1 ]]; then ZDOTDIR="$_hegiketok_zdir"; else builtin unset ZDOTDIR; fi
+  _hegiketok_home
 }
 _hegiketok_our_dir() {
-  if [[ -n "\${ZDOTDIR+x}" ]]; then
-    _hegiketok_zset=1; _hegiketok_zdir="\$ZDOTDIR"
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var
+  if [[ -n "${ZDOTDIR+x}" ]]; then
+    _hegiketok_zset=1; _hegiketok_zdir="$ZDOTDIR"
   else
     _hegiketok_zset=0; _hegiketok_zdir=
   fi
-  ZDOTDIR=${_quote(dir)}
+  ZDOTDIR=@@DIR@@
 }
 # /etc/zshrc menaruh riwayat di ZDOTDIR, yang saat itu masih folder ini.
-_hegiketok_history() {
-  if [[ "\${HISTFILE-}" == ${_quote('$dir/.zsh_history')} ]]; then
-    HISTFILE="\${ZDOTDIR:-\$HOME}/.zsh_history"
-  fi
+_hegiketok_home() {
+  local n d=@@DIR@@
+  for n in HISTFILE SHELL_SESSION_DIR SHELL_SESSION_FILE SHELL_SESSION_HISTFILE \
+      SHELL_SESSION_HISTFILE_NEW SHELL_SESSION_HISTFILE_SHARED SHELL_SESSION_TIMESTAMP_FILE; do
+    if [[ "${(P)n-}" == "$d"/* ]]; then
+      : "${(P)n::=${ZDOTDIR:-$HOME}${${(P)n}#"$d"}}"
+    fi
+  done
 }
 _hegiketok_ours() {
-  [[ "\${KUBECONFIG-}" == ${_quote(kubeconfigEnv)} && "\${KUBERC-}" == off \\
-    && "\${(t)KUBECONFIG}" == *export* && "\${(t)KUBERC}" == *export* ]]
+  [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ && "${KUBERC-}" == off && -z @@REDIRECTED@@ \
+    && "${(t)KUBECONFIG}" == *export* && "${(t)KUBERC}" == *export* ]]
 }
 _hegiketok_set() {
-  [[ "\${(t)KUBECONFIG}\${(t)KUBERC}" == *readonly* ]] && return 1
-  builtin unset KUBECONFIG KUBERC
-  builtin typeset -gx KUBECONFIG=${_quote(kubeconfigEnv)} KUBERC=off
+  local n
+  for n in KUBECONFIG KUBERC @@REDIRECTS@@; do
+    [[ "${(Pt)n}" == *readonly* ]] && return 1
+    builtin unset "$n"
+  done
+  builtin typeset -gx KUBECONFIG=@@KUBECONFIG@@ KUBERC=off
   _hegiketok_ours
 }
-_hegiketok_note() { builtin print -ru2 -- "\$1"; }
-_hegiketok_signal() { builtin printf '\\e]$kShellSignalOsc;hegiketok;$nonce;%s\\a' "\$1"; }
-_hegiketok_file() { _hegiketok_text="\$(<${_quote(_overlayOf(kubeconfigEnv))})" 2>/dev/null; }
-_hegiketok_redirects() {
-  [[ "\$1" == *--(context|kubeconfig|cluster|server|user|token|as|namespace|kube-context|kube-apiserver|kube-token)([[:space:]=]*|) \\
-    || "\$1" == *KUBECONFIG=* ]]
+_hegiketok_note() { builtin print -ru2 -- "$1"; }
+_hegiketok_signal() {
+  (( _hegiketok_seq += 1 ))
+  builtin printf '\e]@@OSC@@;hegiketok;@@NONCE@@;%s;%s\a' "$1" "$_hegiketok_seq"
 }
-_hegiketok_tool() {
-  _hegiketok_redirects "\${aliases[\$1]-}" || _hegiketok_redirects "\${galiases[\$1]-}" \\
-    || _hegiketok_redirects "\${functions[\$1]-}" \\
-    || [[ "\${aliases[\$1]-}" == *[[:space:]]-[ns][[:space:]=]* ]]
+_hegiketok_changed() {
+  _hegiketok_state=changed
+  _hegiketok_signal changed
+  _hegiketok_note "$1"
+}
+_hegiketok_refuse() { _hegiketok_note @@NREFUSED@@; builtin exit 1; }
+_hegiketok_intact() {
+  _hegiketok_text=
+  { IFS= builtin read -rd '' _hegiketok_text < @@OVERLAY@@ } 2>/dev/null
+  [[ "$_hegiketok_text" == @@TEXT@@ ]]
+}
+# Kata pertama dari perintah polos $1 ke _hegiketok_word; gagal bila memuat
+# pilihan cluster atau apa pun selain kata dan opsi polos.
+_hegiketok_plain() {
+  local -a w
+  local a
+  [[ "$1" == *[^[:alnum:][:space:]./:=_,@%+\\-]* ]] && return 1
+  w=(${=1})
+  while [[ "${w[1]-}" == (command|noglob|nocorrect) ]]; do shift w; done
+  _hegiketok_word="${${w[1]-}#\\}"
+  [[ -n "$_hegiketok_word" && "$_hegiketok_word" != *[=/\\]* ]] || return 1
+  shift w
+  for a in "${w[@]}"; do
+    case "$a" in
+      *\\*) return 1 ;;
+      --(context|kubeconfig|cluster|server|user|username|password|token|as|as-*|namespace|all-namespaces|kube-*|certificate-authority|client-*|insecure-*|tls-*)(|=*)) return 1 ;;
+      --*|-[ov]*) ;;
+      -*) return 1 ;;
+    esac
+  done
+  return 0
+}
+_hegiketok_bad() {
+  local n="$1" v seen=' '
+  while :; do
+    if [[ "$seen" != *" $n "* ]] && (( ${+aliases[$n]} || ${+galiases[$n]} )); then
+      seen+="$n "
+      v="${aliases[$n]-${galiases[$n]-}}"
+    elif (( ${+functions[$n]} )); then
+      [[ "$seen" == *" $n() "* ]] && return 0
+      seen+="$n() "
+      v="${functions[$n]}"
+      [[ "$v" == *'"$@"' && "$v" != *$'\n'* ]] || return 0
+      v="${v%\"\$@\"}"
+      if [[ "${v##[[:space:]]#}" == command[[:space:]]* ]]; then
+        _hegiketok_plain "$v" || return 0
+        [[ "$_hegiketok_word" == (kubectl|oc|helm|kubecolor) ]] && return 1
+        return 0
+      fi
+    elif [[ "$n" == (kubectl|oc|helm|kubecolor) || ( "$n" == k && "$1" == k && "$seen" == ' ' ) ]]; then
+      return 1
+    else
+      return 0
+    fi
+    _hegiketok_plain "$v" || return 0
+    n="$_hegiketok_word"
+  done
+}
+_hegiketok_check_path() {
+  [[ "$PATH" == "$_hegiketok_path" ]] && return
+  _hegiketok_path="$PATH"
+  local f="${commands[kubectl]-}" b=
+  [[ -n "$f" && "$f" != "$_hegiketok_script" ]] || return
+  { builtin read -u 0 -k 2 b < "$f" } 2>/dev/null
+  if [[ "$b" == '#!' ]]; then
+    _hegiketok_script="$f"
+    _hegiketok_note @@NSCRIPT@@" $f"
+  fi
+}
+_hegiketok_check() {
+  [[ $_hegiketok_state == ok ]] || return 0
+  if ! _hegiketok_intact; then _hegiketok_changed @@NCONTEXT@@; return; fi
+  local n; local -a bad
+  for n in kubectl k oc helm; do _hegiketok_bad "$n" && bad+=("\"$n\""); done
+  (( $#bad )) && _hegiketok_changed @@NLATE@@" $bad"
+  return 0
+}
+# Yang berbeda di sini diubah oleh hook, bukan oleh perintah pengguna.
+_hegiketok_enforce() {
+  [[ $_hegiketok_state != changed ]] || return 0
+  _hegiketok_ours && return 0
+  _hegiketok_set || _hegiketok_refuse
+  if [[ $_hegiketok_hooked == 0 ]]; then
+    _hegiketok_hooked=1
+    _hegiketok_note @@NHOOK@@
+  fi
 }
 _hegiketok_arrange() {
   local h
   for h in precmd preexec chpwd; do
     # Fungsi polos berjalan sebelum daftar hook: jadikan bagian daftarnya.
-    if (( \${+functions[\$h]} )); then
-      [[ "\${functions[\$h]}" == "builtin autoload"* ]] && builtin autoload +X "\$h"
-      functions[_hegiketok_user_\$h]="\${functions[\$h]}"
-      builtin unfunction "\$h"
-      set -A \${h}_functions _hegiketok_user_\$h "\${(@)\${(P)\${:-\${h}_functions}}:#_hegiketok_user_*}"
+    if (( ${+functions[$h]} )); then
+      [[ "${functions[$h]}" == "builtin autoload"* ]] && builtin autoload +X "$h"
+      functions[_hegiketok_user_$h]="${functions[$h]}"
+      builtin unfunction "$h"
+      set -A ${h}_functions _hegiketok_user_$h "${(@)${(P)${:-${h}_functions}}:#_hegiketok_user_*}"
     fi
-    set -A \${h}_functions _hegiketok_first_\$h \\
-      "\${(@)\${(P)\${:-\${h}_functions}}:#(_hegiketok_first*|_hegiketok_last_*|)}" _hegiketok_last_\$h
+    set -A ${h}_functions _hegiketok_first_$h \
+      "${(@)${(P)${:-${h}_functions}}:#(_hegiketok_first_*|_hegiketok_last_*|)}" _hegiketok_last_$h
   done
 }
-# Sebelum hook lain: yang berbeda di sini diubah oleh perintah pengguna.
-_hegiketok_first() {
-  $_zshSafe
-  # Antara prompt dan perintah tidak ada perintah pengguna: itu hook yang baru
-  # dipasang di belakang penjaga, atau widget.
-  if [[ \$1 == preexec ]]; then
-    _hegiketok_ours || _hegiketok_hooked=0
-    _hegiketok_enforce
-    return
+_hegiketok_begin() {
+  local n; local -a bad
+  if ! _hegiketok_intact; then
+    ( builtin umask 077; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
+    _hegiketok_intact || _hegiketok_refuse
+    _hegiketok_note @@NRESTORED@@
   fi
-  if [[ \$_hegiketok_bound == 1 ]]; then
-    _hegiketok_ours && return
-    _hegiketok_bound=0
-    _hegiketok_note ${_quote(_noteChanged)}
-    _hegiketok_signal changed
-  elif _hegiketok_ours; then
-    _hegiketok_bound=1
-    _hegiketok_note ${_quote(_noteBack)}
-  fi
+  for n in kubectl k oc helm; do _hegiketok_bad "$n" && bad+=("$n"); done
+  for n in $bad; do
+    builtin unalias -- "$n"
+    builtin unfunction -- "$n"
+  done 2>/dev/null
+  for n in $bad; do _hegiketok_bad "$n" && _hegiketok_refuse; done
+  (( $#bad )) && _hegiketok_note @@NREMOVED@@" ${(j:, :)bad}"
+  bad=()
+  for n in "${(@k)aliases}"; do
+    [[ "${aliases[$n]}" == (|*[^[:alnum:]])(kubectl|helm|oc)(|[^[:alnum:]]*) ]] || continue
+    _hegiketok_plain "${aliases[$n]}" || [[ "${aliases[$n]}" != *(--(context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|[[:space:]]-[ns])* ]] || bad+=("$n")
+  done
+  (( $#bad )) && _hegiketok_note @@NOTHERS@@" ${(j:, :)bad}"
+  [[ $_hegiketok_rc == 1 ]] && _hegiketok_note @@NRC@@
+  _hegiketok_state=ok
 }
-# Sesudah hook lain: yang berbeda di sini diubah oleh hook.
-_hegiketok_enforce() {
-  [[ \$_hegiketok_bound == 1 ]] || return 0
-  _hegiketok_ours && return 0
-  if ! _hegiketok_set; then
-    _hegiketok_note ${_quote(_noteRefused)}
-    builtin exit 1
-  fi
-  if [[ \$_hegiketok_hooked == 0 ]]; then
-    _hegiketok_hooked=1
-    _hegiketok_note ${_quote(_noteHook)}
-  fi
+_hegiketok_first_precmd() {
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
+  [[ $_hegiketok_state == ok ]] && ! _hegiketok_ours && _hegiketok_changed @@NCHANGED@@
+  return 0
 }
-_hegiketok_context() {
-  _hegiketok_file
-  if [[ "\$_hegiketok_text" == "\$_hegiketok_seen" ]]; then
-    _hegiketok_edited=0
-  elif [[ \$_hegiketok_edited == 0 ]]; then
-    _hegiketok_edited=1
-    _hegiketok_note ${_quote(_noteContext)}
-    _hegiketok_signal changed
-  fi
+_hegiketok_first_chpwd() { _hegiketok_first_precmd; }
+# Antara prompt dan perintah tidak ada perintah pengguna: itu hook yang baru
+# dipasang di belakang penjaga, atau widget.
+_hegiketok_first_preexec() {
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
+  [[ $_hegiketok_state == ok ]] && ! _hegiketok_ours && _hegiketok_hooked=0
+  _hegiketok_enforce
 }
-_hegiketok_first_precmd() { _hegiketok_first precmd; }
-_hegiketok_first_chpwd() { _hegiketok_first chpwd; }
-_hegiketok_first_preexec() { _hegiketok_first preexec; }
-_hegiketok_last_chpwd() { $_zshSafe; _hegiketok_enforce; }
-_hegiketok_last_preexec() { $_zshSafe; _hegiketok_enforce; _hegiketok_context; }
+_hegiketok_last_chpwd() {
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
+  _hegiketok_enforce
+}
+_hegiketok_last_preexec() {
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
+  _hegiketok_enforce
+  _hegiketok_check
+  _hegiketok_signal run
+}
 _hegiketok_last_precmd() {
-  $_zshSafe
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
   _hegiketok_enforce
   _hegiketok_arrange
-  local n; local -a bad
-  for n in $_tools; do
-    _hegiketok_tool "\$n" && bad+=("\\"\$n\\"")
-  done
-  if [[ \$_hegiketok_ready == 0 ]]; then
-    for n in \${bad//\\"/}; do
-      builtin unalias -- "\$n" 2>/dev/null
-      builtin unfunction -- "\$n" 2>/dev/null
-    done
-    (( \$#bad )) && _hegiketok_note ${_quote(_noteRemoved)}" \$bad"
-    bad=()
-    for n in "\${(@k)aliases}"; do
-      [[ "\${aliases[\$n]}" == (|*[^[:alnum:]])(kubectl|helm|oc)(|[^[:alnum:]]*) ]] && _hegiketok_redirects "\${aliases[\$n]}" && bad+=("\\"\$n\\"")
-    done
-    (( \$#bad )) && _hegiketok_note ${_quote(_noteOthers)}" \$bad"
-    [[ \$_hegiketok_rc == 1 ]] && _hegiketok_note ${_quote(_noteRc)}
-    _hegiketok_ready=1
-    _hegiketok_signal ready
-  elif (( \$#bad )) && [[ \$_hegiketok_ready == 1 ]]; then
-    _hegiketok_ready=2
-    _hegiketok_note ${_quote(_noteLate)}" \$bad"
-  fi
-  _hegiketok_context
+  if [[ $_hegiketok_state == start ]]; then _hegiketok_begin; else _hegiketok_check; fi
+  _hegiketok_check_path
+  [[ $_hegiketok_state == ok ]] && _hegiketok_signal prompt
+  return 0
 }
 _hegiketok_finish() {
-  $_zshSafe
-  local n
-  for n in ${_redirects.join(' ')}; do
-    [[ "\${(Pt)n}" == *readonly* ]] || builtin unset "\$n"
-  done
-  if [[ "\${KUBECONFIG-}" != ${_quote(kubeconfigEnv)} ]]; then _hegiketok_rc=1; fi
-  if ! _hegiketok_set; then
-    _hegiketok_note ${_quote(_noteRefused)}
-    builtin exit 1
-  fi
-  _hegiketok_file
-  _hegiketok_seen="\$_hegiketok_text"
+  builtin emulate -L zsh; builtin setopt no_err_exit no_err_return unset no_xtrace no_all_export no_warn_create_global no_warn_nested_var extended_glob
+  [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ ]] || _hegiketok_rc=1
+  _hegiketok_set || _hegiketok_refuse
+  _hegiketok_home
   _hegiketok_arrange
 }
-
-${_zshFile('.zshenv')}''';
+''';
 
 /// Baca berkas pengguna [name] di tingkat teratas (bukan di dalam fungsi,
 /// supaya `typeset` di sana tetap global) dengan `ZDOTDIR`-nya sendiri.
@@ -386,12 +524,12 @@ ${_zshFile('.zshenv')}''';
 String _zshFile(String name) =>
     '''
 \\_hegiketok_user_dir
-${name == '.zshrc' ? '\\_hegiketok_history\n' : ''}{
+{
   if [[ -r "\${ZDOTDIR:-\$HOME}/$name" ]]; then
     \\. "\${ZDOTDIR:-\$HOME}/$name"
   fi
 } always {
-  (( TRY_BLOCK_ERROR = 0 ))
+  TRY_BLOCK_ERROR=0
   ${name == '.zlogin' ? '\\_hegiketok_finish' : '\\_hegiketok_our_dir'}
 }
 ''';
@@ -399,265 +537,446 @@ ${name == '.zshrc' ? '\\_hegiketok_history\n' : ''}{
 // --- bash -------------------------------------------------------------------
 
 /// bash 3.2 (bawaan macOS) ke atas. `--init-file` tidak dibaca shell login,
-/// jadi berkas loginnya dibaca dari sini.
-String _bash(String kubeconfigEnv, String nonce) =>
-    '''
+/// jadi berkas loginnya dibaca dari sini; `shopt login_shell` tetap mati dan
+/// `.bash_logout` tidak dijalankan.
+///
+/// Perintah yang mulai berjalan diketahui dari PS0 (bash 4.4+) atau trap
+/// DEBUG yang membungkus milik pengguna. Di `$( )`, bash 3.2 memakai alias
+/// pengguna saat dijalankan: perintah di sana selalu diawali `\`.
+const _bash = r'''
 # Dibuat HegiKetok, dihapus saat terminal ditutup.
-_hegiketok_bound=1 _hegiketok_ready=0 _hegiketok_rc=0
-_hegiketok_hooked=0 _hegiketok_edited=0 _hegiketok_seen= _hegiketok_text=
+_hegiketok_state=start _hegiketok_rc=0 _hegiketok_hooked=0 _hegiketok_seq=0
+_hegiketok_text= _hegiketok_word= _hegiketok_path= _hegiketok_script= _hegiketok_at=0 _hegiketok_trap=
+_hegiketok_version=$(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))
+_hegiketok_tail=_hegiketok_last
+if (( _hegiketok_version < 404 )); then
+  # trap DEBUG tidak terlihat dari dalam fungsi, jadi dipasang di sini.
+  _hegiketok_tail='_hegiketok_last; _hegiketok_trap="$(\builtin trap -p DEBUG)"; _hegiketok_wrap && \builtin trap -- "$_hegiketok_trap" DEBUG; _hegiketok_at=1'
+fi
 
+# Sifat KUBECONFIG dan KUBERC, mis. "x x".
 _hegiketok_flags() {
-  local d
-  d="\$(\\builtin declare -p "\$1" 2>/dev/null)" || return 0
-  d="\${d#declare -}"
-  builtin printf '%s' "\${d%% *}"
+  if (( _hegiketok_version >= 404 )); then
+    _hegiketok_text="${KUBECONFIG@a} ${KUBERC@a}"
+    return
+  fi
+  local d a b
+  d="$(\builtin declare -p KUBECONFIG 2>/dev/null; \builtin declare -p KUBERC 2>/dev/null)"
+  a="${d%%=*}"; a="${a#declare -}"
+  b="${d##*declare -}"
+  _hegiketok_text="${a%% *} ${b%% *}"
 }
 _hegiketok_ours() {
-  [[ "\${KUBECONFIG-}" == ${_quote(kubeconfigEnv)} && "\${KUBERC-}" == off ]] || return 1
-  [[ "\$(_hegiketok_flags KUBECONFIG)" == *x* && "\$(_hegiketok_flags KUBERC)" == *x* ]]
+  [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ && "${KUBERC-}" == off && -z @@REDIRECTED@@ ]] || return 1
+  _hegiketok_flags
+  [[ "$_hegiketok_text" == *x*" "*x* ]]
 }
 _hegiketok_set() {
-  [[ "\$(_hegiketok_flags KUBECONFIG)\$(_hegiketok_flags KUBERC)" == *r* ]] && return 1
-  builtin unset -v KUBECONFIG KUBERC
-  builtin export KUBECONFIG=${_quote(kubeconfigEnv)} KUBERC=off
+  builtin unset -v KUBECONFIG KUBERC @@REDIRECTS@@ || return 1
+  builtin export KUBECONFIG=@@KUBECONFIG@@ KUBERC=off || return 1
   _hegiketok_ours
 }
-_hegiketok_note() { builtin printf '%s\\n' "\$1" >&2; }
-_hegiketok_signal() { builtin printf '\\033]$kShellSignalOsc;hegiketok;$nonce;%s\\007' "\$1"; }
-_hegiketok_file() { _hegiketok_text="\$(\\command cat ${_quote(_overlayOf(kubeconfigEnv))} 2>/dev/null)"; }
-_hegiketok_redirects() {
-  local re='--(context|kubeconfig|cluster|server|user|token|as|namespace|kube-context|kube-apiserver|kube-token)([[:space:]=]|\$)|KUBECONFIG='
-  [[ "\$1" =~ \$re ]]
+_hegiketok_note() { builtin printf '%s\n' "$1" >&2; }
+_hegiketok_signal() {
+  _hegiketok_seq=$(( _hegiketok_seq + 1 ))
+  builtin printf '\033]@@OSC@@;hegiketok;@@NONCE@@;%s;%s\007' "$1" "$_hegiketok_seq"
 }
-_hegiketok_tool() {
-  local a short='[[:space:]]-[ns][[:space:]=]'
-  a="\$(\\builtin alias "\$1" 2>/dev/null)"
-  _hegiketok_redirects "\$a" || [[ "\$a" =~ \$short ]] \\
-    || _hegiketok_redirects "\$(\\builtin declare -f "\$1" 2>/dev/null)"
+_hegiketok_changed() {
+  _hegiketok_state=changed
+  _hegiketok_signal changed
+  _hegiketok_note "$1"
+}
+_hegiketok_refuse() { _hegiketok_note @@NREFUSED@@; builtin exit 1; }
+_hegiketok_intact() {
+  _hegiketok_text=
+  { IFS= builtin read -r -d '' _hegiketok_text < @@OVERLAY@@; } 2>/dev/null
+  [[ "$_hegiketok_text" == @@TEXT@@ ]]
+}
+# Kata pertama dari perintah polos $1 ke _hegiketok_word; gagal bila memuat
+# pilihan cluster atau apa pun selain kata dan opsi polos.
+_hegiketok_plain() {
+  local IFS=$' \t\n' a first=1 re='[^[:alnum:][:space:]./:=_,@%+\-]'
+  local deny='^--(context|kubeconfig|cluster|server|user|username|password|token|as|as-.*|namespace|all-namespaces|kube-.*|certificate-authority|client-.*|insecure-.*|tls-.*)(=.*)?$'
+  a="${1//\\/}"
+  [[ "$a" =~ $re ]] && return 1
+  _hegiketok_word=
+  # Tanpa karakter glob, jadi pemecahan kata ini aman.
+  for a in $1; do
+    if [[ $first == 1 ]]; then
+      [[ "$a" == command ]] && continue
+      first=0
+      _hegiketok_word="${a#\\}"
+      [[ "$_hegiketok_word" == *[=/\\]* ]] && return 1
+      continue
+    fi
+    [[ "$a" == *\\* || "$a" =~ $deny ]] && return 1
+    case "$a" in --*|-o*|-v*) ;; -*) return 1 ;; esac
+  done
+  [[ -n "$_hegiketok_word" ]]
+}
+_hegiketok_alias() {
+  if (( _hegiketok_version >= 400 )); then
+    _hegiketok_text="${BASH_ALIASES[$1]-}"
+  else
+    local d
+    d="$(\builtin alias "$1" 2>/dev/null)"
+    builtin eval "_hegiketok_text=${d#*=}" # dikutip oleh bash sendiri
+  fi
+}
+_hegiketok_bad() {
+  local n="$1" v seen=' ' lead='^[[:space:]]*command[[:space:]]' nl=$'\n'
+  local open="{ $nl" close="$nl}"
+  while :; do
+    if [[ "$seen" != *" $n "* ]] && builtin alias "$n" >/dev/null 2>&1; then
+      seen="$seen$n "
+      _hegiketok_alias "$n"
+      v="$_hegiketok_text"
+    elif builtin declare -F "$n" >/dev/null 2>&1; then
+      [[ "$seen" == *" $n() "* ]] && return 0
+      seen="$seen$n() "
+      v="$(\builtin declare -f "$n")"
+      v="${v#*"$open"}"; v="${v%"$close"}"
+      [[ "$v" == *'"$@"' && "$v" != *$'\n'* ]] || return 0
+      v="${v%\"\$@\"}"
+      if [[ "$v" =~ $lead ]]; then
+        _hegiketok_plain "$v" || return 0
+        case "$_hegiketok_word" in kubectl|oc|helm|kubecolor) return 1 ;; esac
+        return 0
+      fi
+    else
+      case "$n" in kubectl|oc|helm|kubecolor) return 1 ;; esac
+      [[ "$n" == k && "$1" == k && "$seen" == ' ' ]] && return 1
+      return 0
+    fi
+    _hegiketok_plain "$v" || return 0
+    n="$_hegiketok_word"
+  done
+}
+_hegiketok_check_path() {
+  [[ "$PATH" == "$_hegiketok_path" ]] && return 0
+  _hegiketok_path="$PATH"
+  local f b=
+  f="$(\builtin type -P kubectl)"
+  [[ -n "$f" && "$f" != "$_hegiketok_script" ]] || return 0
+  { IFS= LC_ALL=C builtin read -r -n 2 b < "$f"; } 2>/dev/null
+  if [[ "$b" == '#!' ]]; then
+    _hegiketok_script="$f"
+    _hegiketok_note @@NSCRIPT@@" $f"
+  fi
+}
+_hegiketok_check() {
+  [[ $_hegiketok_state == ok ]] || return 0
+  if ! _hegiketok_intact; then _hegiketok_changed @@NCONTEXT@@; return 0; fi
+  local n bad=
+  for n in kubectl k oc helm; do
+    if _hegiketok_bad "$n"; then bad="$bad \"$n\""; fi
+  done
+  if [[ -n "$bad" ]]; then _hegiketok_changed @@NLATE@@"$bad"; fi
+}
+# Yang berbeda di sini diubah oleh hook, bukan oleh perintah pengguna.
+_hegiketok_enforce() {
+  [[ $_hegiketok_state != changed ]] || return 0
+  if _hegiketok_ours; then return 0; fi
+  _hegiketok_set 2>/dev/null || _hegiketok_refuse
+  if [[ $_hegiketok_hooked == 0 ]]; then
+    _hegiketok_hooked=1
+    _hegiketok_note @@NHOOK@@
+  fi
 }
 _hegiketok_arrange() {
-  local nl=\$'\\n' p
-  if [[ "\$(_hegiketok_flags PROMPT_COMMAND)" == *a* ]] \\
-      && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  local nl=$'\n' p
+  if (( _hegiketok_version >= 501 )) && [[ -n "${PROMPT_COMMAND+x}" ]] && [[ "${PROMPT_COMMAND@a}" == *a* ]]; then
     local -a keep
     keep=()
-    for p in "\${PROMPT_COMMAND[@]}"; do
-      case "\$p" in _hegiketok_first|_hegiketok_last|'') ;; *) keep+=("\$p") ;; esac
+    for p in "${PROMPT_COMMAND[@]}"; do
+      case "$p" in _hegiketok_first|_hegiketok_last|'') ;; *) keep+=("$p") ;; esac
     done
-    PROMPT_COMMAND=(_hegiketok_first "\${keep[@]+"\${keep[@]}"}" _hegiketok_last)
+    PROMPT_COMMAND=(_hegiketok_first "${keep[@]}" _hegiketok_last)
   else
-    p="\${PROMPT_COMMAND-}"
-    if [[ "\$p" != "_hegiketok_first\$nl"*"\${nl}_hegiketok_last" ]]; then
-      p="\${p//_hegiketok_first/:}"
-      p="\${p//_hegiketok_last/:}"
-      PROMPT_COMMAND="_hegiketok_first\$nl\$p\${nl}_hegiketok_last"
+    p="${PROMPT_COMMAND-}"
+    if [[ "$p" != "_hegiketok_first$nl"*"$nl$_hegiketok_tail" ]]; then
+      p="${p//"$_hegiketok_tail"/:}"
+      p="${p//_hegiketok_first/:}"
+      PROMPT_COMMAND="_hegiketok_first$nl$p$nl$_hegiketok_tail"
     fi
   fi
   # Shell bersarang tidak punya fungsi-fungsi ini.
   builtin export -n PROMPT_COMMAND
-}
-
-# Sebelum hook lain: yang berbeda di sini diubah oleh perintah pengguna.
-_hegiketok_first() {
-  local s=\$?
-  if [[ \$_hegiketok_bound == 1 ]]; then
-    if ! _hegiketok_ours; then
-      _hegiketok_bound=0
-      _hegiketok_note ${_quote(_noteChanged)}
-      _hegiketok_signal changed
-    fi
-  elif _hegiketok_ours; then
-    _hegiketok_bound=1
-    _hegiketok_note ${_quote(_noteBack)}
+  if (( _hegiketok_version >= 404 )); then
+    [[ "${PS0-}" == '$(_hegiketok_pre)'* ]] || PS0='$(_hegiketok_pre)'"${PS0-}"
+    builtin export -n PS0
   fi
-  return \$s
 }
-# Sesudah hook lain: yang berbeda di sini diubah oleh hook.
-_hegiketok_last() {
-  local s=\$? n bad= re
-  if [[ \$_hegiketok_bound == 1 ]] && ! _hegiketok_ours; then
-    if ! _hegiketok_set 2>/dev/null; then
-      _hegiketok_note ${_quote(_noteRefused)}
-      builtin exit 1
-    fi
-    if [[ \$_hegiketok_hooked == 0 ]]; then
-      _hegiketok_hooked=1
-      _hegiketok_note ${_quote(_noteHook)}
-    fi
+# Perintah pengguna akan dijalankan.
+_hegiketok_pre() {
+  if (( _hegiketok_version < 404 )); then
+    _hegiketok_enforce
+  elif [[ $_hegiketok_state == ok ]] && ! _hegiketok_ours; then
+    _hegiketok_changed @@NCHANGED@@ # subshell: tidak bisa mengembalikan
   fi
-  _hegiketok_arrange
-  for n in $_tools; do
-    if _hegiketok_tool "\$n"; then
-      bad="\$bad \\"\$n\\""
-      if [[ \$_hegiketok_ready == 0 ]]; then
-        builtin unalias "\$n" 2>/dev/null
-        builtin unset -f "\$n" 2>/dev/null
-      fi
-    fi
+  _hegiketok_check
+  _hegiketok_signal run
+}
+_hegiketok_debug() {
+  local s=$?
+  if [[ $_hegiketok_at == 1 && -z "${COMP_LINE+x}${READLINE_LINE+x}" && "$BASH_COMMAND" != _hegiketok_first ]]; then
+    _hegiketok_at=0
+    _hegiketok_pre
+  fi
+  return $s
+}
+# Bungkus trap DEBUG pengguna; $_ dan $? yang dilihatnya tetap.
+_hegiketok_wrap() {
+  [[ "$_hegiketok_trap" == *_hegiketok_debug* ]] && return 1
+  if [[ -z "$_hegiketok_trap" ]]; then
+    _hegiketok_trap='_hegiketok_debug "$_"; : "$_"'
+  else
+    builtin eval "set -- ${_hegiketok_trap#trap -- }"
+    _hegiketok_trap='_hegiketok_debug "$_"; '"$1"
+  fi
+}
+_hegiketok_begin() {
+  local n bad= list= re='(^|[^[:alnum:]])(kubectl|helm|oc)([^[:alnum:]]|$)'
+  local pick='--(context|kubeconfig|cluster|server|namespace|kube-context|user)|KUBECONFIG=|[[:space:]]-[ns]'
+  if ! _hegiketok_intact; then
+    ( builtin umask 077; builtin printf '%s' @@TEXT@@ >| @@OVERLAY@@ )
+    _hegiketok_intact || _hegiketok_refuse
+    _hegiketok_note @@NRESTORED@@
+  fi
+  for n in kubectl k oc helm; do
+    if _hegiketok_bad "$n"; then bad="$bad $n"; fi
   done
-  if [[ \$_hegiketok_ready == 0 ]]; then
-    [[ -n "\$bad" ]] && _hegiketok_note ${_quote(_noteRemoved)}"\$bad"
-    bad=
-    while IFS= builtin read -r n; do
-      re='(^|[^[:alnum:]])(kubectl|helm|oc)([^[:alnum:]]|\$)'
-      [[ "\$n" =~ \$re ]] || continue
-      _hegiketok_redirects "\$n" || continue
-      n="\${n#alias }"
-      bad="\$bad \\"\${n%%=*}\\""
-    done <<< "\$(\\builtin alias)"
-    [[ -n "\$bad" ]] && _hegiketok_note ${_quote(_noteOthers)}"\$bad"
-    [[ \$_hegiketok_rc == 1 ]] && _hegiketok_note ${_quote(_noteRc)}
-    _hegiketok_ready=1
-    _hegiketok_signal ready
-  elif [[ -n "\$bad" && \$_hegiketok_ready == 1 ]]; then
-    _hegiketok_ready=2
-    _hegiketok_note ${_quote(_noteLate)}"\$bad"
+  for n in $bad; do
+    builtin unalias "$n"
+    builtin unset -f "$n"
+  done 2>/dev/null
+  for n in $bad; do
+    if _hegiketok_bad "$n"; then _hegiketok_refuse; fi
+  done
+  if [[ -n "$bad" ]]; then bad="${bad# }"; _hegiketok_note @@NREMOVED@@" ${bad// /, }"; fi
+  while IFS= builtin read -r n; do
+    [[ "$n" =~ $re && "$n" =~ $pick ]] || continue
+    n="${n#alias }"
+    list="$list ${n%%=*}"
+  done <<< "$(\builtin alias)"
+  if [[ -n "$list" ]]; then list="${list# }"; _hegiketok_note @@NOTHERS@@" ${list// /, }"; fi
+  if [[ $_hegiketok_rc == 1 ]]; then _hegiketok_note @@NRC@@; fi
+  _hegiketok_state=ok
+}
+_hegiketok_first() {
+  local s=$?
+  _hegiketok_at=0
+  _hegiketok_seq=$(( _hegiketok_seq + 5 )) # PS0 melapor dari subshell
+  if [[ $_hegiketok_state == ok ]] && ! _hegiketok_ours; then
+    _hegiketok_changed @@NCHANGED@@
   fi
-  _hegiketok_file
-  if [[ "\$_hegiketok_text" == "\$_hegiketok_seen" ]]; then
-    _hegiketok_edited=0
-  elif [[ \$_hegiketok_edited == 0 ]]; then
-    _hegiketok_edited=1
-    _hegiketok_note ${_quote(_noteContext)}
-    _hegiketok_signal changed
-  fi
-  return \$s
+  return $s
+}
+_hegiketok_last() {
+  local s=$? IFS=$' \t\n'
+  _hegiketok_enforce
+  _hegiketok_arrange
+  if [[ $_hegiketok_state == start ]]; then _hegiketok_begin; else _hegiketok_check; fi
+  _hegiketok_check_path
+  if [[ $_hegiketok_state == ok ]]; then _hegiketok_signal prompt; fi
+  return $s
 }
 _hegiketok_finish() {
-  local n
-  for n in ${_redirects.join(' ')}; do builtin unset -v "\$n" 2>/dev/null; done
-  if [[ "\${KUBECONFIG-}" != ${_quote(kubeconfigEnv)} ]]; then _hegiketok_rc=1; fi
-  if ! _hegiketok_set 2>/dev/null; then
-    _hegiketok_note ${_quote(_noteRefused)}
-    builtin exit 1
-  fi
-  _hegiketok_file
-  _hegiketok_seen="\$_hegiketok_text"
+  [[ "${KUBECONFIG-}" == @@KUBECONFIG@@ ]] || _hegiketok_rc=1
+  _hegiketok_set 2>/dev/null || _hegiketok_refuse
   _hegiketok_arrange
 }
 
-if [[ -r /etc/profile ]]; then \\. /etc/profile; fi
+if [[ -r /etc/profile ]]; then \. /etc/profile; fi
 _hegiketok_profile=
 for _hegiketok_n in .bash_profile .bash_login .profile; do
-  if [[ -r "\$HOME/\$_hegiketok_n" ]]; then
-    _hegiketok_profile="\$HOME/\$_hegiketok_n"
+  if [[ -r "$HOME/$_hegiketok_n" ]]; then
+    _hegiketok_profile="$HOME/$_hegiketok_n"
     break
   fi
 done
-if [[ -n "\$_hegiketok_profile" ]]; then \\. "\$_hegiketok_profile"; fi
+if [[ -n "$_hegiketok_profile" ]]; then \. "$_hegiketok_profile"; fi
 # Berkas login biasanya membaca .bashrc sendiri; jangan dua kali.
-if [[ -r "\$HOME/.bashrc" ]] && { [[ -z "\$_hegiketok_profile" ]] || ! \\command grep -q bashrc "\$_hegiketok_profile"; }; then
-  \\. "\$HOME/.bashrc"
+if [[ -r "$HOME/.bashrc" ]] && { [[ -z "$_hegiketok_profile" ]] || ! \command grep -Eq '^[^#]*bashrc' "$_hegiketok_profile"; }; then
+  \. "$HOME/.bashrc"
 fi
-\\_hegiketok_finish
+\_hegiketok_finish
 ''';
 
 // --- fish -------------------------------------------------------------------
 
-/// Dijalankan lewat `--init-command`, sesudah conf.d dan config.fish.
-String _fish(String kubeconfigEnv, String nonce) =>
-    '''
+/// Dijalankan lewat `--init-command`, sesudah conf.d dan config.fish. Alias
+/// fish adalah fungsi.
+const _fish = r'''
 # Dibuat HegiKetok, dihapus saat terminal ditutup.
-set -g _hegiketok_bound 1
-set -g _hegiketok_ready 0
+set -g _hegiketok_state start
 set -g _hegiketok_rc 0
 set -g _hegiketok_hooked 0
-set -g _hegiketok_edited 0
+set -g _hegiketok_seq 0
+set -g _hegiketok_path
+set -g _hegiketok_script
+set -g _hegiketok_word
 
 function _hegiketok_ours
-    test "\$KUBECONFIG" = ${_fishQuote(kubeconfigEnv)} -a "\$KUBERC" = off
-    and set -qgx KUBECONFIG
-    and set -qgx KUBERC
+    test "$KUBECONFIG" = @@KUBECONFIG@@ -a "$KUBERC" = off; or return 1
+    set -qgx KUBECONFIG; and set -qgx KUBERC; or return 1
+    for n in @@REDIRECTS@@
+        test -z "$$n"; or return 1
+    end
 end
 function _hegiketok_set
     set -e -g KUBECONFIG
     set -e -g KUBERC
-    set -gx --unpath KUBECONFIG ${_fishQuote(kubeconfigEnv)}
+    set -gx --unpath KUBECONFIG @@KUBECONFIG@@
     set -gx KUBERC off
+    for n in @@REDIRECTS@@
+        set -e -g $n
+        # Variabel universal milik pengguna: tutupi, jangan dihapus.
+        set -q $n; and set -gu $n ''
+    end
     _hegiketok_ours
 end
 function _hegiketok_note
-    printf '%s\\n' "\$argv" >&2
+    printf '%s\n' "$argv" >&2
 end
 function _hegiketok_signal
-    printf '\\e]$kShellSignalOsc;hegiketok;$nonce;%s\\a' \$argv[1]
+    set -g _hegiketok_seq (math $_hegiketok_seq + 1)
+    printf '\e]@@OSC@@;hegiketok;@@NONCE@@;%s;%s\a' $argv[1] $_hegiketok_seq
 end
-function _hegiketok_file
-    cat ${_fishQuote(_overlayOf(kubeconfigEnv))} 2>/dev/null | string collect
+function _hegiketok_changed
+    set -g _hegiketok_state changed
+    _hegiketok_signal changed
+    _hegiketok_note $argv
 end
-function _hegiketok_enforce
-    test \$_hegiketok_bound = 1; or return 0
-    _hegiketok_ours; and return 0
-    if not _hegiketok_set
-        _hegiketok_note ${_fishQuote(_noteRefused)}
-        kill -HUP \$fish_pid
-        return 1
+function _hegiketok_refuse
+    _hegiketok_note @@NREFUSED@@
+    command kill -HUP $fish_pid
+end
+function _hegiketok_intact
+    test -r @@OVERLAY@@; or return 1
+    set -l text (string collect < @@OVERLAY@@)
+    test "$text" = @@TEXT@@
+end
+function _hegiketok_plain
+    string match -qr '^[\w\s./:=,@%+-]+$' -- "$argv[1]"; or return 1
+    set -l w (string split -n ' ' -- (string replace -a \t ' ' -- "$argv[1]"))
+    test "$w[1]" = command; and set -e w[1]
+    set -q w[1]; or return 1
+    string match -qr '[=/]' -- $w[1]; and return 1
+    set -g _hegiketok_word $w[1]
+    for a in $w[2..]
+        string match -qr -- '^--(context|kubeconfig|cluster|server|user|username|password|token|as|as-.*|namespace|all-namespaces|kube-.*|certificate-authority|client-.*|insecure-.*|tls-.*)(=.*)?$' $a; and return 1
+        string match -qr -- '^-[^-ov]' $a; and return 1
     end
-    if test \$_hegiketok_hooked = 0
-        set -g _hegiketok_hooked 1
-        _hegiketok_note ${_fishQuote(_noteHook)}
-    end
+    return 0
 end
-function _hegiketok_context
-    set -l text (_hegiketok_file)
-    if test "\$text" = "\$_hegiketok_seen"
-        set -g _hegiketok_edited 0
-    else if test \$_hegiketok_edited = 0
-        set -g _hegiketok_edited 1
-        _hegiketok_note ${_fishQuote(_noteContext)}
-        _hegiketok_signal changed
+function _hegiketok_bad
+    set -l n $argv[1]
+    set -l seen
+    while true
+        if functions -q -- $n
+            contains -- $n $seen; and return 0
+            set -a seen $n
+            set -l body (functions --no-details -- $n | string match -rv '^\s*(#|function\s|end\s*$|$)')
+            test (count $body) -eq 1; or return 0
+            string match -qr '\s\$argv;?\s*$' -- $body[1]; or return 0
+            set -l v (string replace -r '\s\$argv;?\s*$' '' -- $body[1])
+            _hegiketok_plain $v; or return 0
+            if string match -qr '^\s*command\s' -- $v
+                contains -- $_hegiketok_word kubectl oc helm kubecolor; and return 1
+                return 0
+            end
+            set n $_hegiketok_word
+        else
+            contains -- $n kubectl oc helm kubecolor; and return 1
+            test $n = k -a -z "$seen"; and return 1
+            return 0
+        end
     end
 end
 function _hegiketok_tools
-    for n in $_tools
-        if functions -q \$n
-            functions \$n | string match -qr -- '--(context|kubeconfig|cluster|server|user|token|as|namespace|kube-context|kube-apiserver|kube-token)([\\s=]|\$)|KUBECONFIG='
-            and echo \$n
-        end
+    for n in kubectl k oc helm
+        _hegiketok_bad $n; and echo $n
     end
+end
+function _hegiketok_check_path
+    test "$PATH" = "$_hegiketok_path"; and return
+    set -g _hegiketok_path "$PATH"
+    set -l f (type -fP kubectl 2>/dev/null)
+    test -n "$f" -a "$f" != "$_hegiketok_script"; or return
+    read -n 2 -l b < $f 2>/dev/null
+    if test "$b" = '#!'
+        set -g _hegiketok_script $f
+        _hegiketok_note @@NSCRIPT@@ $f
+    end
+end
+function _hegiketok_enforce
+    test $_hegiketok_state = changed; and return 0
+    _hegiketok_ours; and return 0
+    if not _hegiketok_set
+        _hegiketok_refuse
+        return 1
+    end
+    if test $_hegiketok_hooked = 0
+        set -g _hegiketok_hooked 1
+        _hegiketok_note @@NHOOK@@
+    end
+end
+function _hegiketok_check
+    test $_hegiketok_state = ok; or return 0
+    if not _hegiketok_intact
+        _hegiketok_changed @@NCONTEXT@@
+        return
+    end
+    set -l bad (_hegiketok_tools)
+    test (count $bad) -gt 0; and _hegiketok_changed @@NLATE@@ $bad
+    return 0
+end
+function _hegiketok_begin
+    if not _hegiketok_intact
+        printf '%s\n' @@TEXT@@ > @@OVERLAY@@
+        if not _hegiketok_intact
+            _hegiketok_refuse
+            return
+        end
+        _hegiketok_note @@NRESTORED@@
+    end
+    set -l bad (_hegiketok_tools)
+    if test (count $bad) -gt 0
+        functions -e $bad
+        if test (count (_hegiketok_tools)) -gt 0
+            _hegiketok_refuse
+            return
+        end
+        _hegiketok_note @@NREMOVED@@ $bad
+    end
+    test $_hegiketok_rc = 1; and _hegiketok_note @@NRC@@
+    set -g _hegiketok_state ok
 end
 # Tepat sesudah perintah pengguna, sebelum hook prompt.
 function _hegiketok_post --on-event fish_postexec
-    if test \$_hegiketok_bound = 1
-        if not _hegiketok_ours
-            set -g _hegiketok_bound 0
-            _hegiketok_note ${_fishQuote(_noteChanged)}
-            _hegiketok_signal changed
-        end
-    else if _hegiketok_ours
-        set -g _hegiketok_bound 1
-        _hegiketok_note ${_fishQuote(_noteBack)}
-    end
+    test $_hegiketok_state = ok; or return
+    _hegiketok_ours; or _hegiketok_changed @@NCHANGED@@
 end
 function _hegiketok_pre --on-event fish_preexec
     _hegiketok_enforce
-    _hegiketok_context
+    _hegiketok_check
+    _hegiketok_signal run
 end
 function _hegiketok_prompt --on-event fish_prompt
     _hegiketok_enforce; or return
-    set -l bad (_hegiketok_tools)
-    if test \$_hegiketok_ready = 0
-        if test (count \$bad) -gt 0
-            functions -e \$bad
-            _hegiketok_note ${_fishQuote(_noteRemoved)} \\"\$bad\\"
-        end
-        test \$_hegiketok_rc = 1; and _hegiketok_note ${_fishQuote(_noteRc)}
-        set -g _hegiketok_ready 1
-        _hegiketok_signal ready
-    else if test (count \$bad) -gt 0 -a \$_hegiketok_ready = 1
-        set -g _hegiketok_ready 2
-        _hegiketok_note ${_fishQuote(_noteLate)} \\"\$bad\\"
+    if test $_hegiketok_state = start
+        _hegiketok_begin
+    else
+        _hegiketok_check
     end
-    _hegiketok_context
+    _hegiketok_check_path
+    test $_hegiketok_state = ok; and _hegiketok_signal prompt
 end
 
-for n in ${_redirects.join(' ')}
-    set -e \$n
-end
-test "\$KUBECONFIG" = ${_fishQuote(kubeconfigEnv)}; or set -g _hegiketok_rc 1
+test "$KUBECONFIG" = @@KUBECONFIG@@; or set -g _hegiketok_rc 1
 if not _hegiketok_set
-    _hegiketok_note ${_fishQuote(_noteRefused)}
+    _hegiketok_note @@NREFUSED@@
     exit 1
 end
-set -g _hegiketok_seen (_hegiketok_file)
 ''';

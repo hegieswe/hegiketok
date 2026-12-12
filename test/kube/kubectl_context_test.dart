@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
+import 'package:nexus_term/src/kube/kube_credentials.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/kubectl_context.dart';
 import 'package:nexus_term/src/kube/protection.dart';
@@ -166,9 +167,13 @@ users:
     ClusterSettings Function()? settings,
     Future<KubeContext?> Function(KubeContext)? refresh,
     Future<Map<String, String>> Function()? environment,
+    KubeUser? credentials,
   }) {
     final s = ClusterSession(
       c,
+      credentials: credentials == null
+          ? null
+          : KubeCredentialProvider(credentials, env: () async => env),
       settings?.call() ?? ClusterSettings(contextKey: c.key),
       currentSettings: settings == null ? null : (_) => settings(),
       refreshContext: refresh,
@@ -480,17 +485,21 @@ users:
         '{token: RAHASIA, as: admin}',
         '{token: RAHASIA, as-groups: [a]}',
         '{token: RAHASIA, username: a, password: RAHASIA}',
+        '{auth-provider: {name: x}, client-certificate-data: ${_secrets['cert']}, '
+            'client-key-data: ${_secrets['kunci']}}',
       ]) {
         a.writeAsStringSync(config(userBody: body));
-        final s = session(await load('c'));
+        // Kredensial palsu: yang diuji hanya pemeriksaan create().
+        final s = session(await load('c'), credentials: const KubeUser(name: 'u', token: 't'));
         await s.connect();
+        expect(s.connected, isTrue, reason: '$body ${s.failure}');
         await expectLater(
           create(s),
           throwsA(
             isA<KubectlRefused>().having(
               (e) => e.reason,
               'reason',
-              isNot(contains('RAHASIA')),
+              allOf(isNot(contains('RAHASIA')), contains('"u"')),
             ),
           ),
           reason: body,
@@ -635,6 +644,155 @@ users:
         d.deleteSync(); // melempar bila tidak kosong
       }
     });
+  });
+
+  group('verify dan openShell', () {
+    late File a;
+    late ClusterSession s;
+    late KubectlContext c;
+    const extra = '''
+- name: prod
+  user: {token: tok-prod}
+''';
+    String both({String token = 'RAHASIA-token', String more = extra}) =>
+        config(userBody: '{token: $token}').replaceFirst(
+          'clusters:',
+          '- name: prod\n  context: {cluster: cl, user: prod}\nclusters:',
+        ) +
+        more;
+
+    setUp(() async {
+      a = file('a.yaml', both());
+      env['KUBECONFIG'] = a.path;
+      s = session(await load('c'), refresh: (_) => load('c'));
+      await s.connect();
+      c = await create(s);
+    });
+
+    test('entri lain berubah: tetap berlaku; login berubah: gugur', () async {
+      a.writeAsStringSync(
+        both(more: '$extra- name: baru\n  user: {token: lain}\n'),
+      );
+      await c.verify();
+      expect(c.expired.value, isNull);
+
+      // App sudah mengikuti berkasnya: tetap sama.
+      a.writeAsStringSync(both(token: 'tok-2'));
+      await s.reconnect();
+      expect(s.connected, isTrue);
+      await c.verify();
+      expect(c.expired.value, isNull);
+
+      a.writeAsStringSync(both(token: 'tok-RAHASIA-3'));
+      await c.verify();
+      expect(c.expired.value, contains('sudah berubah'));
+      expect(c.expired.value, isNot(contains('tok-')));
+    });
+
+    test('diubah di detik yang sama dengan ukuran sama: tetap terlihat', () async {
+      // Cap waktu berkas hanya sampai detik: mulai tepat di awal satu detik.
+      final ms = DateTime.now().millisecond;
+      await Future<void>.delayed(Duration(milliseconds: 1010 - ms));
+      a.writeAsStringSync(both());
+      await c.verify();
+      a.writeAsStringSync(both(token: 'RAHASIA-tokeX'));
+      await c.verify();
+      expect(c.expired.value, contains('sudah berubah'));
+    });
+
+    test('berkas konteksnya hilang: gugur', () async {
+      a.deleteSync();
+      await c.verify();
+      expect(c.expired.value, isNotNull);
+    });
+
+    for (final sh in ['/bin/zsh', '/bin/bash']) {
+      Future<(String, ShellLaunch)> run(String rc, List<String> lines) async {
+        for (final f in ['.zshrc', '.bashrc']) {
+          file('home/$f', 'export PATH=${File(_kubectl!).parent.path}:/usr/bin:/bin\n$rc\n');
+        }
+        final l = await c.openShell(
+          shell: sh,
+          home: env['HOME']!,
+          environment: {...env, 'TERM': 'xterm-256color'},
+          base: work,
+        );
+        addTearDown(l.dispose);
+        final p = await Process.start(
+          l.executable,
+          l.args,
+          environment: l.env,
+          includeParentEnvironment: false,
+          workingDirectory: tmp.path,
+          mode: ProcessStartMode.detachedWithStdio,
+        );
+        p.stdin.done.ignore();
+        final out = StringBuffer();
+        var at = 0;
+        final done = Future.wait([
+          for (final st in [p.stdout, p.stderr])
+            st.transform(utf8.decoder).forEach((t) {
+              out.write(t);
+              for (final m in RegExp('\x1b\\](7717);([^\x07]*)\x07')
+                  .allMatches('$out', at)) {
+                at = m.end;
+                l.onOsc(m[1]!, m[2]!.split(';'));
+              }
+            }),
+        ]);
+        p.stdin.write('${[...lines, 'exit'].join('\n')}\n');
+        unawaited(p.stdin.close().then((_) {}, onError: (_) {}));
+        await done.timeout(const Duration(seconds: 30));
+        return ('$out', l);
+      }
+
+      test('C1 di $sh: rc menjalankan kubectl config', () async {
+        for (final bad in [
+          'kubectl config use-context prod',
+          'kubectl config set-context --current --namespace=jahat',
+        ]) {
+          final (out, l) = await run('$bad >/dev/null', [
+            'kubectl config view --minify -o '
+                'jsonpath="{.current-context} {..namespace}" | sed "s/^/CTX /"',
+          ]);
+          expect(out, contains('CTX c default'), reason: bad);
+          expect(out, contains('rc Anda mengubah konteks'));
+          expect(l.state.value, ShellState.running, reason: 'setelah exit');
+          await l.dispose();
+        }
+      }, skip: _kubectl == null ? 'tanpa kubectl' : null);
+
+      test('terminal kedua tidak mewarisi perubahan yang pertama ($sh)',
+          () async {
+        final (_, l) = await run('', ['kubectl config use-context prod', 'true']);
+        expect(l.state.value, ShellState.changed);
+        final first = File(l.env['KUBECONFIG']!.split(':').first);
+        final (out, m) = await run('', [
+          'kubectl config current-context | sed "s/^/CTX /"',
+        ]);
+        expect(out, contains('CTX c'));
+        expect(out, isNot(contains('mengubah konteks')));
+        // Yang pertama sengaja pindah: tidak dikembalikan diam-diam.
+        expect(first.readAsStringSync(), contains('current-context: prod'));
+        await l.dispose();
+        await m.dispose();
+      }, skip: _kubectl == null ? 'tanpa kubectl' : null);
+
+      test('kubeconfig berubah selagi terminal terbuka ($sh)', () async {
+        final (_, l) = await run('', [
+          "sed -i.bak 's/RAHASIA-token/tok-lain/' '${a.path}'",
+          'sleep 1',
+          'true',
+        ]);
+        await _until(() => c.expired.value != null, 'verify dari prompt');
+        expect(l.state.value, ShellState.changed);
+        await expectLater(
+          c.openShell(shell: sh, home: env['HOME']!, base: work),
+          refused('sudah berubah'),
+        );
+        await l.dispose();
+      });
+    }
   });
 
   group('terowongan', () {
