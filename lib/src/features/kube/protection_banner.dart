@@ -67,7 +67,8 @@ class ProtectionBanner extends StatelessWidget {
       icon = protectionIcon(level);
       title = 'PRODUKSI · $contextName';
       body = globalReadOnly
-          ? 'Mode hanya-baca global aktif: semua aksi pengubah dinonaktifkan.'
+          ? 'Mode hanya-baca global aktif: aksi pengubah, shell, dan terminal '
+                'kubectl dinonaktifkan; port-forward minta konfirmasi.'
           : 'Perubahan harus diketik ulang nama resource/namespace-nya; '
                 'shell, port-forward, dan terminal kubectl minta konfirmasi.';
     } else if (level == ProtectionLevel.readOnly) {

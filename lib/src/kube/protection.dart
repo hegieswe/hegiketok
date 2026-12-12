@@ -69,8 +69,12 @@ String _blocked(KubeAction a) => switch (a) {
       KubeAction.portForward => 'port-forward',
     };
 
-/// Keputusan akses sesuai tabel spec 7.2. [globalReadOnly] berperilaku sama
-/// dengan tingkat Hanya-baca. Aksi yang butuh ketik nama tanpa [targetName]
+const _productionForward =
+    NeedsClick(message: 'Ini cluster Produksi. Buka port-forward?');
+
+/// Keputusan akses sesuai tabel spec 7.2. [globalReadOnly] hanya memperketat:
+/// yang ditolak tingkat Hanya-baca ikut ditolak, dan port-forward di cluster
+/// Produksi tetap butuh konfirmasinya. Aksi yang butuh ketik nama tanpa [targetName]
 /// ditolak (tidak pernah diizinkan secara bawaan).
 AccessDecision decideAccess(
   ProtectionLevel level,
@@ -81,8 +85,11 @@ AccessDecision decideAccess(
   if (globalReadOnly || level == ProtectionLevel.readOnly) {
     switch (action) {
       case KubeAction.viewLogs:
-      case KubeAction.portForward:
         return const Allowed();
+      case KubeAction.portForward:
+        return level == ProtectionLevel.production
+            ? _productionForward
+            : const Allowed();
       case KubeAction.shell:
       case KubeAction.kubectlTerminal:
       case KubeAction.mutate:
@@ -112,8 +119,7 @@ AccessDecision decideAccess(
     case KubeAction.viewLogs:
       return const Allowed();
     case KubeAction.portForward:
-      return const NeedsClick(
-          message: 'Ini cluster Produksi. Buka port-forward?');
+      return _productionForward;
     case KubeAction.shell:
       return const NeedsClick(
           message: 'Ini cluster Produksi. Buka shell ke container?');

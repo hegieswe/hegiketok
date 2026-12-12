@@ -55,12 +55,20 @@ void main() {
   group('global read-only', () {
     for (final level in ProtectionLevel.values) {
       for (final action in KubeAction.values) {
-        test('$level / $action sama dengan Hanya-baca', () {
+        final want = switch (action) {
+          KubeAction.viewLogs => 'allowed',
+          KubeAction.portForward => level == pr ? 'click' : 'allowed',
+          _ => 'denied',
+        };
+        test('$level / $action -> $want, tidak pernah lebih longgar', () {
           final g = decideAccess(level, action,
               globalReadOnly: true, targetName: 'web');
-          final r = decideAccess(ro, action,
+          expect(kind(g), want);
+          const order = ['allowed', 'click', 'typed', 'denied'];
+          final off = decideAccess(level, action,
               globalReadOnly: false, targetName: 'web');
-          expect(kind(g), kind(r));
+          expect(order.indexOf(kind(g)),
+              greaterThanOrEqualTo(order.indexOf(kind(off))));
           if (g is Denied) {
             expect(g.reason, contains('Mode hanya-baca global'));
           }

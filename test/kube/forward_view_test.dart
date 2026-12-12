@@ -895,6 +895,35 @@ void main() {
     await finish(tester);
   });
 
+  testWidgets('Produksi dengan hanya-baca global: tetap satu konfirmasi; '
+      'mematikan dan menyalakan mode tidak menutupnya', (tester) async {
+    await startApi(tester);
+    await pumpTab(
+      tester,
+      prefs: {...level('production'), 'kube.globalReadOnly': true},
+    );
+    expect(shows('port-forward minta konfirmasi'), isTrue);
+    await openForm(tester);
+    await tester.tap(submit);
+    await pumpUntil(tester, () => has(confirm));
+    expect(forwards(), isEmpty);
+    await settle(tester);
+    await tester.tap(confirm);
+    final f = await listed(tester);
+    await flowing(tester, f);
+    final mode = ProviderScope.containerOf(
+      tester.element(find.byType(WorkspaceScreen)),
+    ).read(globalReadOnlyProvider.notifier);
+    for (final on in [false, true]) {
+      await tester.runAsync(() => mode.set(on));
+      await pumpReal(tester, 5);
+      expect(forwards().single.state, ForwardState.listening);
+      await flowing(tester, f);
+    }
+    expect(confirm, findsNothing);
+    await finish(tester);
+  });
+
   testWidgets('tujuan yang tidak sah tidak pernah sampai ke konfirmasi', (
     tester,
   ) async {
