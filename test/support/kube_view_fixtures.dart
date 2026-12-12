@@ -78,7 +78,7 @@ ClusterSession fakeSession(
   return ClusterSession(
     ctx,
     settings ?? ClusterSettings(contextKey: ctx.key),
-    openSsh: (_) => throw StateError('tidak ada SSH di tes'),
+    openSsh: (_, _) => throw StateError('tidak ada SSH di tes'),
     environment: environment ?? () async => const {},
     dialer: (_, _) => directDialer(),
   );

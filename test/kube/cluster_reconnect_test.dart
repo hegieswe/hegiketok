@@ -17,6 +17,7 @@ import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/list_permissions.dart';
 import 'package:nexus_term/src/kube/overview.dart';
 import 'package:nexus_term/src/session/link_state.dart';
+import 'package:nexus_term/src/ssh/ssh_attempt.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
 
 import '../support/fake_kube_api.dart';
@@ -28,7 +29,7 @@ class _Ssh {
   Object? error;
   Completer<void>? gate;
 
-  Future<SshConnection> open(String hostId) async {
+  Future<SshConnection> open(String hostId, SshAttempt attempt) async {
     opened.add(hostId);
     await gate?.future;
     final e = error;

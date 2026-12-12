@@ -13,6 +13,7 @@ import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/session/link_state.dart';
 import 'package:nexus_term/src/ssh/connection_progress.dart';
+import 'package:nexus_term/src/ssh/ssh_attempt.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
 import 'package:nexus_term/src/ssh/ssh_errors.dart';
 
@@ -74,7 +75,7 @@ class _FakeSsh {
   final sockets = <_SilentSocket>[];
   Object? error;
 
-  Future<SshConnection> open(String hostId) async {
+  Future<SshConnection> open(String hostId, SshAttempt attempt) async {
     opened.add(hostId);
     final e = error;
     if (e != null) throw e;
@@ -581,9 +582,9 @@ void main() {
     final s = ClusterSession(
       ctx(),
       ClusterSettings(contextKey: 'k', sshHostId: 'h'),
-      openSsh: (id) async {
+      openSsh: (id, attempt) async {
         await gate.future;
-        return ssh.open(id);
+        return ssh.open(id, attempt);
       },
       environment: () async => const {},
       dialer: counting,
@@ -592,8 +593,9 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(s.progress.steps.single.label, startsWith('Terowongan SSH'));
     s.dispose();
+    await f; // tidak menunggu SSH yang belum datang
     gate.complete();
-    await f;
+    await pumpEventQueue();
     expect(ssh.sockets.single.closed, isTrue);
     expect(dials, isEmpty);
   });

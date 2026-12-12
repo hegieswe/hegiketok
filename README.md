@@ -160,7 +160,8 @@ are not supported; use an `exec` plugin instead.
 
 When `$KUBECONFIG` lists several files, a context may use a cluster or user
 defined in another of those files. The context's own file is checked first,
-then the others in order. Files you add in the app stand on their own. A
+then the others in order. The search stops at a file that cannot be read, so
+that a same-named user from a later file is never used by mistake. Files you add in the app stand on their own. A
 relative path, including a relative `exec` command, starts from the folder of
 the file it is written in.
 
@@ -171,7 +172,9 @@ the file it is written in.
   again in a terminal. If the kubeconfig now points to a different server,
   HegiKetok asks before it sends anything there.
 - A dropped SSH tunnel is reopened automatically, up to 8 times with growing
-  pauses. After that the tab waits for you.
+  pauses. After that the tab waits for you. Each attempt is limited to 30
+  seconds and never asks questions: if the jump host's key is new or has
+  changed, HegiKetok stops and asks only after you press *Sambungkan ulang*.
 - An `exec` login plugin that fails is not started again until you press
   *Coba lagi* (try again), *Sambungkan ulang*, or refresh. It cannot ask for
   input, so log in from a terminal first if it needs a password or a code.

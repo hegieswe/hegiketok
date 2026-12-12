@@ -3,6 +3,7 @@
 // perlindungan mengikuti server yang dipakai. Semua ke FakeKubeApi (loopback).
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/hosts/hosts_home.dart';
@@ -18,11 +19,14 @@ import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/protection.dart';
+import 'package:nexus_term/src/ssh/ssh_attempt.dart';
+import 'package:nexus_term/src/ssh/ssh_connector.dart';
 import 'package:nexus_term/src/theme/app_theme.dart';
 
 import '../support/app_harness.dart';
 import '../support/fake_kube_api.dart';
 import '../support/kube_view_fixtures.dart';
+import '../support/silent_ssh.dart';
 
 const widgetsV1 = KubeResourceType(
   group: 'contoh.io',
@@ -168,6 +172,45 @@ void main() {
       await finish(tester, s);
     });
 
+    testWidgets('"Sambungkan ulang" tersedia selama percobaan otomatis '
+        'berjalan, dan menggantikannya', (tester) async {
+      api = await start(tester);
+      seedLab(api);
+      final ctx = fakeContext(api, namespace: 'default');
+      final sockets = <SilentSocket>[];
+      final attempts = <SshAttempt>[];
+      final s = ClusterSession(
+        ctx,
+        ClusterSettings(contextKey: ctx.key, sshHostId: 'h1'),
+        openSsh: (_, attempt) async {
+          attempts.add(attempt);
+          if (attempt.unattended) await Completer<void>().future; // macet
+          sockets.add(SilentSocket());
+          final client = SSHClient(sockets.last, username: 'tes');
+          return SshConnection(client, [client]);
+        },
+        environment: () async => const {},
+        tunnelDialer: (_) async => directDialer(),
+        pingTunnel: (_) async {},
+        reconnectDelays: const [Duration(milliseconds: 10)],
+      );
+      final now = find.byKey(const Key('kube.reconnectNow'));
+      unawaited(s.connect());
+      await show(tester, ClusterView(session: s, settings: s.settings));
+      expect(now, findsNothing, reason: 'dimulai pengguna');
+      await pumpUntil(tester, () => shows('worker-crash'), reason: 'pods');
+      sockets.single.destroy();
+      await pumpUntil(tester, () => attempts.length == 2, reason: 'otomatis');
+      await tester.pump();
+      expect(attempts.last.unattended, isTrue);
+      await tester.tap(now);
+      await pumpUntil(tester, () => shows('worker-crash'), reason: 'lagi');
+      expect(attempts, hasLength(3));
+      expect(attempts.last.unattended, isFalse);
+      expect(now, findsNothing);
+      await finish(tester, s);
+    });
+
     testWidgets('gagal menyambung: "Coba lagi" membaca ulang konteks', (
       tester,
     ) async {
@@ -189,7 +232,7 @@ void main() {
             user: const KubeUser(name: 'u', token: 'baru'),
           );
         },
-        openSsh: (_) => throw StateError('tanpa SSH'),
+        openSsh: (_, _) => throw StateError('tanpa SSH'),
         environment: () async => const {},
         dialer: (_, _) => directDialer(),
       );

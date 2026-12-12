@@ -419,7 +419,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       refreshContext: _refreshContext,
       hostLabel: (id) => findHost(id)?.label,
       environment: ref.read(kubeEnvironmentProvider),
-      openSsh: (hostId) async {
+      openSsh: (hostId, attempt) async {
         final host = findHost(hostId);
         if (host == null) {
           throw KubeFailure(
@@ -428,7 +428,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
             hint: 'Pilih host lain atau "Langsung" di pengaturan cluster.',
           );
         }
-        return connectSsh(await _credentialsFor(host));
+        return connectSsh(await _credentialsFor(host), attempt: attempt);
       },
     );
   }

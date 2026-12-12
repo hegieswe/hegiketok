@@ -375,6 +375,10 @@ class _ParsedFile {
   final users = <String, KubeUser?>{};
   final contexts = <({String name, String? cluster, String? user, String? namespace})>[];
   String? current;
+
+  /// Berkasnya ada tetapi isinya tidak diketahui (tak terbaca atau bukan
+  /// kubeconfig yang sah), jadi entri di dalamnya juga tidak diketahui.
+  bool unknown = false;
   final problems = <KubeconfigProblem>[];
 
   void problem(String m) =>
@@ -385,34 +389,46 @@ class _ParsedFile {
 /// ada di berkas itu sendiri dicari di [others], urut, yang pertama menang
 /// (seperti kubectl dengan beberapa berkas `KUBECONFIG`). Entri yang ada
 /// tetapi tidak valid tidak digantikan berkas lain: server atau identitas
-/// lain tidak boleh terpakai diam-diam.
+/// lain tidak boleh terpakai diam-diam. Karena alasan yang sama, pencarian
+/// berhenti pada berkas yang isinya tidak diketahui: entri yang dicari bisa
+/// saja ada di situ.
 KubeconfigLoad _resolve(
   _ParsedFile file, [
   List<_ParsedFile> others = const [],
 ]) {
-  T? find<T>(String? name, Map<String, T?> Function(_ParsedFile) of) {
+  (T?, _ParsedFile?) find<T>(
+    String? name,
+    Map<String, T?> Function(_ParsedFile) of,
+  ) {
     for (final f in [file, ...others]) {
-      if (of(f).containsKey(name)) return of(f)[name];
+      if (of(f).containsKey(name)) return (of(f)[name], null);
+      if (f.unknown) return (null, f);
     }
-    return null;
+    return (null, null);
   }
+
+  String why(_ParsedFile? blocked) => blocked == null
+      ? 'yang tidak ada atau tidak valid.'
+      : 'yang tidak ada di berkas ini, dan berkas KUBECONFIG '
+            '"${blocked.path}" yang diperiksa lebih dulu tidak bisa dibaca. '
+            'Perbaiki berkas itu dulu.';
 
   final contexts = <KubeContext>[];
   final problems = [...file.problems];
   void problem(String m) =>
       problems.add(KubeconfigProblem(path: file.path, message: m));
   for (final c in file.contexts) {
-    final cluster = find(c.cluster, (f) => f.clusters);
-    final user = find(c.user, (f) => f.users);
+    final (cluster, noCluster) = find(c.cluster, (f) => f.clusters);
+    final (user, noUser) = find(c.user, (f) => f.users);
     if (cluster == null) {
       problem(
-        'Konteks "${c.name}" merujuk cluster "${c.cluster ?? ''}" yang tidak '
-        'ada atau tidak valid.',
+        'Konteks "${c.name}" merujuk cluster "${c.cluster ?? ''}" '
+        '${why(noCluster)}',
       );
     } else if (user == null) {
       problem(
-        'Konteks "${c.name}" merujuk pengguna "${c.user ?? ''}" yang tidak '
-        'ada atau tidak valid.',
+        'Konteks "${c.name}" merujuk pengguna "${c.user ?? ''}" '
+        '${why(noUser)}',
       );
     } else {
       contexts.add(
@@ -440,8 +456,10 @@ _ParsedFile _parseFile(String yamlText, String sourcePath, String? home) {
   final base = _dirOf(sourcePath);
   final Map<String, dynamic> root;
   try {
-    final doc = _map(_plain(loadYamlNode(yamlText)));
+    final content = _plain(loadYamlNode(yamlText));
+    final doc = _map(content);
     if (doc == null) {
+      out.unknown = content != null; // berkas kosong: memang tanpa entri
       problem('Isi berkas bukan kubeconfig yang valid.');
       return out;
     }
@@ -449,6 +467,7 @@ _ParsedFile _parseFile(String yamlText, String sourcePath, String? home) {
   } catch (e) {
     // Teks YamlException mengutip baris yang rusak, yang bisa memuat token
     // atau sertifikat: sebutkan letaknya saja.
+    out.unknown = true;
     final at = e is YamlException ? e.span?.start : null;
     problem(
       'Berkas bukan YAML yang valid, periksa sintaksnya'
@@ -562,18 +581,22 @@ Future<KubeconfigLoad> loadKubeconfigs({
     try {
       files.add(_parseFile(await File(path).readAsString(), path, home));
     } on FileSystemException catch (e) {
-      final missing = !File(path).existsSync();
+      // ENOENT; `existsSync()` juga false bila foldernya tidak boleh dibuka.
+      final missing = e.osError?.errorCode == 2;
       files.add(
-        _ParsedFile(path)..problem(
-          missing
-              ? 'Berkas kubeconfig tidak ditemukan. Periksa path-nya.'
-              : 'Berkas kubeconfig tidak bisa dibaca: ${e.message}. '
-                    'Periksa izin aksesnya.',
-        ),
+        _ParsedFile(path)
+          ..unknown = !missing
+          ..problem(
+            missing
+                ? 'Berkas kubeconfig tidak ditemukan. Periksa path-nya.'
+                : 'Berkas kubeconfig tidak bisa dibaca: ${e.message}. '
+                      'Periksa izin aksesnya.',
+          ),
       );
     } catch (e) {
       files.add(
         _ParsedFile(path)
+          ..unknown = true
           ..problem('Berkas kubeconfig tidak bisa dibaca. ($e)'),
       );
     }

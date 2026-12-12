@@ -102,7 +102,8 @@ didapat dengan klien native.
   Hanya-baca. Konteks dengan nama sama dari berkas berbeda tetap dibedakan
   (berkas + nama). Rujukan cluster/pengguna yang tidak ada di berkas konteks
   itu sendiri dicari di berkas `KUBECONFIG` lain, urut, yang pertama menang;
-  entri sendiri yang rusak tidak digantikan. Berkas tambahan dari pengaturan
+  entri sendiri yang rusak tidak digantikan, dan pencarian berhenti pada
+  berkas yang ada tetapi tak terbaca atau rusak. Berkas tambahan dari pengaturan
   tidak ikut. Path relatif (sertifikat, token, perintah `exec` ber-`/`)
   mengikuti folder berkas yang menuliskannya.
 - **Autentikasi** yang didukung: token bearer, sertifikat klien (data atau
@@ -128,7 +129,12 @@ didapat dengan klien native.
   Bila server, TLS, atau proxy di kubeconfig berubah, kredensial baru dikirim
   setelah pengguna menyetujui dialognya. Tipe, namespace, dan saringan
   bertahan selama masih berlaku. Percobaan otomatis berhenti pada kegagalan
-  selain jaringan (mis. login bastion ditolak).
+  selain jaringan (mis. login bastion ditolak). Tiap percobaan SSH otomatis
+  dibatasi 30 dtk untuk semua hop, dan tidak pernah membuka dialog: host key
+  baru/berubah ditolak dan percobaan berhenti sampai pengguna menekan
+  "Sambungkan ulang" (tombolnya juga ada selama percobaan berjalan). Pada
+  koneksi yang dimulai pengguna, tiap tahap jaringan dibatasi 60 dtk; waktu
+  menjawab dialog tidak dihitung.
 - **Transport**: `HttpClient` dart:io dengan `SecurityContext` per cluster;
   timeout tegas; proxy HTTPS dari kubeconfig `proxy-url` atau environment.
   Lewat **jump host SSH**: koneksi TCP dibuat di atas `forwardLocal` dartssh2

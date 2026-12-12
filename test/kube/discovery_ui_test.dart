@@ -143,7 +143,7 @@ void main() {
       final s = ClusterSession(
         ctx,
         ClusterSettings(contextKey: ctx.key),
-        openSsh: (_) => throw StateError('tanpa SSH'),
+        openSsh: (_, _) => throw StateError('tanpa SSH'),
         environment: () async => const {},
       );
       addTearDown(s.dispose);
