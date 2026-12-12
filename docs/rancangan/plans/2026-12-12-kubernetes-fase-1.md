@@ -1,5 +1,7 @@
 # Kubernetes Tahap 1 (Fondasi & Jelajah, hanya-baca) — Rencana Implementasi
 
+> Dikerjakan tugas demi tugas; tiap langkah memakai kotak centang (`- [ ]`).
+
 **Goal:** HegiKetok bisa membuka cluster dari kubeconfig pengguna (langsung, lewat proxy, atau lewat bastion SSH), lalu menjelajah semua resource — termasuk CRD dan tipe OpenShift — secara langsung (live), cepat di cluster besar, dengan pengaman produksi yang sudah aktif.
 
 **Architecture:** Klien Kubernetes native di `lib/src/kube/` (dart:io `HttpClient` dengan `connectionFactory` sendiri yang membuat koneksi TCP — langsung, HTTP CONNECT, SOCKS5, atau kanal SSH — lalu membungkusnya dengan `SecureSocket` yang diverifikasi terhadap nama host asli). Di atasnya: `ResourceStore` (LIST bertahap + WATCH) per tipe/namespace, dan UI `features/kube/` yang mengikuti pola `WorkspaceTab`, `AppTheme`, dan komponen `theme/ui.dart` yang sudah ada.

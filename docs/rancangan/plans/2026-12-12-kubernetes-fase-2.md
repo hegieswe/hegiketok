@@ -1,5 +1,7 @@
 # Kubernetes Tahap 2 (Log, shell, port-forward, terminal kubectl) — Rencana Implementasi
 
+> Dikerjakan tugas demi tugas; tiap langkah memakai kotak centang (`- [ ]`).
+
 **Goal:** Dari tab cluster, pengguna bisa membaca log banyak pod sekaligus, masuk ke shell container, membuka port-forward, dan membuka terminal kubectl yang sudah menunjuk cluster yang benar, dengan aturan perlindungan yang benar-benar ditegakkan.
 
 **Architecture:** Semua akses interaktif lewat satu gerbang (`KubeAccess`) yang mengeluarkan izin sekali pakai; metode klien untuk exec, port-forward, dan terminal menolak dipanggil tanpa izin itu. Log memakai respons HTTP streaming; exec dan port-forward memakai WebSocket di atas `HttpClient` yang sama (TLS, bastion, proxy, dan kredensial ikut jalur tahap 1). Semuanya tampil di satu dock bawah pada tab cluster dan mati bersama tab itu.
