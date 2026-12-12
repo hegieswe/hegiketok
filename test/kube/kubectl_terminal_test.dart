@@ -514,7 +514,8 @@ void main() {
       'skrip',
       'kprod',
       'mengatur KUBECONFIG',
-      'saat perintah berikutnya dimulai',
+      'hanya diperiksa setiap kali prompt muncul',
+      'perintah berikutnya sudah memakai yang baru',
       'tmux',
       'Buka terminal baru',
     ]) {

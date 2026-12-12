@@ -359,8 +359,10 @@ class _KubectlViewState extends State<KubectlView> {
                 'Perintah kubectl di PATH yang ternyata skrip, alias Anda '
                     'sendiri seperti kprod, dan skrip yang mengatur '
                     'KUBECONFIG menuju yang tertulis di dalamnya.',
-                'Kubeconfig atau login yang berubah selagi prompt terbuka '
-                    'baru ketahuan saat perintah berikutnya dimulai.',
+                'Kubeconfig Anda di disk hanya diperiksa setiap kali prompt '
+                    'muncul. Bila cluster atau loginnya diganti selagi '
+                    'prompt terbuka, perintah berikutnya sudah memakai yang '
+                    'baru; pemberitahuannya baru tampil sesudah perintah itu.',
                 'Di dalam shell lain, tmux, atau ssh tidak ada jaminan.',
                 'Setelah jaminannya hilang, terminal ini tidak mendapatkannya '
                     'lagi. Buka terminal baru.',
