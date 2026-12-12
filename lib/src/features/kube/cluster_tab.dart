@@ -5,7 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../kube/cluster_session.dart';
+import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
+import '../../kube/kubeconfig.dart';
+import '../../kube/protection.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import 'cluster_settings_dialog.dart';
@@ -15,10 +18,49 @@ import 'cluster_view.dart';
 /// saat pengguna membuka cluster), memutus semuanya saat ditutup.
 class ClusterTab implements WorkspaceTab {
   ClusterTab(this.session) {
+    session.addListener(access.refresh);
     unawaited(session.connect());
   }
 
   final ClusterSession session;
+
+  /// Satu-satunya gerbang untuk shell, port-forward, dan terminal kubectl tab
+  /// ini. Tertutup (Hanya-baca) sampai tab pertama kali digambar, karena baru
+  /// saat itu pengaturan bisa dibaca.
+  late final KubeAccess access = KubeAccess(
+    level: () =>
+        _container
+            ?.read(clusterSettingsProvider.notifier)
+            .forContext(session.context)
+            .protection ??
+        ProtectionLevel.readOnly,
+    globalReadOnly: () => _container?.read(globalReadOnlyProvider) ?? true,
+    serverIdentity: () => kubeServerIdentity(session.context.cluster.server),
+  );
+
+  ProviderContainer? _container;
+  final _subscriptions = <ProviderSubscription<Object?>>[];
+
+  /// Didengarkan lewat container, bukan `ref` widget: perubahan harus
+  /// mengunci shell yang terbuka walau tab ini sedang tidak tampil.
+  void _bind(ProviderContainer container) {
+    if (identical(container, _container)) return;
+    _unbind();
+    _container = container;
+    _subscriptions.addAll([
+      container.listen(clusterSettingsProvider, (_, _) => access.refresh()),
+      container.listen(globalReadOnlyProvider, (_, _) => access.refresh()),
+    ]);
+    access.refresh();
+  }
+
+  void _unbind() {
+    for (final s in _subscriptions) {
+      s.close();
+    }
+    _subscriptions.clear();
+    _container = null;
+  }
 
   @override
   String get title => session.context.name;
@@ -36,6 +78,7 @@ class ClusterTab implements WorkspaceTab {
   @override
   Widget build(BuildContext context) => Consumer(
     builder: (context, ref, _) {
+      _bind(ProviderScope.containerOf(context, listen: false));
       // Ditonton agar pita/bingkai ikut berubah setelah pengaturan disimpan.
       ref.watch(clusterSettingsProvider);
       final settings = ref.read(clusterSettingsProvider.notifier);
@@ -58,6 +101,9 @@ class ClusterTab implements WorkspaceTab {
   @override
   void dispose() {
     _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
+    session.removeListener(access.refresh);
+    access.dispose();
+    _unbind();
     session.dispose();
   }
 }
