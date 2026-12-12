@@ -4,6 +4,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -40,6 +41,15 @@ Map<String, dynamic> _owned(Map<String, dynamic> pod) {
     },
   ];
   return pod;
+}
+
+/// Teks tanpa pola: hampir tiap hurufnya keadaan baru bagi mesin ekspresi,
+/// jadi `a.{300}q` jauh melewati anggaran waktu di mesin mana pun.
+String noise(int length, int seed) {
+  final r = math.Random(seed);
+  return String.fromCharCodes([
+    for (var i = 0; i < length; i++) 97 + r.nextInt(2),
+  ]);
 }
 
 void main() {
@@ -414,6 +424,33 @@ void main() {
     expect(find.byKey(const Key('kube.detail')), findsNothing);
     await finish(tester);
   });
+
+  testWidgets('klik tombol selagi mengetik di saringan atau pencarian: fokus '
+      'tetap di dock', (tester) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi');
+    await pumpTab(tester);
+    await openDetailLog(tester, 'web-1-a');
+    await tester.pump();
+    await tester.tap(field('kube.log.filter'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('kube.log.wrap')),
+        kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(tab!.dock.hasFocus, isTrue);
+    await tapKey(tester, 'kube.log.search');
+    await tester.pump();
+    expect(item().searchFocus.hasFocus, isTrue);
+    await tester.tap(find.byKey(const Key('kube.log.search.next')),
+        kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(item().searchFocus.hasFocus, isTrue, reason: 'Enter tetap jalan');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(item().searching, isFalse);
+    expect(find.byKey(const Key('kube.detail')), findsOneWidget);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   // --- Ikuti -----------------------------------------------------------------
 
@@ -843,14 +880,14 @@ void main() {
   ) async {
     await startApi(tester);
     for (var n = 0; n < 60; n++) {
-      logs.write('web-1-a', 'abcd' * 3000);
+      logs.write('web-1-a', noise(12000, n));
     }
     final i = await pumpLog(tester);
     await pumpUntil(tester, () => i.lines.length == 60);
     await tapKey(tester, 'kube.log.regex');
     await tester.enterText(
       field('kube.log.filter'),
-      '(a|b|c|d|é)(.|é){140}q',
+      'a.{300}q',
     );
     await tester.pump();
     expect(i.log.buffer.scanning, isTrue);
@@ -969,6 +1006,345 @@ void main() {
     await pumpReal(tester, 4);
     expect(find.textContaining('15 baris lama dibuang'), findsOneWidget);
     await finish(tester);
+  });
+
+  // --- Cari ------------------------------------------------------------------
+
+  Future<void> cmd(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(key);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    await tester.pump();
+  }
+
+  Future<void> enter(WidgetTester tester, {bool back = false}) async {
+    if (back) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    if (back) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    await tester.pump();
+  }
+
+  Future<void> search(WidgetTester tester, String text) async {
+    await cmd(tester, LogicalKeyboardKey.keyF);
+    await tester.enterText(field('kube.log.search.field'), text);
+    await tester.pump();
+    await tester.pump();
+  }
+
+  String count(WidgetTester tester) => tester
+      .widget<Text>(find.byKey(const Key('kube.log.search.count')))
+      .data!;
+
+  /// Potongan yang disorot di baris yang digambar.
+  List<String> marked(WidgetTester tester) => [
+    for (final e in find
+        .descendant(of: find.byType(LogRow), matching: find.byType(RichText))
+        .evaluate())
+      ...() {
+        final out = <String>[];
+        (e.widget as RichText).text.visitChildren((s) {
+          if (s is TextSpan && s.style?.backgroundColor != null) {
+            out.add(s.text!);
+          }
+          return true;
+        });
+        return out;
+      }(),
+  ];
+
+  testWidgets('cari: menyorot tanpa menyembunyikan, hitungan, Enter dan '
+      'Shift+Enter, berhenti mengikuti; Esc menutup pencarian dulu', (
+    tester,
+  ) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 300, (n) => n % 50 == 7 ? 'baris $n GAGAL total' : 'baris $n');
+    await tester.pump();
+    await search(tester, 'gagal');
+    expect(i.lines, hasLength(300));
+    expect(i.following, isTrue, reason: 'mengetik saja tidak memindahkan');
+    expect(count(tester), '6 baris');
+
+    // Dari dasar: tidak ada lagi sesudahnya, jadi yang terdekat di atas.
+    await enter(tester);
+    expect(count(tester), '6 dari 6');
+    expect(i.following, isFalse);
+    expect(seen(tester).map((e) => e.$1), contains(257));
+    expect(marked(tester), ['GAGAL']);
+    await enter(tester, back: true);
+    expect(count(tester), '5 dari 6');
+    expect(seen(tester).map((e) => e.$1), containsAll([206, 207, 208]));
+    await tapKey(tester, 'kube.log.search.next');
+    await tapKey(tester, 'kube.log.search.next');
+    await tester.pump();
+    expect(count(tester), '1 dari 6'); // berputar
+    expect(seen(tester).map((e) => e.$1), containsAll([6, 7, 8]));
+    await tapKey(tester, 'kube.log.search.prev');
+    expect(count(tester), '6 dari 6');
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const Key('kube.log.search.field')), findsNothing);
+    expect(marked(tester), isEmpty);
+    expect(i.focusNode.hasFocus, isTrue);
+    expect(loneDock!.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(loneDock!.hasFocus, isFalse);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari: kecocokan di layar tidak menggulir; baris baru menambah '
+      'hitungan tanpa menggeser; yang sekarang terbuang pindah ke berikutnya', (
+    tester,
+  ) async {
+    await startApi(tester);
+    final i = await pumpLog(tester, settings: const LogSettings(wrap: true));
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    i.log.buffer.maxLines = 100;
+    String text(int n) => '${mixed(n)}${n % 10 == 5 ? ' jarum' : ''}';
+    feed(i, 0, 100, text);
+    await tester.pump();
+    await search(tester, 'jarum');
+    await enter(tester, back: true);
+    await enter(tester, back: true);
+    for (var k = 0; k < 4; k++) {
+      await enter(tester, back: true);
+    }
+    final current = count(tester);
+    expect(current, endsWith('dari 10'));
+    final at = seen(tester);
+    feed(i, 100, 120, text);
+    await tester.pump();
+    await tester.pump();
+    expect(count(tester), endsWith('dari 10')); // 2 masuk, 2 terbuang
+    expect(seen(tester), at);
+
+    // Kecocokan yang sekarang (dan layarnya) terbuang.
+    feed(i, 120, 200, text);
+    await tester.pump();
+    await tester.pump();
+    expect(count(tester), '1 dari 10');
+    expect(tester.takeException(), isNull);
+    final before = seen(tester);
+    await enter(tester);
+    expect(count(tester), '2 dari 10');
+    expect(before, isNotEmpty);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari di baris sangat panjang: kecocokannya sendiri yang '
+      'terlihat, dibungkus maupun tidak', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 60, (n) => n == 20 ? '${'kata ' * 1500}JARUM${' kata' * 900}' : 'b $n');
+    await tester.pump();
+    await search(tester, 'jarum');
+    await enter(tester);
+    expect(marked(tester), ['JARUM']);
+    i.update(i.settings.copyWith(wrap: true));
+    await tester.pump();
+    await enter(tester);
+    expect(marked(tester), ['JARUM']);
+    final para = tester.renderObject<RenderParagraph>(
+      find.descendant(
+        of: find.byType(LogRow),
+        matching: find.byWidgetPredicate(
+          (w) => w is RichText && w.text.toPlainText().contains('JARUM'),
+        ),
+      ),
+    );
+    final box = tester.getRect(find.byType(LogList));
+    final y = para.localToGlobal(
+      para.getOffsetForCaret(const TextPosition(offset: 7502), Rect.zero),
+    ).dy;
+    expect(y, inInclusiveRange(box.top, box.bottom - 10));
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari: Enter dua kali dalam satu frame, dan daftar yang sangat '
+      'pendek: kecocokannya tetap terlihat, tidak tertutup tombol', (
+    tester,
+  ) async {
+    await startApi(tester);
+    final i = await pumpLog(tester, width: 560, height: 355);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 40, (n) => n == 20
+        ? '${'kata ' * 60}JARUM'
+        : n == 10 ? 'JARUM di awal ${'kata ' * 60}' : 'b $n');
+    await tester.pump();
+    await search(tester, 'jarum');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    await tester.pump();
+    expect(count(tester), '1 dari 2');
+    expect(marked(tester), contains('JARUM'));
+    for (final back in [false, true]) {
+      await enter(tester, back: back);
+      final row = find.ancestor(
+        of: find.byWidgetPredicate((w) =>
+            w is RichText && w.text.toPlainText().contains('JARUM')),
+        matching: find.byType(LogRow),
+      );
+      expect(row, findsOneWidget);
+      expect(
+        tester.getRect(row).overlaps(
+              tester.getRect(find.byKey(const Key('kube.log.latest'))),
+            ),
+        isFalse,
+      );
+    }
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('dock setinggi minimum: bilah cari, pemberitahuan, dan baris log '
+      'tetap muat', (tester) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi jarum');
+    final i = await pumpLog(tester, width: 560, height: 290);
+    await pumpUntil(tester, () => i.lines.length == 1);
+    i.togglePause();
+    await tester.enterText(field('kube.log.filter'), '(');
+    await tapKey(tester, 'kube.log.regex');
+    await cmd(tester, LogicalKeyboardKey.keyF);
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('kube.log.search.field')).hitTestable(),
+        findsOneWidget);
+    feed(i, 0, 3, (n) => 'jarum $n');
+    await tester.pump();
+    expect(tester.getSize(find.byType(LogList)).height,
+        greaterThanOrEqualTo(40));
+    expect(tester.takeException(), isNull);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari bersama saringan dan ekspresi; ekspresi yang letaknya '
+      'tidak pasti menyorot seluruh baris; galat dijelaskan', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 40, (n) => '${n.isEven ? 'GET' : 'POST'} /x status=${200 + n}');
+    await tester.enterText(field('kube.log.filter'), 'post');
+    await tester.pump();
+    await search(tester, 'status=20');
+    expect(i.lines, hasLength(20));
+    expect(count(tester), '5 baris');
+    await tester.enterText(field('kube.log.search.field'), r'=2[0]\d$');
+    await tester.pump();
+    expect(count(tester), 'Tidak ada');
+    await tapKey(tester, 'kube.log.search.regex');
+    expect(count(tester), '5 baris');
+    expect(i.settings.regex, isFalse, reason: 'milik saringan');
+    await enter(tester);
+    expect(marked(tester), contains('=209'));
+    await tester.enterText(field('kube.log.search.field'), r'(x?)*=209');
+    await tester.pump();
+    expect(marked(tester), ['POST /x status=209']);
+    await tester.enterText(field('kube.log.search.field'), '(');
+    await tester.pump();
+    expect(count(tester), contains('tidak bisa dipakai'));
+    expect(marked(tester), isEmpty);
+    expect(i.lines, hasLength(20));
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari yang berat: hitungan disebut belum lengkap, selesai '
+      'sendiri, dan tidak ada yang berjalan setelah ditutup', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await pumpUntil(tester, () => i.log.sources.isNotEmpty);
+    feed(i, 0, 25, (n) => '${noise(8000, n)}${n == 3 ? 'a${'b' * 300}q' : ''}');
+    await tester.pump();
+    await cmd(tester, LogicalKeyboardKey.keyF);
+    await tapKey(tester, 'kube.log.search.regex');
+    await tester.enterText(
+        field('kube.log.search.field'), 'a.{300}q');
+    await tester.pump();
+    expect(count(tester), contains('masih mencari'));
+    await pumpUntil(tester, () => !count(tester).contains('masih'),
+        reason: 'selesai sendiri');
+    expect(count(tester), '1 baris');
+    await tester.enterText(
+        field('kube.log.search.field'), 'a.{301}q');
+    await tester.pump();
+    expect(count(tester), contains('masih mencari'));
+    loneDock!.close(i);
+    await tester.pump();
+    await finish(tester); // timer tersisa menggagalkan tes
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('⌘F hanya di dock: di luar tidak berubah; teks cari tidak '
+      'tersimpan; muat di 800x520', (tester) async {
+    await startApi(tester);
+    logs.write('web-1-a', 'isi jarum');
+    await pumpTab(tester, width: 800, height: 520);
+    await openDetailLog(tester, 'web-1-a');
+    await pumpUntil(tester, () => texts().isNotEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await cmd(tester, LogicalKeyboardKey.keyF);
+    expect(find.byKey(const Key('kube.log.search.field')), findsNothing);
+    item().focusNode.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash); // kolom saring juga
+    final before = tester.getSize(find.byType(LogList)).height;
+    await search(tester, 'jarum-rahasia');
+    expect(tester.takeException(), isNull);
+    expect(before - tester.getSize(find.byType(LogList)).height,
+        lessThanOrEqualTo(36));
+    expect(item().filter.text, '');
+    late SharedPreferences prefs;
+    await tester.runAsync(
+      () async => prefs = await SharedPreferences.getInstance(),
+    );
+    for (final k in prefs.getKeys()) {
+      expect('${prefs.get(k)}', isNot(contains('rahasia')));
+    }
+    // Tombolnya juga.
+    await tapKey(tester, 'kube.log.search.close');
+    expect(find.byKey(const Key('kube.log.search.field')), findsNothing);
+    expect(tab!.dock.hasFocus, isTrue);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('cari di sistem lain: Ctrl+F', (tester) async {
+    await startApi(tester);
+    final i = await pumpLog(tester);
+    await tester.pump();
+    await cmd(tester, LogicalKeyboardKey.keyF);
+    expect(i.searching, isFalse);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump();
+    expect(i.searching, isTrue);
+    expect(i.searchFocus.hasFocus, isTrue);
+    await finish(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  test('teks yang disorot terbaca di kedua tema', () {
+    double contrast(Color a, Color b) {
+      final x = a.computeLuminance(), y = b.computeLuminance();
+      return (math.max(x, y) + 0.05) / (math.min(x, y) + 0.05);
+    }
+
+    for (final p in [Palette.dark, Palette.light]) {
+      for (final current in [true, false]) {
+        final (bg, fg) = logMatchColors(p, current: current);
+        for (final ground in [p.bg, p.accentSoft]) {
+          expect(contrast(Color.alphaBlend(bg, ground), fg),
+              greaterThanOrEqualTo(4.5));
+        }
+      }
+    }
   });
 
   // --- Pilihan ---------------------------------------------------------------

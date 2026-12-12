@@ -932,6 +932,38 @@ void main() {
     await closeCluster(tester, api);
   });
 
+  Future<void> searchLog(WidgetTester tester, String text) async {
+    await tapLog(tester, 'search');
+    await tester.enterText(find.byKey(const Key('kube.log.search.field')), text);
+    await pumpReal(tester, 5);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpReal(tester, 10);
+  }
+
+  scene('kube log cari', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    await pumpCluster(tester, theme, api, width: 1440, height: 900);
+    await openWebLog(tester);
+    await searchLog(tester, 'permintaan');
+    await shoot(tester, 'kube-log-search-$theme');
+    await closeCluster(tester, api);
+  });
+
+  scene('kube log cari jendela terkecil', (tester, theme) async {
+    final api = await labApi(tester);
+    seedLogs(api);
+    await pumpCluster(tester, theme, api,
+        namespace: 'default', width: 800, height: 520, waitRows: false);
+    await pumpUntil(tester, () => find.text('web-1-b').evaluate().isNotEmpty,
+        reason: 'baris pod');
+    await openWebLog(tester);
+    await searchLog(tester, 'lima kali');
+    await shoot(tester, 'kube-log-search-min-$theme');
+    await closeCluster(tester, api);
+  });
+
   // ── Palet, mode hanya-baca global, pengaturan ──────────────────────────
   scene('kube palet', (tester, theme) async {
     final api = await labApi(tester);

@@ -1,6 +1,7 @@
 // Satu tab log di dock: sesi log satu pod/workload beserta keadaan
 // tampilannya (saringan, sumber tersembunyi, pilihan, posisi baca). Keadaan
 // ada di sini, bukan di widget, jadi bertahan saat tab dock lain ditampilkan.
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,7 @@ import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
+import '../../kube/log_search.dart';
 import '../../kube/log_session.dart';
 import 'cluster_dock.dart';
 import 'log_view.dart';
@@ -63,8 +65,16 @@ typedef LogMeta = ({
 /// Yang dipakai baris keterangan; berubah selama log mengalir.
 typedef LogCounts = ({int shown, int total, int dropped, bool scanning});
 
+/// Hasil pencarian: banyak baris yang cocok, urutan yang sekarang (mulai 1;
+/// 0 = belum ada). [scanning]: belum semua diperiksa.
+typedef LogFound = ({int index, int count, bool scanning, String? error});
+
 /// Keadaan satu sumber saat terakhir digambar.
-typedef LogSourceInfo = ({LogSource source, LogSourceState state, String? reason});
+typedef LogSourceInfo = ({
+  LogSource source,
+  LogSourceState state,
+  String? reason,
+});
 
 class LogDockItem extends ChangeNotifier implements DockItem {
   LogDockItem(
@@ -90,6 +100,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
        ) {
     log.addListener(_onLog);
     filter.addListener(_onFilter);
+    searchText.addListener(_onSearchText);
     suspended?.addListener(_onSuspended);
     _onSuspended();
   }
@@ -133,11 +144,16 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     if (_disposed) return;
     _disposed = true;
     suspended?.removeListener(_onSuspended);
+    _searchTimer?.cancel();
     log
+      ..removeListener(refresh)
       ..removeListener(_onLog)
       ..dispose();
     super.dispose();
     filter.dispose();
+    searchText.dispose();
+    searchFocus.dispose();
+    found.dispose();
     focusNode.dispose();
     filterFocus.dispose();
     visible.dispose();
@@ -188,8 +204,24 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   bool get showContainer => _showContainer;
   bool _showContainer = false;
 
-  /// Samakan semua di atas dengan [log]. Dipanggil [LogView] selama tampil;
-  /// yang tidak tampil tidak menyaring apa-apa.
+  int _views = 0;
+
+  /// Dipanggil [LogView] saat dipasang dan dilepas. Yang tidak tampil tidak
+  /// menyaring atau mencari apa-apa.
+  void show() {
+    _views++;
+    log.addListener(refresh);
+    refresh();
+  }
+
+  void hide() {
+    log.removeListener(refresh);
+    if (--_views > 0) return;
+    _searchTimer?.cancel();
+    _searchTimer = null;
+  }
+
+  /// Samakan semua di atas dengan [log].
   void refresh() {
     if (_disposed) return;
     final b = log.buffer;
@@ -237,6 +269,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
       failed: infos.where((i) => i.state == LogSourceState.failed).length,
       filterError: b.filterError,
     );
+    _updateSearch(list);
     visible.value = list;
   }
 
@@ -316,6 +349,114 @@ class LogDockItem extends ChangeNotifier implements DockItem {
     notifyListeners();
   }
 
+  // --- Cari ------------------------------------------------------------------
+
+  /// Teks cari hanya di memori, seperti teks saringan.
+  final searchText = TextEditingController();
+  final searchFocus = FocusNode(debugLabel: 'kube-log-search');
+
+  /// Null selama bilah cari tertutup atau kosong.
+  final found = ValueNotifier<LogFound?>(null);
+
+  bool get searching => _searching;
+  bool _searching = false;
+
+  /// Sakelar sendiri: mencari teks biasa di log yang disaring dengan ekspresi
+  /// (atau sebaliknya) tetap bisa.
+  bool get searchRegex => _searchRegex;
+  bool _searchRegex = false;
+
+  LogSearch? get search => _search;
+  LogSearch? _search;
+  String _searchedText = '';
+  Timer? _searchTimer;
+
+  /// `seq` kecocokan yang sedang dituju.
+  int? get currentMatch => _searching ? _current : null;
+  int? _current;
+
+  void openSearch() {
+    if (_searching) return;
+    _searching = true;
+    _restartSearch();
+  }
+
+  void closeSearch() {
+    if (!_searching) return;
+    _searching = false;
+    _current = null;
+    _restartSearch();
+    focusNode.requestFocus();
+  }
+
+  void toggleSearchRegex() {
+    _searchRegex = !_searchRegex;
+    _restartSearch();
+  }
+
+  void _onSearchText() {
+    if (searchText.text == _searchedText) return;
+    _searchedText = searchText.text;
+    _restartSearch();
+  }
+
+  void _restartSearch() {
+    _search = _searching && _searchedText.isNotEmpty
+        ? LogSearch(_searchedText, regex: _searchRegex)
+        : null;
+    _updateSearch(lines);
+    notifyListeners();
+  }
+
+  void _updateSearch(List<LogLine> list) {
+    final s = _search;
+    if (s == null) {
+      found.value = null;
+      return;
+    }
+    s.update(list, log.buffer.epoch);
+    var at = _current;
+    if (at != null && list.isNotEmpty && at < list.first.seq) {
+      // Sudah terbuang: yang tertua yang masih ada, tanpa menggulir.
+      at = _current = s.count > 0 ? s.seqAt(0) : null;
+    }
+    found.value = (
+      index: at != null && s.contains(at) ? s.indexFrom(at) + 1 : 0,
+      count: s.count,
+      scanning: s.scanning || log.buffer.scanning,
+      error: s.error,
+    );
+    if (s.scanning && _views > 0) {
+      _searchTimer ??= Timer(const Duration(milliseconds: 16), () {
+        _searchTimer = null;
+        refresh();
+      });
+    }
+  }
+
+  /// Ke kecocokan berikutnya ([dir] 1) atau sebelumnya (-1), berputar di
+  /// ujung. Yang pertama dicari dari yang terlihat ([first] sampai [last]).
+  void stepSearch(int dir, {required int first, required int last}) {
+    final s = _search;
+    if (s == null || s.error != null || s.count == 0) return;
+    final from = _current;
+    int i;
+    if (from == null) {
+      i = dir > 0 ? s.indexFrom(first) : s.indexFrom(last + 1) - 1;
+      i = i.clamp(0, s.count - 1);
+    } else {
+      i = dir > 0 ? s.indexFrom(from + 1) : s.indexFrom(from) - 1;
+      if (i < 0 || i >= s.count) {
+        // Ujungnya belum diketahui selama masih mencari.
+        if (s.scanning) return;
+        i = dir > 0 ? 0 : s.count - 1;
+      }
+    }
+    _current = s.seqAt(i);
+    _updateSearch(lines);
+    showLine(_current!, match: true);
+  }
+
   // --- Sumber ----------------------------------------------------------------
 
   /// `pod/container` yang disembunyikan; menurut nama, jadi tetap berlaku
@@ -369,7 +510,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   void _relocate() {
     if (_disposed) return;
     refresh();
-    final pick = _pivot;
+    final pick = _pivot ?? (_following ? null : currentMatch);
     final at = pick == null ? -1 : indexOfSeq(pick);
     if (at >= 0 && lines[at].seq == pick) {
       return showLine(pick!);
@@ -395,13 +536,14 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   /// Baris yang harus ditampilkan daftar saat [moves] naik atau saat dipasang
   /// lagi: `seq`-nya dan letak atasnya dari atas daftar (null = daftar yang
   /// memilih, dengan konteks di atasnya).
-  ({int seq, double? top})? target;
+  ({int seq, double? top, bool match})? target;
 
-  /// Berhenti mengikuti dan tampilkan baris [seq].
-  void showLine(int seq) {
+  /// Berhenti mengikuti dan tampilkan baris [seq]. [match]: kecocokan cari di
+  /// baris itu yang harus terlihat, tanpa menggulir bila sudah.
+  void showLine(int seq, {bool match = false}) {
     _following = false;
     _anchor = seq;
-    target = (seq: seq, top: null);
+    target = (seq: seq, top: null, match: match);
     _moves++;
     notifyListeners();
   }
@@ -432,6 +574,7 @@ class LogDockItem extends ChangeNotifier implements DockItem {
   void _restartView() {
     _selected.clear();
     _pivot = null;
+    _current = null;
     _follow();
   }
 

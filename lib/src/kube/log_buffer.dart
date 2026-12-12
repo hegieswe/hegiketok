@@ -265,7 +265,13 @@ class LogBuffer {
   int get scanned => _scanned;
   int _scanned = 0;
 
+  /// Naik setiap isi [view] bisa berubah selain bertambah di belakang dan
+  /// berkurang di depan (saringan berganti, sumber dihapus, dikosongkan).
+  int get epoch => _epoch;
+  int _epoch = 0;
+
   void _rescan() {
+    _epoch++;
     _matched.clear();
     _position = 0;
     _result = null;

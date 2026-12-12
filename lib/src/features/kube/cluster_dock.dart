@@ -327,15 +327,19 @@ class _ClusterDockState extends State<ClusterDock> {
     },
   );
 
+  void _claimFocus(DockItem item) {
+    if (!_dock.hasFocus) item.focusNode.requestFocus();
+  }
+
   Widget _panel(DockItem item, double height, bool max) => Focus(
     focusNode: _dock.focusNode,
     onKeyEvent: _onKey,
     // Tombol tidak mengambil fokus saat diklik; tanpa ini Esc sesudahnya
     // masih milik tabel. Kolom teks yang diklik mengambilnya sendiri.
     child: Listener(
-      onPointerDown: (_) {
-        if (!_dock.hasFocus) item.focusNode.requestFocus();
-      },
+      onPointerDown: (_) => _claimFocus(item),
+      // Kolom teks melepas fokusnya saat tombol di luarnya ditekan.
+      onPointerUp: (_) => _claimFocus(item),
       child: Container(
         key: const Key('kube.dock'),
         decoration: BoxDecoration(
