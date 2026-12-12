@@ -20,10 +20,27 @@ import 'package:nexus_term/src/ssh/ssh_connector.dart';
 import '../support/fake_kube_api.dart';
 import '../support/silent_ssh.dart';
 
-final _kubectl = [
-  for (final d in ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin'])
-    if (File('$d/kubectl').existsSync()) '$d/kubectl',
-].firstOrNull;
+/// kubectl sungguhan, hanya bila diminta: `HEGI_REAL_KUBECTL` berisi path lengkapnya.
+/// Suite biasa tidak pernah menjalankannya. Pemakainya di sini selalu memberi
+/// KUBECONFIG dan HOME sementara.
+final _kubectl = Platform.environment['HEGI_REAL_KUBECTL'];
+const _noKubectl = 'butuh HEGI_REAL_KUBECTL';
+
+/// kubectl palsu untuk diketik di shell: hanya mengubah atau mencetak
+/// current-context di berkas pertama KUBECONFIG.
+const _fakeKubectl = r'''
+#!/bin/sh
+f="${KUBECONFIG%%:*}"
+case "$1 $2" in
+  'config use-context')
+    sed "s/^current-context: .*/current-context: $3/" "$f" > "$f.x" && cat "$f.x" > "$f"; /bin/rm -f "$f.x" ;;
+  'config set-context')
+    sed "s/^    namespace: .*/    namespace: ${4#--namespace=}/" "$f" > "$f.x" && cat "$f.x" > "$f"; /bin/rm -f "$f.x" ;;
+  'config view') sed -n 's/^current-context: //p; s/^    namespace: //p' "$f" | tr '\n' ' '; echo ;;
+  'config current-context') sed -n 's/^current-context: //p' "$f" ;;
+  *) exit 1 ;;
+esac
+''';
 
 const _secrets = {
   'token': 'RAHASIA-token',
@@ -358,7 +375,7 @@ users:
     });
 
     test('nama yang sama di beberapa berkas: app dan kubectl sepakat',
-        skip: _kubectl == null ? 'kubectl tidak terpasang' : null, () async {
+        skip: _kubectl == null ? _noKubectl : null, () async {
       // Tiga berkas, semua memakai nama konteks, cluster, dan pengguna yang
       // sama; `c` tidak punya cluster, jadi diambil dari berkas lain.
       final a = file(
@@ -409,7 +426,7 @@ users:
     });
 
     test('path relatif di berkas asli tetap terhadap berkas itu',
-        skip: _kubectl == null ? 'kubectl tidak terpasang' : null, () async {
+        skip: _kubectl == null ? _noKubectl : null, () async {
       final f = file(
         'sub/a.yaml',
         config(
@@ -587,7 +604,7 @@ users:
     });
   });
 
-  group('kubectl config', skip: _kubectl == null ? 'tanpa kubectl' : null, () {
+  group('kubectl config', skip: _kubectl == null ? _noKubectl : null, () {
     late File a;
     late KubectlContext c;
     setUp(() async {
@@ -697,8 +714,19 @@ users:
 
     for (final sh in ['/bin/zsh', '/bin/bash']) {
       Future<(String, ShellLaunch)> run(String rc, List<String> lines) async {
+        // /etc/zprofile dan /etc/profile menambahkan folder kubectl yang
+        // asli. rc ini dibaca sesudahnya; shell-nya keluar bila `kubectl`
+        // bukan yang palsu, sebelum apa pun menyebutnya.
+        final fake = file('palsu/kubectl', _fakeKubectl);
+        Process.runSync('/bin/chmod', ['755', fake.path]);
+        final prove =
+            '[ "\$(command -v kubectl)" = "${fake.path}" ] || exit 97; '
+            'echo PALSU-"OK"';
         for (final f in ['.zshrc', '.bashrc']) {
-          file('home/$f', 'export PATH=${File(_kubectl!).parent.path}:/usr/bin:/bin\n$rc\n');
+          file(
+            'home/$f',
+            'export PATH="${fake.parent.path}:/usr/bin:/bin"\n$prove\n$rc\n',
+          );
         }
         final l = await c.openShell(
           shell: sh,
@@ -729,9 +757,10 @@ users:
               }
             }),
         ]);
-        p.stdin.write('${[...lines, 'exit'].join('\n')}\n');
+        p.stdin.write('${[prove, ...lines, 'exit'].join('\n')}\n');
         unawaited(p.stdin.close().then((_) {}, onError: (_) {}));
         await done.timeout(const Duration(seconds: 30));
+        expect('PALSU-OK'.allMatches('$out').length, 2, reason: '$out');
         return ('$out', l);
       }
 
@@ -741,15 +770,14 @@ users:
           'kubectl config set-context --current --namespace=jahat',
         ]) {
           final (out, l) = await run('$bad >/dev/null', [
-            'kubectl config view --minify -o '
-                'jsonpath="{.current-context} {..namespace}" | sed "s/^/CTX /"',
+            'kubectl config view | sed "s/^/CTX /"',
           ]);
-          expect(out, contains('CTX c default'), reason: bad);
+          expect(out, contains('CTX "c" "default"'), reason: bad);
           expect(out, contains('rc Anda mengubah konteks'));
           expect(l.state.value, ShellState.running, reason: 'setelah exit');
           await l.dispose();
         }
-      }, skip: _kubectl == null ? 'tanpa kubectl' : null);
+      });
 
       test('terminal kedua tidak mewarisi perubahan yang pertama ($sh)',
           () async {
@@ -759,13 +787,13 @@ users:
         final (out, m) = await run('', [
           'kubectl config current-context | sed "s/^/CTX /"',
         ]);
-        expect(out, contains('CTX c'));
+        expect(out, contains('CTX "c"'));
         expect(out, isNot(contains('mengubah konteks')));
         // Yang pertama sengaja pindah: tidak dikembalikan diam-diam.
         expect(first.readAsStringSync(), contains('current-context: prod'));
         await l.dispose();
         await m.dispose();
-      }, skip: _kubectl == null ? 'tanpa kubectl' : null);
+      });
 
       test('kubeconfig berubah selagi terminal terbuka ($sh)', () async {
         final (_, l) = await run('', [
