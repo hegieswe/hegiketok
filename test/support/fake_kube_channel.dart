@@ -68,6 +68,9 @@ class FakeChannel {
 
   /// Pesan klien: (kanal, isi), berurutan.
   final received = <(int, Uint8List)>[];
+
+  /// Dipanggil untuk tiap pesan klien, setelah dicatat.
+  void Function(int channel, Uint8List data)? onMessage;
   int receivedBytes = 0;
   int pings = 0;
 
@@ -168,6 +171,7 @@ class FakeChannel {
         case 1 || 2:
           receivedBytes += body.length - 1;
           received.add((body[0], body.sublist(1)));
+          onMessage?.call(body[0], received.last.$2);
       }
     }
   }
