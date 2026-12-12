@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/exec_session.dart';
+import 'package:nexus_term/src/kube/exit_gate.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
 import 'package:nexus_term/src/kube/kubectl_fallback.dart';
 import 'package:nexus_term/src/kube/port_forwarder.dart';
@@ -630,7 +631,10 @@ void main() {
       final before = api.requestCount(_podPath);
       api.latency = const Duration(milliseconds: 600);
       lab.release();
-      await _until(() => api.requestCount(_podPath) > before, 'pemeriksaan uid');
+      await _until(
+        () => api.requestCount(_podPath) > before,
+        'pemeriksaan uid',
+      );
       readOnly = true; // sengaja tanpa access.refresh()
       expect((await end(s)).reason, contains('hanya-baca'));
       expect(ptys.single.input, isEmpty);
@@ -711,6 +715,29 @@ void main() {
       await lab.expectClean();
     });
 
+    test('daftar proses tidak terbaca: kubectl tetap dihentikan', () async {
+      final slow = File('${lab.root.path}/ps')
+        ..writeAsStringSync('#!/bin/sh\nexec /bin/sleep 30\n');
+      Process.runSync('/bin/chmod', ['755', slow.path]);
+      for (final ps in [
+        '/usr/bin/false',
+        '/usr/bin/true',
+        '/tidak/ada',
+        slow.path,
+      ]) {
+        lab.mode = 'stubborn';
+        use(lab.fallback(cluster, ptys: ptys, ps: ps));
+        final s = await opened();
+        s.dispose();
+        expect(await KubectlFallback.closeAll(), isFalse, reason: ps);
+        expect(lab.calls.where((c) => c.alive), isEmpty, reason: ps);
+        await lab.expectClean();
+      }
+      use(lab.fallback(cluster, ptys: ptys));
+      (await opened()).dispose();
+      expect(await KubectlFallback.closeAll(), isTrue);
+    });
+
     test('berkas konteks dihapus setelah kubectl berhenti', () async {
       lab.mode = 'stubborn';
       final s = await opened();
@@ -720,6 +747,339 @@ void main() {
       expect(lab.leftovers, isNotEmpty);
       await KubectlFallback.closeAll();
       expect(lab.leftovers, isEmpty);
+    });
+  });
+
+  group('exec: yang belum tertulis saat akses hilang', () {
+    final lines = [for (var i = 0; i < 1200; i++) 'baris nomor $i tempelan\n']
+        .join();
+    final cuts = <String, (Future<void> Function(), Future<void> Function()?)>{
+      'hanya-baca global': (
+        () async {
+          readOnly = true;
+          access.refresh();
+        },
+        () async {
+          readOnly = false;
+          access.refresh();
+        },
+      ),
+      'tingkat cluster': (
+        () async {
+          level = ProtectionLevel.readOnly;
+          access.refresh();
+        },
+        () async {
+          level = ProtectionLevel.careful;
+          access.refresh();
+        },
+      ),
+      'belum diberitahukan': (
+        () async => readOnly = true,
+        () async => readOnly = false,
+      ),
+      'konteks kubectl gugur': (
+        () async {
+          final f = File('${lab.root.path}/config');
+          f.writeAsStringSync(
+            f.readAsStringSync().replaceAll('RAHASIA-token', 'RAHASIA-lain'),
+          );
+          await lab.contexts.last.verify();
+        },
+        null,
+      ),
+    };
+    for (final MapEntry(key: name, value: (cut, restore)) in cuts.entries) {
+      for (final bracketed in [false, true]) {
+        test('$name${bracketed ? ', tempelan berkurung' : ''}', () async {
+          final s = await opened();
+          final pty = ptys.single;
+          s.writeInput(bracketed ? '\x1b[200~$lines\x1b[201~' : lines);
+          await _until(() => pty.input.length > 1500, 'tempelan berjalan');
+          await cut();
+          // Yang masih di app tidak pernah ditulis: tidak sepotong pun.
+          final n = pty.input.length;
+          expect(n, lessThan(lines.length ~/ 2));
+          await _settle(300);
+          expect(pty.input.length, n);
+          expect(s.inputLocked.value, isTrue);
+          expect(s.lockReason.value, isNotNull);
+          expect(pty.input, isNot(contains('\x1b[201~')));
+          if (restore == null) {
+            expect(s.lockedForGood, isTrue);
+            s.writeInput('RAHASIA\n');
+            await _settle();
+            expect(pty.input.length, n);
+            return;
+          }
+          await restore();
+          access.refresh();
+          await _settle(100);
+          expect(pty.input.length, n, reason: 'sisanya tidak menyusul');
+          s.writeInput('k');
+          await _until(() => pty.input.length > n, 'ketikan baru');
+          await _settle(50);
+          expect(
+            pty.input.substring(n),
+            bracketed ? '\x1b[201~k' : 'k',
+            reason: 'penutup tempelan lebih dulu',
+          );
+          // Berakhir di akhir baris: tidak ada perintah sepotong.
+          expect(pty.input.substring(0, n), endsWith('tempelan\n'));
+        });
+      }
+    }
+
+    test('konteks gugur selagi diam: langsung terkunci', () async {
+      final s = await opened();
+      await cuts['konteks kubectl gugur']!.$1();
+      expect(s.inputLocked.value, isTrue);
+      expect(s.lockReason.value, contains('Kubeconfig'));
+    });
+
+    test('sesi ditutup', () async {
+      final s = await opened();
+      s.writeInput(lines);
+      await _until(() => ptys.single.input.length > 1500, 'berjalan');
+      s.dispose();
+      final n = ptys.single.input.length;
+      await _settle(300);
+      expect(ptys.single.input.length, n);
+    });
+
+    test('selagi keluaran dijeda, lalu dilanjutkan', () async {
+      lab.mode = 'flood';
+      final s = await shell();
+      await _until(() => s.connected.value, 'terbuka');
+      final pty = ptys.single;
+      int resumed() =>
+          pty.signals.where((x) => x == ProcessSignal.sigcont).length;
+      await _until(() => pty.signals.contains(ProcessSignal.sigstop), 'jeda');
+      s.writeInput(lines);
+      await _until(() => pty.input.length > 1000, 'berjalan');
+      readOnly = true;
+      access.refresh();
+      final n = pty.input.length, before = resumed();
+      expect(n, lessThan(lines.length));
+      await _until(() => resumed() > before + 2, 'dilanjutkan');
+      await _settle(100);
+      expect(pty.input.length, n);
+    });
+
+    test('sewa dicabut: kanalnya sendiri juga menolak', () async {
+      final lease = (await grantFor(
+        KubeAction.shell,
+        'x',
+      )).lease(KubeAction.shell);
+      final k = fallback.exec(
+        namespace: 'shop',
+        pod: 'api-0',
+        container: 'app',
+        shell: '/bin/sh',
+        script: 'exec sh',
+        size: (80, 24),
+        lease: lease,
+      );
+      await k.open();
+      final sub = k.frames.listen((_) {});
+      await k.flush();
+      k.send(0, utf8.encode('satu\n'));
+      await k.flush();
+      expect(ptys.single.input, 'satu\n');
+      // Dijeda, lalu dicabut, lalu dilanjutkan.
+      sub.pause();
+      final waiting = k.flush().then((_) => k.send(0, utf8.encode('dua\n')));
+      await _settle(50);
+      lease.revoke();
+      sub.resume();
+      await waiting.timeout(const Duration(seconds: 2));
+      k.send(0, utf8.encode('tiga\n'));
+      await _settle();
+      expect(ptys.single.input, 'satu\n');
+      await k.close();
+    });
+  });
+
+  group('app ditutup', () {
+    /// Tidak ada yang berjalan, tertinggal, atau menyusul.
+    Future<void> quiet(int calls) async {
+      await _settle(900);
+      expect(lab.calls.length, calls);
+      expect(KubectlFallback.anyLive(cluster), isFalse);
+      await lab.expectClean();
+    }
+
+    test('klien yang terus menyambung tidak memulai kubectl baru', () async {
+      lab.mode = 'stubborn';
+      final f = await forward();
+      await flowing(f);
+      var dialing = true;
+      unawaited(() async {
+        while (dialing) {
+          try {
+            (await dial(f)).$1.write('halo');
+          } on SocketException {
+            // Pendengarnya sudah ditutup.
+          }
+          await _settle(10);
+        }
+      }());
+      await KubectlFallback.closeAll();
+      expect(lab.calls.where((c) => c.alive), isEmpty);
+      expect(lab.leftovers, isEmpty);
+      await _settle(300);
+      dialing = false;
+      await quiet(1);
+    });
+
+    test('shell dan forward yang WebSocket-nya masih dicoba', () async {
+      final f = await forward();
+      api.latency = const Duration(milliseconds: 500);
+      final s = await shell();
+      final (_, got, ended) = await dial(f);
+      await _until(
+        () =>
+            api.requestCount(_execPath) == 1 &&
+            api.requestCount(_forwardPath) == 1,
+        'dicoba',
+      );
+      await KubectlFallback.closeAll();
+      api.latency = Duration.zero;
+      expect((await end(s)).reason, contains('App sedang ditutup'));
+      await ended;
+      expect(got.length, 0);
+      await quiet(0);
+    });
+
+    test('satu tab ditutup: tab itu tidak memulai kubectl lagi', () async {
+      final s = await opened();
+      expect(await fallback.close(), isTrue);
+      await end(s);
+      expect((await end(await shell())).reason, contains('dihentikan'));
+      await quiet(1);
+      // Tab lain tidak terpengaruh.
+      use(lab.fallback(cluster, ptys: ptys));
+      await opened();
+    });
+
+    test(
+      'port-forward yang dibuka selagi ditutup: tidak mendengarkan',
+      () async {
+        final rest = Completer<bool>();
+        final closing = ExitGate.closing(
+          const Duration(seconds: 4),
+          () => rest.future,
+        );
+        await expectLater(
+          forward(),
+          throwsA(
+            isA<ForwardRefused>().having(
+              (e) => e.reason,
+              'alasan',
+              contains('App sedang ditutup'),
+            ),
+          ),
+        );
+        expect(manager.forwards, isEmpty);
+        rest.complete(true);
+        await closing;
+        await flowing(await forward());
+      },
+    );
+
+    test('tepat sebelum prosesnya dimulai', () async {
+      final reached = Completer<void>(), go = Completer<void>();
+      lab.afterContext = () {
+        reached.complete();
+        return go.future;
+      };
+      final s = await shell();
+      await reached.future;
+      final closing = KubectlFallback.closeAll();
+      go.complete();
+      await closing;
+      expect((await end(s)).reason, contains('App sedang ditutup'));
+      await quiet(0);
+    });
+
+    test('tidak jadi ditutup: yang dibuka sesudahnya berfungsi', () async {
+      final old = await opened();
+      await KubectlFallback.closeAll();
+      expect((await end(old)).reason, contains('App sedang ditutup'));
+      await opened();
+      await flowing(await forward());
+      expect(lab.calls.where((c) => c.alive).length, 2);
+    });
+
+    test('dibuka selagi ditutup: ditolak; batas waktu tidak menyisakan '
+        'larangan', () async {
+      lab.mode = 'stubborn';
+      use(lab.fallback(cluster, ptys: ptys, grace: const Duration(seconds: 1)));
+      await opened();
+      final closing = KubectlFallback.closeAll(
+        limit: const Duration(milliseconds: 400),
+      );
+      await _settle(50);
+      expect((await end(await shell())).reason, contains('App sedang ditutup'));
+      await closing;
+      await opened();
+    });
+  });
+
+  group('exec: sebab dan kode yang benar', () {
+    test('plugin login yang tidak ada bukan "tanpa shell"', () async {
+      for (final message in [
+        '/bin/sh: aws: command not found\n'
+            'Unable to connect to the server: getting credentials: exec: '
+            'executable /bin/sh failed with exit code 127',
+        '/bin/sh: RAHASIA: command not found',
+      ]) {
+        lab.failWith(message);
+        final e = await end(await shell());
+        expect(e.noShell, isFalse, reason: message);
+        expect(e.reason, isNot(contains('RAHASIA')));
+      }
+      for (final message in [
+        'exec failed: exec: "/bin/sh": stat /bin/sh: no such file or directory',
+        'exec: "/bin/sh": executable file not found in \$PATH: unknown',
+        'crun: executable file `/bin/sh` not found: No such file or directory',
+      ]) {
+        lab.failWith(message);
+        expect((await end(await shell())).noShell, isTrue, reason: message);
+      }
+    });
+
+    test('kode di atas 1 tanpa laporan kubectl bukan kode shell', () async {
+      lab.mode = 'lost-3';
+      final s = await opened();
+      s.writeInput('exit 5\n');
+      final e = await end(s);
+      expect(e.exitCode, isNull);
+      expect(e.reason, contains('kode 3'));
+      expect(e.reason, isNot(contains('RAHASIA')));
+    });
+
+    test('variabel container tidak tersentuh', () async {
+      final s = await opened();
+      expect(lab.calls.single.args.last, isNot(matches(r'\bm=|unset')));
+      expect(screen(s).trim(), r'siap$');
+    });
+
+    test('kode keluar datang sebelum keluaran terakhir', () async {
+      use(lab.fallback(cluster, ptys: ptys, exitFirst: true));
+      var s = await opened();
+      s.writeInput('exit 0\n');
+      expect((await end(s)).exitCode, 0);
+      // Laporan kubectl hilang: kodenya disebut, tidak dinyatakan pasti.
+      s = await opened();
+      s.writeInput('exit 7\n');
+      final e = await end(s);
+      expect(e.exitCode, isNull);
+      expect(e.reason, contains('kode 7'));
+      lab.failWith('RAHASIA');
+      final failed = await end(await shell());
+      expect(failed.reason, contains('kode 1'));
+      await lab.expectClean();
     });
   });
 
@@ -815,7 +1175,10 @@ void main() {
       final f = await forward();
       lab.kubectl.deleteSync();
       final why = await refusedWith(f);
-      expect(why, allOf(contains('Server lama'), contains('tidak ada di PATH')));
+      expect(
+        why,
+        allOf(contains('Server lama'), contains('tidak ada di PATH')),
+      );
       expect(f.viaKubectl, isFalse);
       expect(f.state, ForwardState.listening);
       lab.installFake();
@@ -994,7 +1357,10 @@ void main() {
       final before = api.requestCount(_podPath);
       api.latency = const Duration(milliseconds: 600);
       lab.release();
-      await _until(() => api.requestCount(_podPath) > before, 'pemeriksaan uid');
+      await _until(
+        () => api.requestCount(_podPath) > before,
+        'pemeriksaan uid',
+      );
       level = null;
       await ended;
       expect((got.length, lab.handled), (0, 0));

@@ -21,6 +21,7 @@ import 'package:xterm/xterm.dart';
 
 import '../session/terminal_output_filter.dart';
 import '../session/terminal_session.dart';
+import 'exit_gate.dart';
 import 'kube_access.dart';
 import 'kube_channel.dart';
 import 'kube_client.dart';
@@ -122,6 +123,7 @@ class ExecSession implements TerminalSession {
 
   /// Pengganti bila server tidak melayani WebSocket; null = tidak ada.
   final KubectlFallback? _kubectl;
+  final _ticket = ExitGate.ticket();
   final String namespace;
   final String pod;
   final String container;
@@ -165,9 +167,13 @@ class ExecSession implements TerminalSession {
   /// lebih dulu dari [inputLocked].
   ValueListenable<String?> get lockReason => _lockReason;
 
-  /// Terkunci untuk seterusnya (server atau jalurnya berganti): hanya shell
-  /// baru yang bisa dipakai lagi.
-  bool get lockedForGood => _lease?.expired ?? false;
+  /// Server atau jalur cluster ini berganti sejak shell ini dibuka.
+  bool get routeChanged => _lease?.expired ?? false;
+
+  /// Terkunci untuk seterusnya (server, jalur, atau login kubectl-nya
+  /// berganti): hanya shell baru yang bisa dipakai lagi.
+  bool get lockedForGood =>
+      routeChanged || _viaChannel?.expired.value != null;
 
   final _viaKubectl = ValueNotifier(false);
 
@@ -276,6 +282,10 @@ class ExecSession implements TerminalSession {
     if (refusal != null) return _finish(ExecEnd(reason: refusal));
     _unverified = null;
     _channel = channel;
+    if (channel is KubectlExec) {
+      _viaChannel = channel..expired.addListener(_checkLock);
+      _checkLock();
+    }
     _frames = channel.frames.listen(_onFrame, onDone: _complete);
     unawaited(_pump());
     _connected.value = true;
@@ -303,6 +313,7 @@ class ExecSession implements TerminalSession {
       script: _script,
       size: _size!,
       lease: lease,
+      ticket: _ticket,
     );
     _unverified = k; // [_release] menghentikannya, juga di tengah jalan
     try {
@@ -321,6 +332,9 @@ class ExecSession implements TerminalSession {
     }
     return null;
   }
+
+  /// [_channel], bila itu kubectl.
+  KubectlExec? _viaChannel;
 
   /// Kanal yang podnya belum dipastikan.
   KubeChannel? _unverified;
@@ -453,6 +467,7 @@ class ExecSession implements TerminalSession {
     } on AccessDenied catch (e) {
       reason = e.reason;
     }
+    reason ??= _viaChannel?.expired.value;
     if (reason != null) _dropInput();
     _lockReason.value = reason;
     if (_disposed) return; // ditutup oleh pendengarnya
@@ -468,7 +483,11 @@ class ExecSession implements TerminalSession {
     try {
       while (_sizeDue || _input.isNotEmpty) {
         if ((_input.firstOrNull?.sent ?? 0) > 0) await _pace.ready();
-        await channel.flush();
+        do {
+          await channel.flush();
+        } while (!_stopped &&
+            !channel.closed &&
+            !(_viaChannel?.ready ?? true));
         if (_stopped || channel.closed) return;
         // Tidak ada `await` antara pemeriksaan ini dan pengirimannya.
         _checkLock();
@@ -492,7 +511,11 @@ class ExecSession implements TerminalSession {
     }
     final first = _input.first;
     if (first.sent == 0) _pace = _PastePace();
-    final piece = first.next();
+    // kubectl: sekecil yang langsung tertulis, supaya sisanya tetap di sini
+    // dan ikut terbuang bila aksesnya hilang.
+    final piece = first.next(
+      _viaChannel == null ? _pieceBytes : KubectlExec.maxInput,
+    );
     _pace.sent(piece.length);
     _queued -= piece.length;
     if (first.done) _input.removeFirst();
@@ -709,6 +732,7 @@ class ExecSession implements TerminalSession {
     _dropInput();
     _lease?.revoke();
     _access.removeListener(_checkLock);
+    _viaChannel?.expired.removeListener(_checkLock);
     _sizeTimer?.cancel();
     _resizeTimer?.cancel();
     _connected.value = false;
@@ -777,9 +801,9 @@ class _Input {
   /// Potongan berikutnya: berakhir di akhir baris bila ada, supaya tempelan
   /// yang dihentikan tidak menyisakan sepotong perintah; tidak pernah
   /// membelah karakter atau penanda penutup tempelan.
-  Uint8List next() {
+  Uint8List next(int most) {
     final start = sent;
-    var end = min(start + _pieceBytes, _bytes.length);
+    var end = min(start + most, _bytes.length);
     if (end < _bytes.length) {
       var line = end;
       while (line > start && !_isNewline(_bytes[line - 1])) {

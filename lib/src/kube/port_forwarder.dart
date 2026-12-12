@@ -23,6 +23,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import 'cluster_session.dart';
+import 'exit_gate.dart';
 import 'kube_access.dart';
 import 'kube_channel.dart';
 import 'kube_client.dart';
@@ -119,7 +120,13 @@ enum ForwardState {
 /// Satu pendengar lokal. Perubahannya diberitahukan lewat
 /// [KubeForwardManager].
 class KubeForward {
-  KubeForward._(this._manager, this.target, this._lease, this._server)
+  KubeForward._(
+    this._manager,
+    this.target,
+    this._lease,
+    this._server,
+    this._ticket,
+  )
     : localPort = _server.port {
     _accepting = _server.listen(
       _accept,
@@ -134,6 +141,7 @@ class KubeForward {
   final ForwardTarget target;
   final AccessLease _lease;
   final ServerSocket _server;
+  final int _ticket;
   late final StreamSubscription<Socket> _accepting;
   final int localPort;
 
@@ -349,6 +357,7 @@ class KubeForward {
       port: to.port,
       lease: _lease,
       onTrouble: _report,
+      ticket: _ticket,
     );
     _kubectls.add(k);
     _current = k;
@@ -880,7 +889,17 @@ class KubeForwardManager extends ChangeNotifier {
   }) {
     _session.addListener(_sync);
     _access.addListener(_sync);
+    _all.add(this);
   }
+
+  static final _all = <KubeForwardManager>{};
+
+  /// App akan berhenti: tutup semua pendengar di semua tab. Yang sedang
+  /// dibuka menolak sendiri lewat [ExitGate].
+  static Future<bool> stopAll() => Future.wait([
+    for (final m in _all)
+      for (final f in m._forwards) f._halt(ExitGate.reason),
+  ]).then((_) => true);
 
   final ClusterSession _session;
   final KubeAccess _access;
@@ -1156,6 +1175,7 @@ class KubeForwardManager extends ChangeNotifier {
     required AccessGrant grant,
   }) async {
     if (_disposed) throw _closed;
+    final ticket = ExitGate.ticket();
     if (grant.target != t.grantTarget) {
       throw const AccessDenied('Izin ini untuk tujuan lain. Ulangi dari awal.');
     }
@@ -1185,10 +1205,12 @@ class KubeForwardManager extends ChangeNotifier {
         }
       }
     }
-    if (server == null || _disposed || lease.expired) {
+    final leaving = !ExitGate.allows(ticket);
+    if (server == null || _disposed || lease.expired || leaving) {
       lease.revoke();
       unawaited(server?.close());
       if (_disposed) throw _closed;
+      if (leaving) throw const ForwardRefused(ExitGate.reason);
       if (server == null && localPort != null) {
         throw LocalPortRefused(_taken(localPort));
       }
@@ -1199,7 +1221,7 @@ class KubeForwardManager extends ChangeNotifier {
             : 'Tidak ada port lokal yang bisa dibuka di 127.0.0.1.',
       );
     }
-    final f = KubeForward._(this, t, lease, server);
+    final f = KubeForward._(this, t, lease, server, ticket);
     _forwards.add(f);
     f._sync(_session.client);
     _changed();
@@ -1218,6 +1240,7 @@ class KubeForwardManager extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _all.remove(this);
     for (final c in _requests) {
       c.complete();
     }

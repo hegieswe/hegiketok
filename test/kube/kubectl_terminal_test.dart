@@ -20,6 +20,7 @@ import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/terminal/local_terminal_session.dart';
 import 'package:nexus_term/src/features/terminal/session_view.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/exit_gate.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/kubectl_context.dart';
@@ -1039,6 +1040,64 @@ void main() {
     );
     await pumpUntil(tester, () => answer != null, reason: 'boleh berhenti');
     expect(answer, (AppExitResponse.exit, true, 0));
+    await finish(tester);
+  });
+
+  for (final (name, hold) in [
+    ('konteks disiapkan', (Future<void> Function() f) => lab.beforeContext = f),
+    ('shell jadi', (Future<void> Function() f) => lab.afterShell = f),
+  ]) {
+    testWidgets('app ditutup selagi $name: tidak ada shell; bila batal, '
+        'terminal baru berfungsi', (tester) async {
+      final gate = Completer<void>();
+      var reached = false;
+      hold(() {
+        reached = true;
+        return gate.future;
+      });
+      await start(tester);
+      await tester.tap(button);
+      await pumpUntil(tester, () => reached, reason: name);
+      var answered = false;
+      unawaited(
+        tester.binding.handleRequestAppExit().then((_) => answered = true),
+      );
+      await pumpReal(tester, 3);
+      expect(answered, isFalse);
+      expect(shows('App sedang ditutup'), isTrue);
+      // Dibuka selagi ditutup: ditolak.
+      lab
+        ..beforeContext = null
+        ..afterShell = null;
+      await tester.tap(button);
+      await pumpReal(tester, 5);
+      gate.complete();
+      await pumpUntil(tester, () => answered, reason: 'boleh berhenti');
+      expect(lab.ptys, isEmpty);
+      expect(lab.leftovers, isEmpty);
+      expect(shows('App sedang ditutup'), isTrue);
+      await tester.tap(button);
+      await running(tester);
+      await finish(tester);
+    });
+  }
+
+  testWidgets('terminal sudah habis tetapi app masih ditutup: ditolak', (
+    tester,
+  ) async {
+    await start(tester);
+    final rest = Completer<bool>();
+    unawaited(
+      ExitGate.closing(const Duration(seconds: 4), () => rest.future),
+    );
+    await tester.tap(button);
+    await pumpUntil(tester, () => ended.evaluate().isNotEmpty);
+    expect(shows('App sedang ditutup'), isTrue);
+    expect(lab.contexts, isEmpty);
+    rest.complete(true);
+    await pumpReal(tester, 3);
+    await tester.tap(button);
+    await running(tester);
     await finish(tester);
   });
 

@@ -16,7 +16,6 @@
 // - Menutup = menghentikan kubectl dan anak prosesnya, menunggunya berakhir,
 //   lalu menghapus berkas konteksnya.
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -26,6 +25,7 @@ import 'package:flutter_pty/flutter_pty.dart';
 
 import '../session/pty_command.dart';
 import 'cluster_session.dart';
+import 'exit_gate.dart';
 import 'kube_access.dart';
 import 'kube_channel.dart';
 import 'kube_errors.dart';
@@ -51,6 +51,7 @@ const _missing = KubectlFailed(
 );
 
 const _closedFailure = KubectlFailed('kubectl sudah dihentikan.');
+const _exitFailure = KubectlFailed(ExitGate.reason);
 
 /// Path kubectl menurut PATH di [environment] (bawaannya dari shell login);
 /// null bila tidak ada. Hanya mencari berkasnya: kubectl tidak dijalankan.
@@ -86,9 +87,7 @@ class KubectlTiming {
 /// teruji, itu baru terjadi setelah belasan MB.
 const _maxSilentInput = 4 * 1024 * 1024;
 
-/// Penyangga masukan PTY di macOS hanya 1 KB: tulis di bawahnya, lalu beri
-/// kubectl giliran membaca.
-const _ptyPiece = 512;
+/// Setelah tiap tulisan, beri kubectl giliran membaca.
 const _ptyGap = Duration(milliseconds: 1);
 
 /// Keluaran yang ditahan selagi podnya dipastikan (byte).
@@ -108,6 +107,7 @@ class KubectlFallback {
     this.startPty = Pty.start,
     this.startProcess = Process.start,
     this.timing = const KubectlTiming(),
+    this.ps = '/bin/ps',
   });
 
   final ClusterSession session;
@@ -121,19 +121,49 @@ class KubectlFallback {
   final ProcessStarter startProcess;
   final KubectlTiming timing;
 
+  /// Program yang mendaftar proses; diganti di tes.
+  final String ps;
+
   /// Yang belum selesai ditutup, dari semua tab.
   static final _live = <_KubectlRun>{};
 
   /// Hentikan semua kubectl yang dijalankan di sini, saat tab atau app
   /// ditutup. Tidak pernah melempar dan tidak menunggu lebih lama dari
   /// [limit].
-  static Future<void> closeAll({
+  ///
+  /// Tanpa [session]: app akan berhenti. Semua yang sudah dibuka pengguna juga
+  /// tidak bisa memulai kubectl lagi sesudahnya (lihat [ExitGate]).
+  ///
+  /// true bila semuanya berhenti dan anak prosesnya sempat diperiksa.
+  static Future<bool> closeAll({
     ClusterSession? session,
     Duration limit = const Duration(seconds: 4),
-  }) => Future.wait([
-    for (final r in _live.toList())
-      if (session == null || identical(r._host.session, session)) r._shut(),
-  ]).timeout(limit, onTimeout: () => const []);
+  }) {
+    Future<bool> drain() async {
+      var checked = true;
+      while (true) {
+        final now = [
+          for (final r in _live)
+            if (session == null || identical(r._host.session, session)) r,
+        ];
+        if (now.isEmpty) return checked;
+        await Future.wait([for (final r in now) r._shut()]);
+        checked = checked && now.every((r) => r.childrenChecked);
+      }
+    }
+
+    return session == null
+        ? ExitGate.closing(limit, drain)
+        : drain().timeout(limit, onTimeout: () => false);
+  }
+
+  bool _closed = false;
+
+  /// Tabnya ditutup: hentikan semuanya, dan jangan pernah memulai lagi.
+  Future<bool> close() {
+    _closed = true;
+    return closeAll(session: session);
+  }
 
   static bool anyLive(ClusterSession session) =>
       _live.any((r) => identical(r._host.session, session));
@@ -142,7 +172,8 @@ class KubectlFallback {
   /// [script] dijalankan oleh [shell] di dalam container.
   ///
   /// [lease] milik permintaan aslinya: diperiksa lagi tepat sebelum kubectl
-  /// dijalankan dan sesudah ia terhubung.
+  /// dijalankan dan sesudah ia terhubung. [ticket] dari [ExitGate], diambil
+  /// saat pengguna membukanya.
   KubectlExec exec({
     required String namespace,
     required String pod,
@@ -151,11 +182,13 @@ class KubectlFallback {
     required String script,
     required (int columns, int rows) size,
     required AccessLease lease,
+    int? ticket,
   }) => KubectlExec._(
     this,
     namespace,
     pod,
     lease,
+    ticket ?? ExitGate.ticket(),
     container,
     shell,
     script,
@@ -171,7 +204,16 @@ class KubectlFallback {
     required int port,
     required AccessLease lease,
     required void Function(String message) onTrouble,
-  }) => KubectlForward._(this, namespace, pod, lease, port, onTrouble);
+    int? ticket,
+  }) => KubectlForward._(
+    this,
+    namespace,
+    pod,
+    lease,
+    ticket ?? ExitGate.ticket(),
+    port,
+    onTrouble,
+  );
 }
 
 /// Nama objek seperti yang diterima API server. Yang lain (mis. diawali "-"
@@ -180,7 +222,7 @@ final _objectName = RegExp(r'^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$');
 
 /// Satu proses kubectl: disiapkan, dijalankan, dan dibereskan.
 abstract class _KubectlRun {
-  _KubectlRun(this._host, this.namespace, this.pod, this._lease) {
+  _KubectlRun(this._host, this.namespace, this.pod, this._lease, this._ticket) {
     KubectlFallback._live.add(this);
   }
 
@@ -188,6 +230,7 @@ abstract class _KubectlRun {
   final String namespace;
   final String pod;
   final AccessLease _lease;
+  final int _ticket;
 
   KubectlContext? _context;
   int? get _pid;
@@ -238,8 +281,10 @@ abstract class _KubectlRun {
         namespace: namespace,
         grant: _lease.issue(),
       );
+      final ready = kubectlEnvironment(env, context.kubeconfigEnv);
       await _recheck();
-      await _start(kubectl, kubectlEnvironment(env, context.kubeconfigEnv));
+      _ensure(); // sekali lagi, tanpa `await` sebelum prosesnya dibuat
+      await _start(kubectl, ready);
       await _ready.future.timeout(_host.timing.opening);
       // kubectl membaca kubeconfig sendiri, sesudah pemeriksaan di atas. Masih
       // sama sekarang berarti yang dibacanya juga yang itu.
@@ -267,13 +312,22 @@ abstract class _KubectlRun {
     }
   }
 
+  KubectlFailed get _closedWhy =>
+      ExitGate.allows(_ticket) ? _closedFailure : _exitFailure;
+
   void _alive() {
-    if (_shutting != null) throw _closedFailure;
+    if (_shutting != null || _host._closed || !ExitGate.allows(_ticket)) {
+      throw _closedWhy;
+    }
   }
 
   /// kubeconfig, jalur, dan izinnya masih yang disetujui.
   Future<void> _recheck() async {
     await _context!.verify();
+    _ensure();
+  }
+
+  void _ensure() {
     _alive();
     final why = _context!.expired.value;
     if (why != null) throw KubectlFailed(why);
@@ -308,7 +362,7 @@ abstract class _KubectlRun {
   /// Selesai setelah semuanya hilang; tidak pernah melempar.
   Future<void> _shut() => _shutting ??= () async {
     _release();
-    _fail(_closedFailure);
+    _fail(_closedWhy);
     await null; // [_opening] dan [_shutting] terisi dulu
     try {
       await _opening;
@@ -325,11 +379,18 @@ abstract class _KubectlRun {
     KubectlFallback._live.remove(this);
   }();
 
+  /// false: daftar proses tidak terbaca, jadi anak proses kubectl (mis. plugin
+  /// login) mungkin masih berjalan. kubectl-nya sendiri tetap dihentikan.
+  bool get childrenChecked => _childrenChecked;
+  bool _childrenChecked = true;
+
   Future<void> _stop() async {
     final pid = _pid, grace = _host.timing.grace;
     if (pid == null || _exited) return;
     // Dicatat selagi induknya masih hidup; sesudahnya tidak bisa dikenali.
-    final children = await _descendants(pid);
+    final found = await _descendants(_host.ps, pid);
+    if (found == null) _childrenChecked = false;
+    final children = found ?? const <_Proc>[];
     for (final signal in [_stopSignal, ProcessSignal.sigkill]) {
       if (_exited) break;
       _signal(signal);
@@ -341,7 +402,9 @@ abstract class _KubectlRun {
     }
     if (children.isEmpty) return;
     Future<List<_Proc>> left() async {
-      final now = {for (final p in await _processes()) (p.pid, p.started)};
+      final all = await _processes(_host.ps);
+      if (all == null) _childrenChecked = false;
+      final now = {for (final p in all ?? const <_Proc>[]) (p.pid, p.started)};
       return [
         for (final c in children)
           if (now.contains((c.pid, c.started))) c,
@@ -437,6 +500,7 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
     super.namespace,
     super.pod,
     super.lease,
+    super.ticket,
     this.container,
     this._shell,
     this._script,
@@ -488,7 +552,7 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
       '--',
       _shell,
       '-c',
-      'm=$a; echo "\$m"$b; unset m; $_script',
+      "echo '$a''$b'; $_script",
     ], env);
     final (columns, rows) = _size;
     final pty = _pty = _host.startPty(
@@ -522,7 +586,7 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
     if (on == _paused || _exited) return;
     _paused = on;
     _signal(on ? ProcessSignal.sigstop : ProcessSignal.sigcont);
-    if (!on) _write();
+    if (!on) _wake();
   }
 
   void _onOutput(Uint8List data) {
@@ -550,6 +614,13 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
     if (rest.isNotEmpty) _onOutput(rest);
   }
 
+  /// Kalimat runtime container bila [_shell] sendiri yang tidak ada.
+  late final _noShell = RegExp(
+    'exec:? \\\\?"${RegExp.escape(_shell)}\\\\?":.*(no such file|not found)|'
+    'stat ${RegExp.escape(_shell)}: no such file|'
+    'file [`\'"]${RegExp.escape(_shell)}[`\'"] not found',
+  );
+
   static final _remoteExit = RegExp(
     r'command terminated with exit code (\d+)\s*$',
   );
@@ -557,8 +628,8 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
   @override
   KubectlFailed _explain(String text, int code) {
     final t = text.toLowerCase();
-    if (t.contains(_shell) &&
-        (t.contains('no such file') || t.contains('not found'))) {
+    // Plugin login yang tidak ada juga dilaporkan `/bin/sh: ... not found`.
+    if (!t.contains('getting credentials') && _noShell.hasMatch(t)) {
       return const KubectlFailed('', noShell: true);
     }
     return t.contains('is not valid for pod') ||
@@ -572,13 +643,14 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
         : super._explain(text, code);
   }
 
-  /// kubectl keluar dengan kode perintahnya, tetapi juga dengan 1 untuk
-  /// galatnya sendiri; hanya yang pertama menyebut kodenya.
+  /// Kode kubectl bisa kode perintahnya atau galatnya sendiri; hanya yang
+  /// pertama disebut di keluarannya. flutter_pty bisa kehilangan keluaran
+  /// terakhir itu, jadi tanpa sebutan itu keduanya mungkin.
   @override
   void _onLost(int code) {
     if (closed) return;
     final remote = _remoteExit.firstMatch(_text)?.group(1);
-    if (code == 0 || code > 1 || remote == '$code') {
+    if (code == 0 || remote == '$code') {
       _frames.add((
         3,
         utf8.encode(
@@ -601,8 +673,9 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
         KubeFailureKind.unreachable,
         code < 0
             ? 'kubectl dihentikan dari luar app.'
-            : 'kubectl berhenti (kode $code) tanpa melaporkan hasil shell; '
-                  'kemungkinan sambungannya putus.',
+            : 'kubectl berhenti (kode $code) tanpa melaporkan hasil shell: '
+                  'sambungannya putus, atau shell-nya berakhir dengan kode '
+                  'itu.',
         hint: 'Coba buka lagi.',
       );
     }
@@ -610,14 +683,36 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
 
   // --- Masukan ----------------------------------------------------------------
 
-  final _queue = ListQueue<Uint8List>();
-  final _drained = <Completer<void>>[];
+  /// Potongan terbesar untuk [send]: penyangga masukan PTY di macOS 1 KB.
+  static const maxInput = 512;
+
+  final _flushing = <Completer<void>>[];
   Timer? _gap;
   int _silent = 0;
 
   @override
-  int get bufferedBytes => _queue.fold(0, (n, d) => n + d.length);
+  int get bufferedBytes => 0;
 
+  /// [send] sekarang langsung menulis. Tidak ada antrean di sini: yang belum
+  /// ditulis tetap di pemiliknya, yang membuangnya bila aksesnya hilang.
+  bool get ready => !closed && !_exited && !_paused && _gap == null;
+
+  /// Terisi bila kubectl ini bukan lagi untuk cluster dan login tab ini.
+  /// Hanya setelah [open].
+  ValueListenable<String?> get expired => _context!.expired;
+
+  bool get _allowed {
+    if (expired.value != null) return false;
+    try {
+      _lease.issue(); // hanya bertanya
+      return true;
+    } on AccessDenied {
+      return false;
+    }
+  }
+
+  /// Masukan paling banyak [maxInput], dan hanya selagi [ready]. Tanpa akses,
+  /// datanya dibuang.
   @override
   void send(int channel, List<int> data) {
     if (closed || data.isEmpty) return;
@@ -630,21 +725,11 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
       }
       return;
     }
-    if (channel != 0) return;
-    final bytes = Uint8List.fromList(data);
-    for (var i = 0; i < bytes.length; i += _ptyPiece) {
-      _queue.add(
-        Uint8List.sublistView(bytes, i, min(i + _ptyPiece, bytes.length)),
-      );
+    if (channel != 0 || !_allowed) return;
+    if (!ready || data.length > maxInput) {
+      throw StateError('Masukan kubectl harus sepotong demi sepotong.');
     }
-    _write();
-  }
-
-  void _write() {
-    if (_gap != null || _paused || closed) return;
-    if (_queue.isEmpty) return _releaseFlush();
-    final piece = _queue.removeFirst();
-    _silent += piece.length;
+    _silent += data.length;
     if (_silent > _maxSilentInput) {
       return terminate(
         KubeFailure(
@@ -655,28 +740,28 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
         ),
       );
     }
-    _pty!.write(piece);
+    _pty!.write(Uint8List.fromList(data));
     _gap = Timer(_ptyGap, () {
       _gap = null;
-      _write();
+      _wake();
     });
   }
 
+  /// Selesai begitu [ready], atau kanalnya ditutup.
   @override
   Future<void> flush() {
-    if (closed || (_queue.isEmpty && _gap == null && !_paused)) {
-      return Future.value();
-    }
+    if (closed || ready) return Future.value();
     final c = Completer<void>();
-    _drained.add(c);
+    _flushing.add(c);
     return c.future;
   }
 
-  void _releaseFlush() {
-    for (final c in _drained) {
+  void _wake() {
+    if (!closed && !ready) return;
+    for (final c in _flushing) {
       c.complete();
     }
-    _drained.clear();
+    _flushing.clear();
   }
 
   // --- Akhir ------------------------------------------------------------------
@@ -718,9 +803,11 @@ class KubectlExec extends _KubectlRun implements KubeChannel {
   @override
   void _release() {
     _closed = true;
+    if (!_exited && !ExitGate.allows(_ticket)) {
+      _failure ??= KubeFailure(KubeFailureKind.other, ExitGate.reason);
+    }
     _gap?.cancel();
-    _queue.clear();
-    _releaseFlush();
+    _wake();
     if (!_frames.isClosed) unawaited(_frames.close());
   }
 }
@@ -740,6 +827,7 @@ class KubectlForward extends _KubectlRun {
     super.namespace,
     super.pod,
     super.lease,
+    super.ticket,
     this.port,
     this._onTrouble,
   );
@@ -1019,31 +1107,35 @@ class _Proc {
   final String started;
 }
 
-Future<List<_Proc>> _processes() async {
-  final r = await Process.run(
-    '/bin/ps',
-    [
-      '-A', '-o', 'pid=,ppid=,lstart=', //
-    ],
-    environment: const {'LC_ALL': 'C'},
-  );
+/// null bila daftarnya tidak terbaca.
+Future<List<_Proc>?> _processes(String ps) async {
+  final ProcessResult r;
+  try {
+    r = await runKilling(
+      ps,
+      ['-A', '-o', 'pid=,ppid=,lstart='],
+      environment: const {'LC_ALL': 'C'},
+      timeout: const Duration(seconds: 1),
+      grace: const Duration(milliseconds: 200),
+    );
+  } catch (_) {
+    return null;
+  }
   final row = RegExp(r'^\s*(\d+)\s+(\d+)\s+(.+?)\s*$');
-  return [
+  final all = [
     for (final line in const LineSplitter().convert('${r.stdout}'))
       if (row.firstMatch(line) case final m?)
         _Proc(int.parse(m[1]!), int.parse(m[2]!), m[3]!),
   ];
+  return r.exitCode == 0 && all.isNotEmpty ? all : null;
 }
 
-/// Anak, cucu, dan seterusnya dari proses [root] milik kita.
-Future<List<_Proc>> _descendants(int root) async {
+/// Anak, cucu, dan seterusnya dari proses [root] milik kita; null bila tidak
+/// bisa diperiksa.
+Future<List<_Proc>?> _descendants(String ps, int root) async {
   if (root <= 1) return const [];
-  final List<_Proc> all;
-  try {
-    all = await _processes();
-  } on ProcessException {
-    return const [];
-  }
+  final all = await _processes(ps);
+  if (all == null) return null;
   final found = <_Proc>[];
   final parents = {root};
   for (var before = -1; before != found.length;) {

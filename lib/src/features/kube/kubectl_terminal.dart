@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../kube/cluster_session.dart';
+import '../../kube/exit_gate.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kubectl_context.dart';
 import '../../kube/protection.dart';
@@ -88,6 +89,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
   final KubectlLauncher launcher;
   final KubectlHost _host;
   final bool _confirmed;
+  final _ticket = ExitGate.ticket();
 
   /// Yang dipilih saat dibuka. Bukan pernyataan tentang tujuan kubectl
   /// sekarang; untuk itu lihat [guaranteed].
@@ -102,13 +104,33 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
 
   /// Tutup semua terminal kubectl, saat app akan berhenti. Tidak pernah
   /// melempar dan tidak menunggu lebih lama dari [limit].
-  static Future<void> closeAll({
+  ///
+  /// Tanpa [session], yang sudah dibuka pengguna juga tidak bisa memulai shell
+  /// lagi sesudahnya (lihat [ExitGate]). true bila semuanya selesai ditutup.
+  static Future<bool> closeAll({
     ClusterSession? session,
     Duration limit = const Duration(seconds: 4),
-  }) => Future.wait([
-    for (final i in _live)
-      if (session == null || identical(i.session, session)) i.close(),
-  ]).timeout(limit, onTimeout: () => const []);
+  }) {
+    Future<bool> drain() async {
+      while (true) {
+        final now = [
+          for (final i in _live)
+            if (session == null || identical(i.session, session)) i,
+        ];
+        if (now.isEmpty) return true;
+        for (final i in now) {
+          if (session == null && i.phase == KubectlPhase.opening) {
+            i._fail(ExitGate.reason);
+          }
+        }
+        await Future.wait([for (final i in now) i.close()]);
+      }
+    }
+
+    return session == null
+        ? ExitGate.closing(limit, drain)
+        : drain().timeout(limit, onTimeout: () => false);
+  }
 
   /// Ada terminal [session] yang belum selesai ditutup.
   static bool anyLive(ClusterSession session) =>
@@ -179,6 +201,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
   Future<void> _open(AccessGrant grant) async {
     try {
       final lease = _lease = grant.lease(KubeAction.kubectlTerminal);
+      if (!ExitGate.allows(_ticket)) throw const AccessDenied(ExitGate.reason);
       final context = _context = await _host.createContext(
         session,
         namespace: namespace,
@@ -218,6 +241,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
 
   /// Alasan shell yang belum berjalan tidak boleh dimulai sekarang.
   String? get _startRefusal =>
+      (ExitGate.allows(_ticket) ? null : ExitGate.reason) ??
       lockReason ??
       (!_confirmed && access.production
           ? 'Cluster ini menjadi Produksi sebelum terminal terbuka, jadi '
