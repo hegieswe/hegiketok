@@ -51,6 +51,15 @@ final class AccessGrant {
     _used = true;
   }
 
+  /// Setelah [consume]: aksinya masih boleh, untuk mengulang permintaan yang
+  /// sama (mis. sesudah login ulang). Umur izin tidak diperiksa lagi.
+  void recheck() {
+    if (!_used || (_lease?._revoked ?? false)) {
+      throw const AccessDenied(_expired);
+    }
+    _access._ensure(action, target, _epoch);
+  }
+
   /// Pakai izin ini (pemeriksaan sama dengan [consume]) untuk akses yang
   /// membuka beberapa koneksi: satu shell atau satu pendengar port-forward
   /// memegang satu sewa, jadi pengguna cukup menyetujui sekali.

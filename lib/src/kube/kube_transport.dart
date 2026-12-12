@@ -63,7 +63,8 @@ class KubeTransportException implements Exception {
 
 /// Koneksi TCP langsung.
 RawDialer directDialer({Duration timeout = kDialTimeout}) =>
-    (host, port) => Socket.connect(host, port, timeout: timeout);
+    (host, port) async =>
+        enableKeepAlive(await Socket.connect(host, port, timeout: timeout));
 
 /// (user, sandi) dari userinfo URL proxy, sudah di-decode; null bila kosong.
 (String, String)? proxyUserInfo(Uri proxy) {
@@ -148,6 +149,7 @@ RawDialer httpConnectDialer(Uri proxy, {Duration timeout = kDialTimeout}) {
         kind: KubeTransportErrorKind.unreachable,
       );
     }
+    enableKeepAlive(s);
     try {
       return await _deadline(
         _connectHandshake(s, creds, host, port, where),

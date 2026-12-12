@@ -10,6 +10,35 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+/// Nyalakan keepalive TCP di [s]: kernel bertanya ke seberang setelah 30 dtk
+/// diam, lalu tiap 10 dtk, dan memutus soketnya setelah 6 kali tak terjawab
+/// (±90 dtk). Ini yang mengenali koneksi mati di bawah stream yang sah diam
+/// lama, seperti log.
+///
+/// Harus dipasang di soket yang keluar dari mesin ini, bukan di jembatan
+/// loopback. Di belakang proxy, yang diperiksa hanya jalur ke proxy-nya.
+Socket enableKeepAlive(Socket s) {
+  final (socket, options) = Platform.isMacOS
+      ? (0x0008, const [(0x10, 30), (0x101, 10), (0x102, 6)])
+      : Platform.isLinux
+      ? (9, const [(4, 30), (5, 10), (6, 6)])
+      : (null, const <(int, int)>[]);
+  if (socket == null) return s;
+  try {
+    s.setRawOption(
+      RawSocketOption.fromBool(RawSocketOption.levelSocket, socket, true),
+    );
+    for (final (option, value) in options) {
+      s.setRawOption(
+        RawSocketOption.fromInt(RawSocketOption.levelTcp, option, value),
+      );
+    }
+  } catch (_) {
+    // Tambahan saja: koneksinya tetap sah tanpa ini.
+  }
+  return s;
+}
+
 /// Pembaca berbasis langganan untuk jabat tangan proxy. Setelah jabat tangan
 /// selesai, [detach] mengembalikan sisa aliran — termasuk byte yang sudah
 /// terbaca setelah header — tanpa ada yang hilang.

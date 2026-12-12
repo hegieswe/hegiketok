@@ -49,6 +49,7 @@ RawDialer socks5Dialer(Uri proxy, {Duration timeout = kDialTimeout}) {
         kind: KubeTransportErrorKind.unreachable,
       );
     }
+    enableKeepAlive(s);
     try {
       final f = _handshake(s, creds, host, port, where);
       return await f.timeout(
