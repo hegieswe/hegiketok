@@ -1284,6 +1284,19 @@ void main() {
       await pumpReal(tester, 20);
       final sockets = await fillForwards(tester, api, tab);
       await shoot(tester, 'kube-forward-list$size-$theme');
+      // Yang berikutnya berhenti selagi tab dock lain yang dilihat.
+      await tester.tap(find.byKey(const Key('kube.detail.log')));
+      await pumpReal(tester, 20);
+      api.emit(FakeKubeApi.pods, forwardPod('toko-7d9f8c6b5-x2k4q', 'p9'));
+      sockets.add(await dialForward(tester, tab.forwards.forwards.first));
+      await pumpUntil(
+          tester,
+          () => tab.forwards.forwards.first.state == ForwardState.stopped,
+          reason: 'berhenti');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-forward-unseen$size-$theme');
+      tab.dock.active = tab.dock.items.first;
+      await pumpReal(tester, 10);
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       tab.dock.maximized = true;
       await pumpReal(tester, 10);

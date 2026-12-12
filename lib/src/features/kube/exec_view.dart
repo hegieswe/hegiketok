@@ -191,8 +191,7 @@ class _ShellViewState extends State<ShellView> {
   void initState() {
     super.initState();
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      // Tab cluster yang tersembunyi tidak merebut ketikan dari tab lain.
-      if (mounted && Visibility.of(context)) _item.focusNode.requestFocus();
+      if (mounted) claimDockFocus(context, _item);
     });
   }
 

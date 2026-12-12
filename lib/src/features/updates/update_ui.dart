@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -109,15 +110,15 @@ String _formatBytes(int bytes) {
 
 enum _Phase { idle, downloading, done, failed }
 
-class _UpdateDialog extends StatefulWidget {
+class _UpdateDialog extends ConsumerStatefulWidget {
   const _UpdateDialog({required this.info});
   final UpdateInfo info;
 
   @override
-  State<_UpdateDialog> createState() => _UpdateDialogState();
+  ConsumerState<_UpdateDialog> createState() => _UpdateDialogState();
 }
 
-class _UpdateDialogState extends State<_UpdateDialog> {
+class _UpdateDialogState extends ConsumerState<_UpdateDialog> {
   _Phase _phase = _Phase.idle;
   double? _progress;
   String? _error;
@@ -129,6 +130,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     _cancel = true; // hentikan unduhan bila dialog ditutup
     super.dispose();
   }
+
+  void _open(String target) =>
+      unawaited(ref.read(externalOpenerProvider)(target));
 
   Future<void> _download() async {
     final asset = widget.info.asset;
@@ -155,7 +159,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         _phase = _Phase.done;
         _file = file;
       });
-      openExternally(file.path);
+      _open(file.path);
     } on UpdateDownloadCancelled {
       if (mounted) setState(() => _phase = _Phase.idle);
     } catch (e) {
@@ -243,13 +247,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         ),
         if (!busy && info.url.isNotEmpty)
           TextButton(
-            onPressed: () => openExternally(info.url),
+            onPressed: () => _open(info.url),
             child: Text('Halaman rilis',
                 style: TextStyle(color: AppTheme.accent)),
           ),
         if (_phase == _Phase.done && _file != null)
           FilledButton(
-            onPressed: () => openExternally(_file!.path),
+            onPressed: () => _open(_file!.path),
             style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.accent,
                 foregroundColor: AppTheme.onAccent),

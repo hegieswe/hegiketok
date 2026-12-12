@@ -13,6 +13,7 @@ import '../../kube/kube_errors.dart';
 import '../../kube/log_session.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'cluster_dock.dart' show claimDockFocus;
 import 'log_dock_item.dart';
 import 'log_list.dart';
 import 'log_search_bar.dart';
@@ -42,7 +43,7 @@ class _LogViewState extends State<LogView> {
     super.initState();
     _item.show();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _item.focusNode.requestFocus();
+      if (mounted) claimDockFocus(context, _item);
     });
   }
 

@@ -2,8 +2,11 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-/// Buka alamat atau berkas [target] dengan program bawaan sistem.
-Future<void> openExternally(String target) async {
+Future<void> _openExternally(String target) async {
+  assert(
+    !Platform.environment.containsKey('FLUTTER_TEST'),
+    'Ganti externalOpenerProvider di tes ini.',
+  );
   if (target.isEmpty) return;
   if (Platform.isMacOS) {
     await Process.run('open', [target]);
@@ -14,8 +17,9 @@ Future<void> openExternally(String target) async {
   }
 }
 
-/// [openExternally], bisa diganti di pengujian supaya tidak ada peramban
-/// sungguhan yang terbuka.
+/// Buka alamat atau berkas dengan program bawaan sistem. Satu-satunya jalan ke
+/// sana, supaya tes bisa menggantinya dan tidak pernah membuka peramban
+/// sungguhan.
 final externalOpenerProvider = Provider<Future<void> Function(String target)>(
-  (_) => openExternally,
+  (_) => _openExternally,
 );

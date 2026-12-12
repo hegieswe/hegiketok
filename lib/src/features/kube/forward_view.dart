@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -70,7 +71,7 @@ class ForwardDockItem extends ChangeNotifier implements DockItem {
   final Future<void> Function(String url) openUrl;
   final void Function(BuildContext context, KubeForward stopped) _onReopen;
 
-  late (bool, int, bool) _shown;
+  late (bool, int, int, bool) _shown;
   bool _disposed = false;
 
   List<KubeForward> get _open => [
@@ -80,11 +81,31 @@ class ForwardDockItem extends ChangeNotifier implements DockItem {
 
   int get _errors => _open.where((f) => f.lastError != null).length;
 
-  (bool, int, bool) _header() => (needsCloseConfirm, _errors, danger);
+  /// Yang berhenti sendiri dan belum sempat dilihat di daftarnya.
+  int get _unseen => manager.forwards
+      .where((f) => f.state == ForwardState.stopped && !_seen.contains(f))
+      .length;
+
+  final _seen = <KubeForward>{};
+
+  /// Daftarnya sedang tampil, jadi yang berhenti langsung terlihat.
+  bool _viewing = false;
+  set viewing(bool v) {
+    _viewing = v;
+    _sync();
+  }
+
+  (bool, int, int, bool) _header() =>
+      (needsCloseConfirm, _errors, _unseen, danger);
 
   /// Koneksi yang datang dan pergi tidak mengubah tab dock-nya.
   void _sync() {
     if (_disposed) return;
+    final all = manager.forwards;
+    _seen.retainWhere(all.contains);
+    if (_viewing) {
+      _seen.addAll(all.where((f) => f.state == ForwardState.stopped));
+    }
     final now = _header();
     if (now == _shown) return;
     _shown = now;
@@ -114,7 +135,12 @@ class ForwardDockItem extends ChangeNotifier implements DockItem {
     f.target.port.number,
     f.podPort ?? f.target.podPort,
   ]);
-  void setHttps(KubeForward f, {required bool to}) => _https[f] = to;
+  void setHttps(KubeForward f, {required bool to}) {
+    _https[f] = to;
+    schemes.value++;
+  }
+
+  final schemes = ValueNotifier(0);
 
   void reopen(BuildContext context, KubeForward f) => _onReopen(context, f);
 
@@ -131,11 +157,17 @@ class ForwardDockItem extends ChangeNotifier implements DockItem {
   // --- DockItem ---------------------------------------------------------------
 
   @override
-  String get title =>
-      _errors == 0 ? 'Port-forward' : 'Port-forward ($_errors galat)';
+  String get title {
+    final news = [
+      if (_errors > 0) '$_errors galat',
+      if (_unseen > 0) '$_unseen berhenti',
+    ];
+    return news.isEmpty ? 'Port-forward' : 'Port-forward (${news.join(', ')})';
+  }
+
   @override
   IconData get icon =>
-      _errors == 0 ? kForwardIcon : Icons.error_outline_rounded;
+      _errors + _unseen == 0 ? kForwardIcon : Icons.error_outline_rounded;
   @override
   bool get danger => access.production;
   @override
@@ -170,6 +202,7 @@ class ForwardDockItem extends ChangeNotifier implements DockItem {
       unawaited(manager.stop(f));
     }
     reveal.dispose();
+    schemes.dispose();
     focusNode.dispose();
     super.dispose();
   }
@@ -195,20 +228,19 @@ class _ForwardViewState extends State<ForwardView> {
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _reveal();
-      // Tab cluster yang tersembunyi tidak merebut ketikan dari tab lain.
-      if (Visibility.of(context)) _item.focusNode.requestFocus();
+      claimDockFocus(context, _item);
     });
   }
 
   @override
   void dispose() {
     _item.reveal.removeListener(_onReveal);
+    _item.viewing = false;
     _scroll.dispose();
     super.dispose();
   }
 
   void _onReveal() {
-    setState(() {});
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (mounted) _reveal();
     });
@@ -274,7 +306,10 @@ class _ForwardViewState extends State<ForwardView> {
 
   @override
   Widget build(BuildContext context) {
-    Theme.of(context); // warna AppTheme ikut tema
+    final visible = Visibility.of(context);
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _item.viewing = visible;
+    });
     // Kelompok sendiri: dari daftar, Tab masuk ke tombol baris terpilih.
     return FocusTraversalGroup(
       child: Focus(
@@ -285,46 +320,58 @@ class _ForwardViewState extends State<ForwardView> {
     );
   }
 
-  Widget _body() => ListenableBuilder(
-    listenable: Listenable.merge([
-      _item.manager,
-      _item.access,
-      _item.focusNode,
-    ]),
-    builder: (context, _) {
-      final all = _item.manager.forwards;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _bar(all),
-          Expanded(
-            child: all.isEmpty
-                ? const PanelMessage(
-                    key: Key('kube.forward.empty'),
-                    icon: kForwardIcon,
-                    title: 'Belum ada port-forward',
-                    message:
-                        'Pilih Pod, Service, atau workload di tabel, lalu '
-                        'tekan f.',
-                  )
-                : Scrollbar(
-                    controller: _scroll,
-                    // Bukan daftar malas: jumlahnya sedikit, dan baris
-                    // terpilih harus selalu bisa digulir ke layar.
-                    child: SingleChildScrollView(
-                      controller: _scroll,
-                      child: Column(
-                        key: const Key('kube.forward.list'),
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [for (final f in all) _row(f)],
-                      ),
-                    ),
-                  ),
-          ),
+  Widget _body() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _Watch(
+        listenable: Listenable.merge([_item.manager, _item.access]),
+        values: () => [
+          _item.cluster(),
+          _item.danger,
+          _item._open.length,
+          _item.manager.forwards.length,
         ],
-      );
-    },
+        builder: () => _bar(_item.manager.forwards),
+      ),
+      Expanded(
+        child: _Watch(
+          listenable: _item.manager,
+          values: () => _item.manager.forwards,
+          builder: () => _list(_item.manager.forwards),
+        ),
+      ),
+    ],
   );
+
+  Widget _list(List<KubeForward> all) => all.isEmpty
+      ? const PanelMessage(
+          key: Key('kube.forward.empty'),
+          icon: kForwardIcon,
+          title: 'Belum ada port-forward',
+          message:
+              'Pilih Pod, Service, atau workload di tabel, lalu tekan f.',
+        )
+      : Scrollbar(
+          controller: _scroll,
+          // Bukan daftar malas: jumlahnya sedikit, dan baris terpilih harus
+          // selalu bisa digulir ke layar.
+          child: SingleChildScrollView(
+            controller: _scroll,
+            child: Column(
+              key: const Key('kube.forward.list'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final f in all)
+                  _Watch(
+                    key: GlobalObjectKey(f),
+                    listenable: _rowChanges,
+                    values: () => _rowValues(f),
+                    builder: () => _row(f),
+                  ),
+              ],
+            ),
+          ),
+        );
 
   Widget _bar(List<KubeForward> all) {
     final danger = _item.danger;
@@ -376,10 +423,44 @@ class _ForwardViewState extends State<ForwardView> {
 
   // --- Baris -------------------------------------------------------------------
 
+  late final _rowChanges = Listenable.merge([
+    _item.manager,
+    _item.access,
+    _item.focusNode,
+    _item.reveal,
+    _item.schemes,
+  ]);
+
+  /// Semua yang berubah-ubah di [_row]: koneksi di satu baris tidak
+  /// menggambar ulang baris lain.
+  List<Object?> _rowValues(KubeForward f) {
+    final selected = identical(f, _item.selected);
+    return [
+      selected,
+      selected && _item.focusNode.hasPrimaryFocus,
+      f.state,
+      f.active,
+      f.total,
+      f.pod,
+      f.podPort,
+      f.lastError,
+      f.lastNote,
+      f.stopReason,
+      _item.https(f),
+      _reopenDenied(),
+    ];
+  }
+
+  String? _reopenDenied() =>
+      switch (_item.access.check(KubeAction.portForward)) {
+        Denied(:final reason) => reason,
+        _ => null,
+      };
+
   Widget _row(KubeForward f) {
     final selected = identical(f, _item.selected);
     final focused = selected && _item.focusNode.hasPrimaryFocus;
-    final row = Semantics(
+    return Semantics(
       container: true,
       selected: selected,
       label: 'Port-forward localhost:${f.localPort}',
@@ -434,7 +515,6 @@ class _ForwardViewState extends State<ForwardView> {
         ),
       ),
     );
-    return KeyedSubtree(key: GlobalObjectKey(f), child: row);
   }
 
   List<Widget> _actions(KubeForward f) {
@@ -447,10 +527,7 @@ class _ForwardViewState extends State<ForwardView> {
           icon: Icons.replay_rounded,
           label: 'Buka lagi…',
           tooltip: 'Buka port-forward baru ke tujuan yang sama',
-          deniedReason: switch (_item.access.check(KubeAction.portForward)) {
-            Denied(:final reason) => reason,
-            _ => null,
-          },
+          deniedReason: _reopenDenied(),
           onTap: () => _item.reopen(context, f),
         ),
         KubeActionButton(
@@ -478,7 +555,7 @@ class _ForwardViewState extends State<ForwardView> {
         tooltip:
             'Dibuka sebagai ${https ? 'https' : 'http'}. Klik untuk ganti ke '
             '${https ? 'http' : 'https'}.',
-        onTap: () => setState(() => _item.setHttps(f, to: !https)),
+        onTap: () => _item.setHttps(f, to: !https),
       ),
       KubeActionButton(
         key: const Key('kube.forward.browse'),
@@ -686,4 +763,69 @@ class _ForwardViewState extends State<ForwardView> {
       ],
     ),
   );
+}
+
+/// [builder] dipanggil lagi hanya bila salah satu [values] berubah, bukan tiap
+/// [listenable] berbunyi atau induknya digambar ulang. Semua yang tampil dan
+/// bisa berubah harus ada di [values].
+class _Watch extends StatefulWidget {
+  const _Watch({
+    super.key,
+    required this.listenable,
+    required this.values,
+    required this.builder,
+  });
+
+  final Listenable listenable;
+  final List<Object?> Function() values;
+  final Widget Function() builder;
+
+  @override
+  State<_Watch> createState() => _WatchState();
+}
+
+class _WatchState extends State<_Watch> {
+  late List<Object?> _values;
+  Widget? _child;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.listenable.addListener(_check);
+  }
+
+  @override
+  void didUpdateWidget(_Watch old) {
+    super.didUpdateWidget(old);
+    if (identical(old.listenable, widget.listenable)) return;
+    old.listenable.removeListener(_check);
+    widget.listenable.addListener(_check);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _child = null; // tema berganti
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_check);
+    super.dispose();
+  }
+
+  void _check() {
+    if (!listEquals(widget.values(), _values)) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Theme.of(context); // warna AppTheme ikut tema
+    final now = widget.values();
+    if (_child == null || !listEquals(now, _values)) {
+      _child = widget.builder();
+      _values = now;
+    }
+    return _child!;
+  }
 }
