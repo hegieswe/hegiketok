@@ -301,10 +301,11 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
         hint: exec != null
             ? 'Plugin login "${exec.displayCommand}" sudah dijalankan ulang tetapi '
                   'tokennya tetap ditolak. Login ulang di terminal, lalu '
-                  'sambungkan lagi.'
-            : 'Token mungkin kedaluwarsa atau dicabut. Login ulang (mis. '
-                  '`oc login` atau perintah login penyedia cloud Anda), lalu '
-                  'sambungkan lagi.',
+                  'sambungkan ulang dari sini.'
+            : 'Token mungkin kedaluwarsa atau dicabut. Login ulang di terminal '
+                  '(mis. `oc login` atau perintah login penyedia cloud Anda), '
+                  'lalu sambungkan ulang dari sini: kubeconfig dibaca lagi dan '
+                  'token barunya dipakai.',
         status: code,
       );
     case 403:

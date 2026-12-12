@@ -193,7 +193,8 @@ void main() {
       expect(find.byType(ClusterView, skipOffstage: false), findsOneWidget);
       expect(find.byType(ClusterView), findsOneWidget);
       expect(api.requestCount('/version'), 1);
-      expect(l.extras, hasLength(1), reason: 'kubeconfig diingat');
+      // Palet memakai daftar yang diingat; MEMBUKA cluster membacanya ulang.
+      expect(l.extras, hasLength(3), reason: '1 palet + 2 kali dibuka');
       await closeAll(tester);
     });
 
@@ -417,7 +418,7 @@ void main() {
       await openPalette(tester);
       await type(tester, 'lab');
       await choose(tester);
-      await tester.tap(find.text('Sambungkan ulang'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Sambungkan ulang'));
       await pumpUntil(
         tester,
         () => find.text('pod-di-b').evaluate().isNotEmpty,
@@ -536,15 +537,18 @@ void main() {
     testWidgets('jalur beranda memakai aturan yang sama', (tester) async {
       await startApi(tester);
       final ctx = fakeContext(api, namespace: 'default');
-      await pumpWorkspace(tester, overrides: contexts([ctx]).overrides);
+      final l = contexts([ctx]);
+      await pumpWorkspace(tester, overrides: l.overrides);
       final open = tester
           .widget<HostsHome>(find.byType(HostsHome))
           .onOpenCluster!;
       open(ctx);
       await pumpUntil(tester, () => api.activeWatches == 1, reason: 'watch');
-      open(changed(ctx, token: 'lain'));
+      l.load = () async =>
+          KubeconfigLoad(contexts: [changed(ctx, token: 'lain')]);
+      open(ctx);
       await settleBriefly(tester);
-      expect(find.text('Sambungkan ulang'), findsOneWidget);
+      expect(find.byType(AlertDialog), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await settleBriefly(tester);
       await closeAll(tester);

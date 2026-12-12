@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -328,48 +330,81 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     _addHostTab(TmuxControlTab(creds, label: host.label), host.id);
   }
 
-  /// Buka tab cluster untuk [ctx]. Konteks yang sudah terbuka di sebuah tab
-  /// cukup difokus (tanpa sesi & watch kedua) — kecuali kubeconfig-nya sudah
-  /// berubah: tab itu masih tersambung dengan konfigurasi lama, jadi pengguna
-  /// memilih menyambungkan ulang atau sekadar melihatnya.
-  Future<void> _openCluster(KubeContext ctx) async {
-    final open = _tabs
+  /// Buka tab cluster untuk [picked]. Kubeconfig dibaca ulang dulu (berkas
+  /// lokal saja) agar token dari `oc login` dsb. terpakai. Konteks yang sudah
+  /// terbuka di sebuah tab cukup difokus (tanpa sesi & watch kedua) — kecuali
+  /// kubeconfig-nya sudah berubah: pengguna memilih menyambungkan ulang atau
+  /// sekadar melihat tab lama. Server yang berbeda dari yang dipilih pengguna
+  /// tidak pernah disambungi tanpa persetujuan.
+  Future<void> _openCluster(KubeContext picked) async {
+    ClusterTab? find() => _tabs
         .whereType<ClusterTab>()
-        .where((t) => t.session.context.key == ctx.key)
+        .where((t) => t.session.context.key == picked.key)
         .firstOrNull;
+    final KubeContext ctx;
+    try {
+      ctx = await ref.read(kubeconfigProvider.notifier).refresh(picked);
+    } on KubeFailure catch (f) {
+      if (!mounted) return;
+      final open = find();
+      if (open != null) _select(_tabs.indexOf(open));
+      kubeToast(context, f.full);
+      return;
+    }
+    if (!mounted) return;
+    // Dicari SETELAH jeda: ditekan dua kali tetap satu tab.
+    var open = find();
     if (open == null) {
-      _addTab(ClusterTab(_newClusterSession(ctx)));
-      return;
+      if (!sameEndpoint(picked.cluster, ctx.cluster)) {
+        final ok = await _confirmChanged(picked, ctx, connectedTab: false);
+        if (ok != true || !mounted) return;
+        open = find();
+      }
+      if (open == null) {
+        _addTab(ClusterTab(_newClusterSession(ctx)));
+        return;
+      }
     }
-    if (sameConnection(open.session.context, ctx)) {
-      _select(_tabs.indexOf(open));
-      return;
+    if (!sameConnection(open.session.context, ctx)) {
+      final reconnect = await _confirmChanged(open.session.context, ctx);
+      if (reconnect == null || !mounted || !_tabs.contains(open)) return;
+      // Di tab yang sama: sesi, watch, dan terowongan lama ditutup dulu.
+      if (reconnect) unawaited(open.session.connectTo(ctx));
     }
-    final reconnect = await showStaleClusterDialog(
-      context,
-      old: open.session.context,
-      current: ctx,
-      protection: ref
-          .read(clusterSettingsProvider.notifier)
-          .forContext(ctx)
-          .protection,
-    );
-    if (reconnect == null || !mounted) return;
-    final index = _tabs.indexOf(open);
-    if (index < 0) return;
-    if (reconnect) {
-      // Tab baru di posisi yang sama; membuang yang lama menutup sesi,
-      // watch, dan terowongannya.
-      _releaseScope(open);
-      open.dispose();
-      setState(() => _tabs[index] = ClusterTab(_newClusterSession(ctx)));
-    }
-    _select(index);
+    _select(_tabs.indexOf(open));
+  }
+
+  Future<bool?> _confirmChanged(
+    KubeContext old,
+    KubeContext current, {
+    bool connectedTab = true,
+    bool fromTab = false,
+  }) => showStaleClusterDialog(
+    context,
+    old: old,
+    current: current,
+    protection: ref
+        .read(clusterSettingsProvider.notifier)
+        .forContext(current)
+        .protection,
+    connectedTab: connectedTab,
+    fromTab: fromTab,
+  );
+
+  /// Dipanggil sesi saat pengguna menekan "Sambungkan ulang"/"Coba lagi":
+  /// isi terbaru konteksnya, atau null bila servernya berubah dan pengguna
+  /// tidak menyetujuinya.
+  Future<KubeContext?> _refreshContext(KubeContext old) async {
+    final next = await ref.read(kubeconfigProvider.notifier).refresh(old);
+    if (!mounted) return null;
+    if (sameEndpoint(old.cluster, next.cluster)) return next;
+    final ok = await _confirmChanged(old, next, fromTab: true);
+    return ok == true ? next : null;
   }
 
   ClusterSession _newClusterSession(KubeContext ctx) {
-    ClusterSettings settings() =>
-        ref.read(clusterSettingsProvider.notifier).forContext(ctx);
+    ClusterSettings settings(KubeContext c) =>
+        ref.read(clusterSettingsProvider.notifier).forContext(c);
     SshHost? findHost(String id) {
       final hosts = ref.read(hostsProvider).asData?.value ?? const <SshHost>[];
       return hosts.where((h) => h.id == id).firstOrNull;
@@ -377,9 +412,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
 
     return ClusterSession(
       ctx,
-      settings(),
+      settings(ctx),
       // Dibaca ulang tiap connect: "Coba lagi" memakai rute terbaru.
       currentSettings: settings,
+      refreshContext: _refreshContext,
       hostLabel: (id) => findHost(id)?.label,
       environment: ref.read(kubeEnvironmentProvider),
       openSsh: (hostId) async {

@@ -188,6 +188,15 @@ void main() {
       expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
     });
 
+    test('stdin ditutup: proses yang membacanya tidak menggantung', () async {
+      final r = await runKilling(
+        '/bin/cat',
+        const [],
+        timeout: const Duration(seconds: 5),
+      );
+      expect(r.exitCode, 0);
+    });
+
     test('timeout -> Platform.environment', () async {
       final env = await loginShellEnvironment(
         shell: '/bin/sh',
@@ -496,7 +505,8 @@ void main() {
       expect(n, 2);
     });
 
-    test('kegagalan tidak di-cache', () async {
+    test('kegagalan diingat: plugin tidak dijalankan lagi sampai pengguna '
+        'mencoba lagi', () async {
       var n = 0;
       final p = KubeCredentialProvider(
         const KubeUser(name: 'u', exec: execCfg),
@@ -504,12 +514,104 @@ void main() {
         run: (e, a, {environment}) async {
           n++;
           return n == 1
-              ? ProcessResult(1, 1, '', 'gagal')
+              ? ProcessResult(1, 1, '', 'SSO habis')
               : _ok(_status(token: 'ok'));
         },
       );
-      await expectLater(p.get(), throwsA(isA<KubeAuthException>()));
+      for (var i = 0; i < 5; i++) {
+        await expectLater(
+          p.get(),
+          throwsA(
+            isA<KubeAuthException>().having(
+              (e) => e.message,
+              'message',
+              contains('SSO habis'),
+            ),
+          ),
+        );
+      }
+      expect(n, 1);
+      p.allowRetry();
       expect((await p.get()).token, 'ok');
+      expect(n, 2);
+    });
+
+    test('login ulang setelah 401 hanya sekali bila hasilnya juga ditolak; '
+        'penolakan satu endpoint tidak mengulang login', () async {
+      var n = 0;
+      KubeCredentialProvider make() {
+        n = 0;
+        return KubeCredentialProvider(
+          const KubeUser(name: 'u', exec: execCfg),
+          env: env,
+          run: (e, a, {environment}) async => _ok(_status(token: 't${++n}')),
+        );
+      }
+
+      var p = make();
+      final first = await p.get();
+      p.accepted(first);
+      expect(p.rejected(first), isTrue); // token habis: login ulang
+      final second = await p.get();
+      expect(second.token, 't2');
+      expect(p.rejected(first), isTrue, reason: 'jawaban lama: pakai t2');
+      expect(p.rejected(second), isFalse);
+      await expectLater(p.get(), throwsA(isA<KubeAuthException>()));
+      expect(n, 2);
+      p.allowRetry();
+      expect((await p.get()).token, 't3');
+
+      // t2 diterima di tempat lain; satu API saja yang terus menolak.
+      p = make();
+      p.accepted(await p.get());
+      expect(p.rejected(await p.get()), isTrue);
+      final c = await p.get();
+      p.accepted(c);
+      p.rejected(c, afterLogin: true);
+      for (var i = 0; i < 5; i++) {
+        expect(p.rejected(await p.get()), isFalse);
+      }
+      expect((await p.get()).token, 't2');
+      expect(n, 2);
+    });
+
+    test('dispose mematikan plugin yang sedang berjalan; tidak bisa dimulai '
+        'lagi', () async {
+      final hung = _HungProcess();
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: KubeExecConfig(command: '/bin/fake')),
+        env: env,
+        start: (exe, args, {environment, includeParentEnvironment = true}) async =>
+            hung,
+      );
+      final f = p.get();
+      unawaited(expectLater(f, throwsA(isA<KubeAuthException>())));
+      await pumpEventQueue();
+      expect(hung.kills, isEmpty);
+      p.dispose();
+      await pumpEventQueue();
+      expect(hung.kills, [ProcessSignal.sigterm]);
+      hung.exitCompleter.complete(-15);
+      await expectLater(p.get(), throwsA(isA<KubeAuthException>()));
+    });
+
+    test('dispose selagi environment masih dibaca: plugin tidak dimulai',
+        () async {
+      final gate = Completer<Map<String, String>>();
+      var starts = 0;
+      final p = KubeCredentialProvider(
+        const KubeUser(name: 'u', exec: KubeExecConfig(command: '/bin/fake')),
+        env: () => gate.future,
+        start: (exe, args, {environment, includeParentEnvironment = true}) async {
+          starts++;
+          return _HungProcess();
+        },
+      );
+      unawaited(expectLater(p.get(), throwsA(isA<KubeAuthException>())));
+      p.dispose();
+      gate.complete(const {});
+      await pumpEventQueue();
+      expect(starts, 0);
     });
   });
 }

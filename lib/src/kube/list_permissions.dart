@@ -4,6 +4,7 @@
 import 'dart:async';
 
 import 'kube_client.dart';
+import 'kube_errors.dart';
 
 /// true bila akun boleh `list` tipe ini di namespace (null = semua).
 typedef ListCheck = Future<bool> Function(KubeResourceType type, String? ns);
@@ -24,6 +25,14 @@ class ListPermissions {
   List<(KubeResourceType, String?)> _queue = const [];
   int _next = 0;
   bool _disposed = false;
+
+  /// Selama true (tab tersembunyi), pemeriksaan baru tidak dimulai.
+  bool get paused => _paused;
+  bool _paused = false;
+  set paused(bool v) {
+    _paused = v;
+    _pump();
+  }
 
   static String _key(KubeResourceType t, String? ns) =>
       '${t.group}/${t.plural}|${ns ?? '*'}';
@@ -46,7 +55,9 @@ class ListPermissions {
   }
 
   void _pump() {
-    while (_running.length < concurrency && _next < _queue.length) {
+    while (!_paused &&
+        _running.length < concurrency &&
+        _next < _queue.length) {
       final (type, ns) = _queue[_next++];
       final key = _key(type, ns);
       if (_results.containsKey(key) || !_running.add(key)) continue;
@@ -58,7 +69,14 @@ class ListPermissions {
     bool allowed;
     try {
       allowed = await _check(type, ns);
-    } catch (_) {
+    } catch (e) {
+      if (e is KubeFailure && e.kind == KubeFailureKind.auth) {
+        // Kredensial ditolak: semua pemeriksaan lain akan gagal sama.
+        _running.remove(key);
+        _queue = const [];
+        _next = 0;
+        return;
+      }
       // Tidak tahu → jangan menonaktifkan; galat LIST (bila ada) tetap
       // tampil dengan alasannya.
       allowed = true;

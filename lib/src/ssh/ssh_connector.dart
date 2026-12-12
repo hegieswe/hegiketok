@@ -18,6 +18,12 @@ class SshConnection {
   /// Semua klien pada rantai, dari bastion terluar sampai target.
   final List<SSHClient> _chain;
 
+  /// Selesai begitu salah satu hop terputus atau koneksi ini ditutup. Tidak
+  /// pernah berisi galat.
+  Future<void> get done => Future.any([
+        for (final c in _chain) c.done.then((_) {}, onError: (_) {}),
+      ]);
+
   /// Tutup target lebih dulu, lalu bastion dari dalam ke luar.
   void close() {
     for (final c in _chain.reversed) {

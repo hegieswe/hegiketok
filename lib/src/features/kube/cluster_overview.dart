@@ -114,6 +114,10 @@ class _ClusterOverviewState extends State<ClusterOverview>
       state == AppLifecycleState.resumed ||
       state == AppLifecycleState.inactive;
 
+  void _retry(OverviewSlot slot, KubeFailure? failure) {
+    if (!widget.session.userRetry(failure)) _c.retry(slot);
+  }
+
   void _configure() => _c.configure(
     namespaces: widget.namespaces,
     active: _tabVisible && _windowVisible,
@@ -195,7 +199,9 @@ class _ClusterOverviewState extends State<ClusterOverview>
       icon: Icons.refresh_rounded,
       tooltip: time.isEmpty ? 'Perbarui' : 'Perbarui ($time)',
       busy: _c.loading,
-      onTap: _c.refresh,
+      onTap: () {
+        if (!widget.session.userRetry()) _c.refresh();
+      },
     );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
@@ -286,7 +292,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
           denied ? AppTheme.textFaint : AppTheme.danger,
           failure.message,
           detail: denied ? deniedHint ?? failure.hint : failure.hint,
-          onRetry: denied ? null : () => _c.retry(slot),
+          onRetry: denied ? null : () => _retry(slot, failure),
         ),
       ];
     } else {
@@ -297,7 +303,7 @@ class _ClusterOverviewState extends State<ClusterOverview>
             AppTheme.warning,
             'Gagal diperbarui — yang tampil adalah data terakhir yang '
             'diketahui. ${stale.message}',
-            onRetry: () => _c.retry(slot),
+            onRetry: () => _retry(slot, stale),
           ),
         if (value is ScannedSection)
           for (final f in value.failures.entries)

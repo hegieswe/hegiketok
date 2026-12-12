@@ -52,18 +52,36 @@ const _skew = Duration(seconds: 30);
 const kExecPluginTimeout = Duration(seconds: 120);
 const _maxStderr = 400;
 
+/// Sumber kredensial satu pengguna kubeconfig.
+///
+/// Plugin `exec` bisa membuka browser atau meminta OTP, jadi ia hanya
+/// dijalankan bila: belum ada kredensial, kredensialnya kedaluwarsa, atau
+/// server menolaknya (401; satu kali login ulang). Begitu plugin GAGAL, atau
+/// hasil login ulangnya pun ditolak, kegagalan itu diingat dan setiap [get]
+/// langsung gagal dengan alasan yang sama — sampai pengguna sendiri meminta
+/// lagi ([allowRetry]).
 class KubeCredentialProvider {
   KubeCredentialProvider(
     this.user, {
     ProcessRunner? run,
     Future<Map<String, String>> Function()? env,
     DateTime Function()? now,
-  }) : _run = run ?? defaultExecRunner,
-       _env = env ?? loginShellEnvironment,
-       _now = now ?? DateTime.now;
+    ProcessStarter? start,
+  }) : _env = env ?? loginShellEnvironment,
+       _now = now ?? DateTime.now {
+    _run =
+        run ??
+        (exe, args, {environment}) => defaultExecRunner(
+          exe,
+          args,
+          environment: environment,
+          start: start,
+          cancel: _cancel.future,
+        );
+  }
 
   final KubeUser user;
-  final ProcessRunner _run;
+  late final ProcessRunner _run;
   final Future<Map<String, String>> Function() _env;
   final DateTime Function() _now;
 
@@ -71,25 +89,97 @@ class KubeCredentialProvider {
   Future<KubeCredential>? _inFlight;
   int _generation = 0;
 
+  /// Plugin terakhir gagal; lihat [allowRetry].
+  Object? _failure;
+
+  /// [_cached] sudah pernah diterima server.
+  bool _accepted = false;
+
+  /// [_cached] didapat karena yang sebelumnya ditolak server.
+  bool _relogin = false;
+
+  /// Jangan login ulang lagi karena 401.
+  bool _noRelogin = false;
+
+  /// Selesai saat [dispose]: plugin yang berjalan dimatikan.
+  final _cancel = Completer<void>();
+  bool get _disposed => _cancel.isCompleted;
+
   void invalidate() {
     _generation++;
     _cached = null;
     _inFlight = null;
+    _accepted = false;
+  }
+
+  /// Pengguna meminta coba lagi: lupakan kegagalan yang diingat. Kredensial
+  /// yang masih berlaku dan diterima server tetap dipakai.
+  void allowRetry() {
+    _failure = null;
+    if (_noRelogin) invalidate();
+    _noRelogin = false;
+    _relogin = false;
+  }
+
+  /// Server menerima [c].
+  void accepted(KubeCredential c) {
+    if (identical(c, _cached)) _accepted = true;
+  }
+
+  /// Server menolak [c] (401). true = [get] berikutnya boleh dicoba; untuk
+  /// plugin `exec` itu berarti login ulang. [afterLogin]: permintaan ini
+  /// sudah mencoba dengan kredensial hasil login ulang.
+  bool rejected(KubeCredential c, {bool afterLogin = false}) {
+    if (user.exec == null) return !afterLogin; // berkas token dibaca ulang
+    if (!identical(c, _cached)) return !afterLogin; // sudah ada yang baru
+    if (afterLogin || (_relogin && !_accepted)) _noRelogin = true;
+    if (_noRelogin) return false;
+    invalidate();
+    _relogin = true;
+    return true;
+  }
+
+  /// Matikan plugin yang sedang berjalan; sesudahnya [get] selalu gagal.
+  void dispose() {
+    if (_disposed) return;
+    _cancel.complete();
+    invalidate();
   }
 
   Future<KubeCredential> get() {
     final exec = user.exec;
     if (exec == null) return _static();
+    if (_disposed) return Future.error(KubeAuthException('Sesi sudah ditutup.'));
     final c = _cached;
+    if (c != null && _noRelogin && !_accepted) {
+      return Future.error(_rejectedFailure(exec));
+    }
     if (c != null && !_expired(c)) return Future.value(c);
     final existing = _inFlight;
     if (existing != null) return existing;
+    final failure = _failure;
+    if (failure != null) return Future.error(failure);
+    final gen = _generation;
     late final Future<KubeCredential> f;
-    f = _runExec(exec).whenComplete(() {
-      if (identical(_inFlight, f)) _inFlight = null;
-    });
+    f = _runExec(exec)
+        .onError<Object>((e, st) {
+          if (gen == _generation) _failure = e;
+          Error.throwWithStackTrace(e, st);
+        })
+        .whenComplete(() {
+          if (identical(_inFlight, f)) _inFlight = null;
+        });
     return _inFlight = f;
   }
+
+  static KubeAuthException _rejectedFailure(KubeExecConfig exec) =>
+      KubeAuthException(
+        'Kredensial dari plugin `${exec.displayCommand}` ditolak cluster, '
+        'juga setelah login ulang.',
+        hint:
+            'Login ulang di terminal, lalu tekan "Sambungkan ulang" untuk '
+            'menjalankan pluginnya lagi.',
+      );
 
   bool _expired(KubeCredential c) {
     final e = c.expiresAt;
@@ -157,6 +247,7 @@ class KubeCredentialProvider {
       );
     }
     final shellEnv = await _env();
+    if (_disposed) throw KubeAuthException('Sesi sudah ditutup.');
     final environment = <String, String>{
       ...shellEnv,
       ...exec.env,
@@ -189,7 +280,10 @@ class KubeCredentialProvider {
       );
     }
     final cred = _parse(r.stdout.toString(), exec);
-    if (gen == _generation) _cached = cred;
+    if (gen == _generation) {
+      _cached = cred;
+      _accepted = false;
+    }
     return cred;
   }
 
@@ -254,6 +348,7 @@ Future<ProcessResult> defaultExecRunner(
   Map<String, String>? environment,
   ProcessStarter? start,
   Duration timeout = kExecPluginTimeout,
+  Future<void>? cancel,
 }) async {
   final env = environment ?? Platform.environment;
   var path = exe;
@@ -274,5 +369,6 @@ Future<ProcessResult> defaultExecRunner(
     includeParentEnvironment: false,
     start: start,
     timeout: timeout,
+    cancel: cancel,
   );
 }

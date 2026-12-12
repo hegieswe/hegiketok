@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
 import 'package:nexus_term/src/kube/list_permissions.dart';
 
 import '../support/fake_kube_api.dart';
@@ -44,6 +45,36 @@ void main() {
 
     p.request([(pods, 'a')]); // sudah di-cache
     expect(calls, hasLength(3));
+  });
+
+  test('gagal login menghentikan antrean, bukan mencoba tiap tipe', () async {
+    var calls = 0;
+    final p = ListPermissions((_, _) async {
+      calls++;
+      throw KubeFailure(KubeFailureKind.auth, 'SSO habis');
+    }, onChanged: () {}, concurrency: 2);
+    p.request([for (var i = 0; i < 50; i++) (pods, 'ns$i')]);
+    await pumpEventQueue();
+    expect(calls, 2);
+    expect(p.denied(pods, 'ns0'), isFalse);
+  });
+
+  test('jeda: yang berjalan selesai, sisanya menunggu dilanjutkan', () async {
+    final pending = <Completer<bool>>[];
+    final p = ListPermissions((_, _) {
+      pending.add(Completer());
+      return pending.last.future;
+    }, onChanged: () {}, concurrency: 1);
+    p.request([(pods, 'a'), (pods, 'b')]);
+    p.paused = true;
+    pending[0].complete(false);
+    await pumpEventQueue();
+    expect(pending, hasLength(1));
+    expect(p.denied(pods, 'a'), isTrue);
+    p.request([(pods, 'c')]);
+    expect(pending, hasLength(1));
+    p.paused = false;
+    expect(pending, hasLength(2));
   });
 
   test('dispose: hasil yang datang belakangan diabaikan', () async {

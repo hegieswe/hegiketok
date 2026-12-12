@@ -747,7 +747,7 @@ class OverviewController extends ChangeNotifier {
     _timer?.cancel();
     if (active) {
       for (final s in _slots) {
-        if (!s.loading && _due(s)) _start(s);
+        if (!s.loading && !_rejected(s) && _due(s)) _start(s);
       }
       _schedule();
     } else {
@@ -765,7 +765,18 @@ class OverviewController extends ChangeNotifier {
     return age.isNegative || age >= interval;
   }
 
-  /// Perbarui semua kartu (diabaikan selagi masih memuat).
+  /// Kredensial ditolak: pembaruan otomatis tidak mengulanginya (percuma, dan
+  /// bisa mengunci akun); menunggu pengguna.
+  static bool _rejected(OverviewSlot s) =>
+      (s.staleFailure ?? s.value?.failure)?.kind == KubeFailureKind.auth;
+
+  void _autoRefresh() {
+    if (_disposed || !_active || loading) return;
+    _slots.where((s) => !_rejected(s)).forEach(_start);
+    notifyListeners();
+  }
+
+  /// Pengguna meminta: perbarui semua kartu (diabaikan selagi masih memuat).
   void refresh() {
     if (_disposed || !_active || loading) return;
     _slots.forEach(_start);
@@ -782,8 +793,8 @@ class OverviewController extends ChangeNotifier {
   /// Pembaruan berikutnya dihitung sejak semua kartu selesai.
   void _schedule() {
     _timer?.cancel();
-    if (_disposed || !_active || loading) return;
-    _timer = Timer(interval, refresh);
+    if (_disposed || !_active || loading || _slots.every(_rejected)) return;
+    _timer = Timer(interval, _autoRefresh);
   }
 
   void _start(OverviewSlot slot) {

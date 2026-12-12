@@ -143,6 +143,9 @@ class _ClusterViewState extends State<ClusterView> {
   /// Namespace terpilih (kosong = semua); null = belum ditentukan.
   Set<String>? _ns;
   bool _canListAll = false;
+
+  /// Pilihan namespace sebelum sambung ulang, selama belum diperiksa.
+  Set<String>? _keepNs;
   int _initGen = 0;
 
   ResourceStore? _store;
@@ -208,6 +211,7 @@ class _ClusterViewState extends State<ClusterView> {
     final visible = Visibility.of(context);
     if (visible == _visible) return;
     _visible = visible;
+    _perm?.paused = !visible;
     _hiddenTimer?.cancel();
     _hiddenTimer = null;
     if (visible) {
@@ -256,6 +260,7 @@ class _ClusterViewState extends State<ClusterView> {
       _store = null;
       _trail.clear();
       _dropOverview();
+      _dropPermissions();
     }
     setState(() {});
   }
@@ -267,21 +272,40 @@ class _ClusterViewState extends State<ClusterView> {
     final pods = entries
         .where((e) => e.type.group.isEmpty && e.type.plural == 'pods')
         .firstOrNull;
-    _selected = _selected == null
-        ? (pods ?? entries.firstOrNull)
-        : entries.where((e) => e.type == _selected!.type).firstOrNull ??
-              pods ??
-              entries.firstOrNull;
-    final keep = _ns;
+    // Sambung ulang: pertahankan pilihan pengguna selama masih berlaku. Versi
+    // API-nya boleh berubah.
+    final old = _selected?.type;
+    final same = old == null
+        ? null
+        : entries.where((e) => e.type.sameResource(old)).firstOrNull;
+    _selected = same ?? pods ?? entries.firstOrNull;
+    if (old != null && same == null) {
+      _selectedKey = null;
+      _query = '';
+      _filter.clear();
+    }
+    final keep = _keepNs = _ns ?? _keepNs;
+    _ns = null; // belum diperiksa terhadap koneksi ini
     final (ns, canAll) = await _defaultNamespaces(pods?.type);
     if (!mounted || gen != _initGen || !_session.connected) return;
     setState(() {
       _canListAll = canAll;
-      // Sambung ulang: pertahankan pilihan pengguna.
-      _ns = keep ?? ns;
+      _ns = _stillValid(keep, canAll) ?? ns;
+      _keepNs = null;
     });
     _openStore();
     _checkPermissions();
+  }
+
+  /// Bagian dari pilihan namespace [old] yang masih berlaku; null → pakai
+  /// pilihan awal.
+  Set<String>? _stillValid(Set<String>? old, bool canAll) {
+    if (old == null) return null;
+    if (old.isEmpty) return canAll ? old : null;
+    // Akun tanpa izin melihat daftar namespace: tidak bisa diperiksa.
+    if (_session.namespacesFromFallback) return old;
+    final left = old.intersection(_session.namespaces.toSet());
+    return left.isEmpty ? null : left;
   }
 
   /// Pilihan awal: namespace konteks bila ada; selain itu semua namespace
@@ -555,7 +579,9 @@ class _ClusterViewState extends State<ClusterView> {
         child: ResourceDetailPending(
           name: d.name,
           failure: d.failure,
-          onRetry: () => unawaited(_fetchDetail(d)),
+          onRetry: () {
+            if (!_session.userRetry(d.failure)) unawaited(_fetchDetail(d));
+          },
         ),
       );
     }
@@ -593,7 +619,7 @@ class _ClusterViewState extends State<ClusterView> {
       onChanged: () {
         if (mounted) setState(() {});
       },
-    );
+    )..paused = !_visible;
     final targets = _targets;
     perm.request([
       for (final s in _nav)
@@ -716,7 +742,9 @@ class _ClusterViewState extends State<ClusterView> {
     if (!s.connected) {
       return HandshakeLoading(
         progress: s.progress,
-        title: 'Menyambungkan ke ${s.context.name}…',
+        title: s.lost == null
+            ? 'Menyambungkan ke ${s.context.name}…'
+            : 'Menyambungkan ulang ke ${s.context.name}…',
       );
     }
     if (_nav.isEmpty && _discovery != null) {
@@ -728,7 +756,7 @@ class _ClusterViewState extends State<ClusterView> {
             'oleh akun ini.',
       );
     }
-    return LayoutBuilder(
+    final browser = LayoutBuilder(
       builder: (context, c) => Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -744,9 +772,60 @@ class _ClusterViewState extends State<ClusterView> {
         ],
       ),
     );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [..._sessionNotices(), Expanded(child: browser)],
+    );
+  }
+
+  /// Keadaan yang berlaku untuk seluruh tab, bukan satu daftar.
+  List<Widget> _sessionNotices() {
+    final notice = _session.notice;
+    final trouble = _session.trouble;
+    return [
+      if (notice != null)
+        _Notice(
+          key: const Key('kube.notice'),
+          icon: Icons.link_off_rounded,
+          color: AppTheme.warning,
+          text: 'Tidak disambungkan ulang: ${notice.full}',
+          tooltip: notice.full,
+          actionLabel: 'Tutup',
+          onAction: _session.dismissNotice,
+        ),
+      if (trouble != null && trouble.kind == KubeFailureKind.auth)
+        _Notice(
+          key: const Key('kube.trouble'),
+          icon: Icons.key_off_outlined,
+          color: AppTheme.danger,
+          text: trouble.full,
+          tooltip: trouble.full,
+          actionLabel: 'Sambungkan ulang',
+          onAction: _reconnect,
+        ),
+    ];
+  }
+
+  void _reconnect() => unawaited(_session.reconnect());
+
+  void _retryStore(ResourceStore store, KubeFailure? failure) {
+    if (!_session.userRetry(failure)) unawaited(store.retry());
+  }
+
+  /// Kapan (dan apakah) tab ini menyambung lagi sendiri.
+  String? get _autoRetryText {
+    final s = _session;
+    if (s.lost == null) return null;
+    final at = s.reconnectAt?.toLocal();
+    if (at == null) return 'Percobaan menyambung otomatis dihentikan.';
+    return 'Menyambung lagi otomatis pukul ${_hhmm(at)}:'
+        '${at.second.toString().padLeft(2, '0')} '
+        '(percobaan ${s.reconnectAttempt} dari ${s.reconnectDelays.length}).';
   }
 
   Widget _connectFailed(KubeFailure f) {
+    final lost = _session.lost != null;
+    final auto = _autoRetryText;
     return Container(
       color: AppTheme.bg,
       alignment: Alignment.center,
@@ -775,7 +854,9 @@ class _ClusterViewState extends State<ClusterView> {
                 const SizedBox(width: 12),
                 Flexible(
                   child: Text(
-                    'Gagal tersambung ke ${_session.context.name}',
+                    lost
+                        ? 'Koneksi ke ${_session.context.name} terputus'
+                        : 'Gagal tersambung ke ${_session.context.name}',
                     style: TextStyle(
                       color: AppTheme.textPrimary,
                       fontSize: 14,
@@ -786,11 +867,13 @@ class _ClusterViewState extends State<ClusterView> {
               ],
             ),
             const SizedBox(height: 16),
-            HandshakeStepper(
-              progress: _session.progress,
-              showFailureDetail: false,
-            ),
-            const SizedBox(height: 14),
+            if (_session.progress.steps.isNotEmpty) ...[
+              HandshakeStepper(
+                progress: _session.progress,
+                showFailureDetail: false,
+              ),
+              const SizedBox(height: 14),
+            ],
             Text(
               f.message,
               style: TextStyle(color: AppTheme.textPrimary, fontSize: 13),
@@ -802,19 +885,27 @@ class _ClusterViewState extends State<ClusterView> {
                 style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
               ),
             ],
+            if (auto != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                auto,
+                key: const Key('kube.autoRetry'),
+                style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
+              ),
+            ],
             const SizedBox(height: 18),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
                 OutlinedButton.icon(
-                  onPressed: () => unawaited(_session.connect()),
+                  onPressed: _reconnect,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppTheme.textPrimary,
                     side: BorderSide(color: AppTheme.border),
                   ),
                   icon: const Icon(Icons.refresh_rounded, size: 15),
-                  label: const Text('Coba lagi'),
+                  label: Text(lost ? 'Sambungkan ulang' : 'Coba lagi'),
                 ),
                 if (widget.onOpenSettings != null)
                   TextButton.icon(
@@ -935,6 +1026,22 @@ class _ClusterViewState extends State<ClusterView> {
                     ),
                 ],
               ],
+            ),
+          ),
+          Divider(height: 1, color: AppTheme.border),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
+            child: Tooltip(
+              message:
+                  'Baca ulang kubeconfig dan sambungkan dari awal (login, '
+                  'jenis resource, namespace, izin)',
+              child: _NavItem(
+                key: const Key('kube.reconnect'),
+                label: 'Sambungkan ulang',
+                icon: Icons.sync_rounded,
+                selected: false,
+                onTap: _reconnect,
+              ),
             ),
           ),
         ],
@@ -1124,11 +1231,16 @@ class _ClusterViewState extends State<ClusterView> {
               'Data mungkin usang sejak ${_hhmm(since)} — pantauan terputus; '
               'menyambung ulang otomatis. Baris yang tampil adalah data '
               'terakhir yang diketahui.',
+          actionLabel: 'Sambungkan ulang',
+          onAction: _reconnect,
         ),
       );
     }
+    final rejected = _session.trouble?.kind == KubeFailureKind.auth;
     for (final e in failures.entries) {
       final f = e.value;
+      // Sudah dikatakan pita tab (_sessionNotices).
+      if (rejected && f.kind == KubeFailureKind.auth) continue;
       out.add(
         _Notice(
           icon: Icons.error_outline_rounded,
@@ -1138,7 +1250,7 @@ class _ClusterViewState extends State<ClusterView> {
               : 'ns ${e.key}: tidak bisa dipantau — ${f.message}',
           tooltip: f.full,
           actionLabel: 'Coba lagi',
-          onAction: () => unawaited(store.retry()),
+          onAction: () => _retryStore(store, f),
         ),
       );
     }
@@ -1168,7 +1280,7 @@ class _ClusterViewState extends State<ClusterView> {
                 ].join('\n')
               : f.full,
           actionLabel: 'Coba lagi',
-          onAction: () => unawaited(store.retry()),
+          onAction: () => _retryStore(store, f),
         );
       }
       if (store.loading || !store.complete) {
@@ -1283,6 +1395,7 @@ class _LiveChip extends StatelessWidget {
 /// Satu baris pemberitahuan di atas tabel.
 class _Notice extends StatelessWidget {
   const _Notice({
+    super.key,
     required this.icon,
     required this.color,
     required this.text,
@@ -1341,9 +1454,11 @@ class _NavItem extends StatelessWidget {
     required this.onTap,
     this.subtitle,
     this.deniedReason,
+    this.icon,
   });
 
   final String label;
+  final IconData? icon;
   final String? subtitle;
   final bool selected;
   final String? deniedReason;
@@ -1372,6 +1487,10 @@ class _NavItem extends StatelessWidget {
           alignment: Alignment.centerLeft,
           child: Row(
             children: [
+              if (icon != null) ...[
+                Icon(icon, size: 14, color: AppTheme.textMuted),
+                const SizedBox(width: 7),
+              ],
               Flexible(
                 child: Text(
                   label,
