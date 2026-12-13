@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../ssh/handshake_stepper.dart';
@@ -18,54 +21,69 @@ class CronView extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final c = controller;
-        if (c.loading && c.snapshot == null && !c.progress.finished) {
-          return HandshakeLoading(
-            progress: c.progress,
-            title: 'Menyambungkan ke ${c.credentials.label}…',
-          );
-        }
-        if (c.connectError != null && c.snapshot == null) {
-          return PanelMessage(
-            icon: Icons.error_outline,
-            iconColor: AppTheme.warning,
-            title: 'Gagal terhubung',
-            message: c.connectError!,
-            onAction: c.connect,
-          );
-        }
-        if (c.loading && c.snapshot == null) {
-          return Container(
-            color: AppTheme.bg,
-            child: Center(
-              child: SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(
-                    strokeWidth: 2, color: AppTheme.accent),
-              ),
+        final old = controller.oldText;
+        final content = _content(context);
+        if (old == null) return content;
+        return Column(
+          children: [
+            _OldCrontab(
+              text: utf8.decode(old, allowMalformed: true),
+              onClose: controller.dropOldText,
             ),
-          );
-        }
-        final snap = c.snapshot!;
-        if (snap.error != null) {
-          return PanelMessage(
-            icon: Icons.schedule,
-            iconColor: AppTheme.warning,
-            message: snap.error!,
-            onAction: c.refresh,
-          );
-        }
-        return Container(
-          color: AppTheme.bg,
-          child: Column(
-            children: [
-              _header(context, c),
-              Expanded(child: _list(context, c)),
-            ],
-          ),
+            Expanded(child: content),
+          ],
         );
       },
+    );
+  }
+
+  Widget _content(BuildContext context) {
+    final c = controller;
+    if (c.loading && c.snapshot == null && !c.progress.finished) {
+      return HandshakeLoading(
+        progress: c.progress,
+        title: 'Menyambungkan ke ${c.credentials.label}…',
+      );
+    }
+    if (c.connectError != null && c.snapshot == null) {
+      return PanelMessage(
+        icon: Icons.error_outline,
+        iconColor: AppTheme.warning,
+        title: 'Gagal terhubung',
+        message: c.connectError!,
+        onAction: c.connect,
+      );
+    }
+    if (c.loading && c.snapshot == null) {
+      return Container(
+        color: AppTheme.bg,
+        child: Center(
+          child: SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(
+                strokeWidth: 2, color: AppTheme.accent),
+          ),
+        ),
+      );
+    }
+    final snap = c.snapshot!;
+    if (snap.error != null) {
+      return PanelMessage(
+        icon: Icons.schedule,
+        iconColor: AppTheme.warning,
+        message: snap.error!,
+        onAction: c.refresh,
+      );
+    }
+    return Container(
+      color: AppTheme.bg,
+      child: Column(
+        children: [
+          _header(context, c),
+          Expanded(child: _list(context, c)),
+        ],
+      ),
     );
   }
 
@@ -112,6 +130,47 @@ class CronView extends StatelessWidget {
   }
 }
 
+/// Crontab lama yang mungkin tidak ada lagi di server, untuk disalin.
+class _OldCrontab extends StatelessWidget {
+  const _OldCrontab({required this.text, required this.onClose});
+
+  final String text;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        key: const Key('cron.old'),
+        width: double.infinity,
+        color: Color.alphaBlend(
+            AppTheme.danger.withValues(alpha: 0.12), AppTheme.surface),
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          children: [
+            Text(
+              'Isi crontab di server belum pasti. Yang lama masih tersimpan di '
+              'sini sampai tab ini ditutup.',
+              style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  key: const Key('cron.old.copy'),
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: text)),
+                  child: const Text('Salin crontab lama'),
+                ),
+                TextButton(onPressed: onClose, child: const Text('Tutup')),
+              ],
+            ),
+          ],
+        ),
+      );
+}
+
 class _AddButton extends StatelessWidget {
   const _AddButton({required this.onTap});
   final VoidCallback onTap;
@@ -151,13 +210,19 @@ class _JobCard extends StatelessWidget {
   final CronJob job;
 
   Future<void> _act(BuildContext context, Future<String?> future, String ok) async {
+    // Daftarnya digambar ulang selagi menunggu; barisnya bisa sudah hilang.
+    final messenger = ScaffoldMessenger.of(context);
     final err = await future;
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      backgroundColor: err == null ? AppTheme.success : AppTheme.danger,
-      duration: const Duration(seconds: 2),
-      content: Text(err ?? ok, style: const TextStyle(color: Colors.white)),
-    ));
+    if (!messenger.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        backgroundColor: err == null ? AppTheme.success : AppTheme.danger,
+        duration: Duration(seconds: err == null ? 2 : 30),
+        showCloseIcon: err != null,
+        closeIconColor: Colors.white,
+        content: Text(err ?? ok, style: const TextStyle(color: Colors.white)),
+      ));
   }
 
   Future<void> _confirmDelete(BuildContext context) async {

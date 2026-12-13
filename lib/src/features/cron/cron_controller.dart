@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -27,39 +28,79 @@ class CronController extends ChangeNotifier {
   bool refreshing = false;
   String? connectError;
 
+  /// Crontab lama yang mungkin sudah tidak ada di server: penulisannya gagal
+  /// dan isinya di sana tidak bisa dipastikan. Ada sampai pengguna menutupnya.
+  Uint8List? get oldText => _oldText;
+  Uint8List? _oldText;
+
+  void dropOldText() {
+    _oldText = null;
+    _notify();
+  }
+
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Membaca dan menulis bergiliran: tiap tulisan memakai isi sesudah tulisan
+  /// sebelumnya, bukan yang tampil saat tombolnya ditekan.
+  Future<void> _last = Future.value();
+
+  Future<T> _inTurn<T>(Future<T> Function() run) {
+    final r = _last.then((_) => run());
+    _last = r.then((_) {}, onError: (_) {});
+    return r;
+  }
+
   List<CronJob> get jobs => snapshot?.jobs ?? const [];
 
   Future<void> connect() async {
     connectError = null;
     loading = true;
-    notifyListeners();
+    _notify();
     try {
       progress.reset();
       final conn = await connectSsh(credentials, progress: progress);
+      if (_disposed) return conn.close();
+      _conn?.close();
       _conn = conn;
       _exec = cronExecOver(conn.client);
       await refresh();
     } catch (e) {
       connectError = _friendly(e);
       loading = false;
-      notifyListeners();
+      _notify();
     }
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh() => _inTurn(_load);
+
+  /// false bila isinya yang sekarang tidak diketahui.
+  bool _fresh = false;
+
+  Future<void> _load() async {
     final exec = _exec;
-    if (exec == null) return;
+    if (exec == null || _disposed) return;
+    _fresh = false;
     refreshing = true;
-    notifyListeners();
+    _notify();
     try {
       final snap = await fetchCron(exec);
       snapshot = snap;
+      _fresh = true;
     } catch (e) {
-      connectError = _friendly(e);
+      // Daftar lama tidak boleh tampil seolah baru dimuat; yang ditawarkan
+      // menyambung lagi.
+      snapshot = null;
+      connectError = e is CronUnanswered
+          ? 'Sambungan ke server terputus.'
+          : _friendly(e);
     } finally {
       loading = false;
       refreshing = false;
-      notifyListeners();
+      _notify();
     }
   }
 
@@ -69,46 +110,89 @@ class CronController extends ChangeNotifier {
   Future<String?> updateJob(CronJob job, String schedule, String command) {
     // Byte yang bukan UTF-8 tampil sebagai U+FFFD; menyimpannya akan merusak
     // perintah aslinya.
-    if (command != job.command && command.contains('�')) {
+    if (command != job.command && command.contains('\uFFFD')) {
       return Future.value('Perintah ini memuat karakter yang bukan UTF-8, jadi '
           'tidak bisa diubah di sini tanpa merusaknya. Ubah lewat crontab -e.');
     }
-    return _write((raw) => crontabWithEdit(raw, job, schedule, command));
+    return _write((raw) {
+      final now = _find(job);
+      return now == null ? null : crontabWithEdit(raw, now, schedule, command);
+    });
   }
 
-  Future<String?> deleteJob(CronJob job) =>
-      _write((raw) => crontabWithoutJob(raw, job));
+  /// Yang sudah dihapus dari sini; klik kedua untuknya tidak perlu apa-apa.
+  final _deleted = <CronJob>{};
 
-  Future<String?> toggleJob(CronJob job) =>
-      _write((raw) => crontabToggled(raw, job));
+  Future<String?> deleteJob(CronJob job) => _write(
+        (raw) {
+          if (_deleted.contains(job)) return raw;
+          final now = _find(job);
+          return now == null ? null : crontabWithoutJob(raw, now);
+        },
+        saved: () => _deleted.add(job),
+      );
 
-  Future<String?> _write(Uint8List? Function(Uint8List raw) edit) async {
-    final exec = _exec;
-    if (exec == null) return 'Tidak terhubung.';
-    final known = snapshot;
-    // Isi yang tidak terbaca tidak pernah dianggap kosong lalu ditimpa.
-    if (known == null || known.error != null) {
-      return 'Crontab belum terbaca. Muat ulang dulu.';
-    }
-    final next = edit(known.raw);
-    if (next == null) {
-      return 'Baris ini sudah berubah. Muat ulang, periksa daftarnya, lalu ulangi.';
-    }
-    final String err;
-    try {
-      err = await writeCron(exec, previous: known.raw, next: next);
-    } catch (e) {
-      return _friendly(e);
-    }
-    await refresh();
-    return err.isEmpty ? null : err;
+  Future<String?> toggleJob(CronJob job) => _write((raw) {
+        final now = _find(job);
+        if (now != null) return crontabToggled(raw, now);
+        // Klik kedua sebelum daftarnya digambar ulang: sudah seperti diminta.
+        return _find(_toggled(job)) == null ? null : raw;
+      });
+
+  static CronJob _toggled(CronJob job) {
+    final line = latin1.encode(job.raw);
+    final alone = cronJobsOf(line).firstOrNull;
+    final after = alone == null ? null : crontabToggled(line, alone);
+    return (after == null ? null : cronJobsOf(after).firstOrNull) ?? job;
   }
+
+  /// [job] di isi yang sekarang. Barisnya bisa bergeser oleh tulisan
+  /// sebelumnya; baris yang sama persis di tempat lain diterima hanya bila
+  /// satu-satunya.
+  CronJob? _find(CronJob job) {
+    final same = jobs.where((j) => j.raw == job.raw).toList();
+    return same.where((j) => j.lineIndex == job.lineIndex).firstOrNull ??
+        (same.length == 1 ? same.single : null);
+  }
+
+  /// [edit] mengembalikan isi yang sama untuk tidak menulis apa pun, dan null
+  /// bila barisnya tidak ada.
+  Future<String?> _write(Uint8List? Function(Uint8List raw) edit,
+          {void Function()? saved}) =>
+      _inTurn(() async {
+        final exec = _exec;
+        if (exec == null || _disposed) return 'Tidak terhubung.';
+        final known = snapshot;
+        // Isi yang tidak terbaca tidak pernah dianggap kosong lalu ditimpa.
+        if (known == null || known.error != null || !_fresh) {
+          return 'Crontab belum terbaca. Muat ulang dulu.';
+        }
+        final next = edit(known.raw);
+        if (next == null) {
+          return 'Baris ini sudah dihapus atau tidak lagi seperti saat tombolnya '
+              'ditekan, jadi tidak ada yang ditulis. Periksa daftarnya, lalu '
+              'ulangi.';
+        }
+        if (identical(next, known.raw)) return null;
+        final CronWriteError? err;
+        try {
+          err = await writeCron(exec, previous: known.raw, next: next);
+        } catch (e) {
+          return _friendly(e); // perintahnya tidak sempat dikirim
+        }
+        // Yang pertama lebih utuh daripada yang dibaca sesudahnya.
+        _oldText ??= err?.oldText;
+        if (err == null) saved?.call();
+        await _load();
+        return err?.message;
+      });
 
   String _friendly(Object e) =>
       describeSshError(e, credentials: credentials).full;
 
   @override
   void dispose() {
+    _disposed = true;
     _conn?.close();
     super.dispose();
   }

@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/features/cron/cron_controller.dart';
+import 'package:nexus_term/src/features/cron/cron_models.dart';
 import 'package:nexus_term/src/features/cron/cron_service.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 
@@ -245,7 +246,8 @@ void main() {
       // Daftarnya sudah dimuat ulang; job lama dari dialog tidak menimpa
       // baris baru yang kebetulan di tempat yang sama.
       expect(c.jobs.single.command, 'b');
-      expect(await c.updateJob(stale, '@daily', 'a'), contains('Muat ulang'));
+      expect(await c.updateJob(stale, '@daily', 'a'),
+          contains('tidak ada yang ditulis'));
       expect(stored(), '0 2 * * * b\n');
       expect(await c.addJob('@daily', 'x'), isNull);
     });
@@ -279,14 +281,16 @@ void main() {
           (cmd, input) => server.exec(cmd, input.sublist(0, input.length - 4)),
           previous: known,
           next: [...known, ...utf8.encode('@daily x\n')]);
-      expect(err, contains('tidak sampai utuh'));
+      expect(err?.message, contains('tidak sampai utuh'));
+      expect(err?.oldText, isNull);
       expect(server.installs, 0);
       expect(stored(), tricky);
     });
 
     test('bila crontab -l menyamarkan CRLF (Debian, Ubuntu)', () async {
       server.spool.writeAsStringSync('A=1\\r\n0 1 * * * a\\r\n');
-      await refused(await server.open(), contains('CRLF'));
+      await refused(await server.open(), 
+          allOf(contains('tampaknya'), contains('CRLF')));
       // Di tengah perintah, \\r hanyalah teks.
       server.spool.writeAsStringSync('0 1 * * * printf "a\\r\\n"\n');
       expect(await (await server.open()).addJob('@daily', 'x'), isNull);
@@ -299,6 +303,224 @@ void main() {
       await refused(c, contains('disk rusak'));
       expect(c.snapshot!.error, contains('disk rusak'));
       await refused(c, contains('Muat ulang'));
+    });
+  });
+
+  group('dibaca kembali sesudah memasang', () {
+    const before = '0 1 * * * a\n0 2 * * * b\n';
+
+    /// `crontab -` yang selalu memberi status 0. [install] menerima berkasnya
+    /// di \$new; `crontab -l` memakai [list].
+    Future<CronController> open(String install,
+        {String list = r'/bin/cat "$SPOOL"', String text = before}) async {
+      server.spool.writeAsStringSync(text);
+      server.replaceTool('crontab', '''
+if [ "\$1" = -l ]; then
+  if [ -f "\$SPOOL" ]; then $list; exit 0; fi
+  echo "no crontab for hegi" >&2; exit 1
+fi
+new="\$SPOOL.new"; /bin/cat >"\$new"; echo x >>"\$SPOOL.log"
+$install
+exit 0''');
+      return server.open();
+    }
+
+    const good = r'/bin/mv "$new" "$SPOOL"';
+    const full = r'/usr/bin/head -c 15 "$new" >"$SPOOL"; '
+        r'echo "crontab: write error: No space left on device"';
+    const once = '[ \$(/usr/bin/wc -l <"\$SPOOL.log") -gt 1 ]';
+
+    test('tidak bisa membuat berkasnya: dikatakan, yang lama utuh', () async {
+      final c = await open(
+          '''echo "crontab: can't create 'hegi.new': Permission denied" >&2''');
+      expect(
+          await c.addJob('@daily', 'x'),
+          allOf(contains('tidak menyimpan'), contains('masih utuh'),
+              contains("can't create")));
+      expect(stored(), before);
+      expect(server.installs, 1, reason: 'tidak perlu dikembalikan');
+      expect(c.oldText, isNull);
+      expect(c.jobs, hasLength(2));
+    });
+
+    test('terpotong: yang lama dikembalikan sekali', () async {
+      final c = await open('if ${once.replaceAll(r'\$', r'$')}; '
+          'then $good; else $full; fi');
+      expect(
+          await c.addJob('@daily', 'x'),
+          allOf(contains('crontab lama dikembalikan'),
+              contains('No space left')));
+      expect(stored(), before);
+      expect(server.installs, 2);
+      expect(c.oldText, isNull);
+      expect(server.tmp.listSync(), isEmpty);
+    });
+
+    test('terpotong dan gagal dikembalikan: dikatakan, yang lama disimpan app',
+        () async {
+      final c = await open(full);
+      expect(
+          await c.addJob('@daily', 'x'),
+          allOf(contains('Periksa sekarang juga'), contains('No space left')));
+      expect(server.installs, 2);
+      expect(utf8.decode(c.oldText!), before);
+      // Kegagalan berikutnya tidak menggantikan salinan yang masih utuh.
+      expect(await c.addJob('@daily', 'x'), isNotNull);
+      expect(utf8.decode(c.oldText!), before);
+      c.dropOldText();
+      expect(c.oldText, isNull);
+    });
+
+    test('pemasangan pertama yang terpotong kembali ke kosong', () async {
+      final c = await open(
+          'if ${once.replaceAll(r'\$', r'$')}; then $good; '
+          r'else /usr/bin/head -c 4 "$new" >"$SPOOL"; fi',
+          text: '');
+      server.spool.deleteSync();
+      await c.refresh();
+      expect(await c.addJob('@daily', 'x'), contains('dikembalikan'));
+      expect(stored(), '');
+    });
+
+    test('tidak bisa dibaca kembali: belum pasti, yang lama disimpan app',
+        () async {
+      final c = await open('$good; echo "rusak" >"\$SPOOL.bad"',
+          list: r'if [ -f "$SPOOL.bad" ]; then echo rusak >&2; exit 1; fi; '
+              r'/bin/cat "$SPOOL"');
+      expect(await c.addJob('@daily', 'x'), contains('tidak bisa dipastikan'));
+      expect(server.installs, 1);
+      expect(utf8.decode(c.oldText!), before);
+    });
+
+    test('status gagal tetapi terpasang: dikatakan apa adanya', () async {
+      final c = await open('$good; echo "cron tidak berjalan"; exit 1');
+      expect(await c.addJob('@daily', 'x'),
+          allOf(contains('tersimpan'), contains('cron tidak berjalan')));
+      expect(stored(), '$before@daily x\n');
+    });
+
+    // Kepala vixie-cron sendiri terbaca sebagai job nonaktif.
+    Iterable<CronJob> real(CronController c) =>
+        c.jobs.where((j) => j.enabled || j.raw.startsWith(RegExp(r'# \d')));
+
+    for (final (name, list) in [
+      (
+        'kepala vixie-cron',
+        r'echo "# DO NOT EDIT THIS FILE - edit the master and reinstall."; '
+            r'echo "# (- installed on Sun Dec 13 07:00:00 2026)"; '
+            r'echo "# (Cron version V5.0 -- x)"; /bin/cat "$SPOOL"'
+      ),
+      (
+        'tanpa baris baru di ujung',
+        r'x=$(/bin/cat "$SPOOL"); printf %s "$x"',
+      ),
+      ('CR tampil sebagai dua huruf', r'/usr/bin/sed "s/$(printf "\r")/\\r/g" "$SPOOL"'),
+    ]) {
+      test('tampilan yang berbeda bukan kegagalan: $name', () async {
+        final c = await open(good,
+            list: list,
+            text: name.startsWith('CR') ? '0 1 * * * a\rb\n' : before);
+        for (final edit in [
+          () => c.addJob('@daily', 'x'),
+          () => c.toggleJob(real(c).first),
+          () => c.deleteJob(real(c).last),
+        ]) {
+          final n = server.installs;
+          expect(await edit(), isNull);
+          expect(server.installs, n + 1, reason: 'tidak dikembalikan');
+        }
+        while (real(c).isNotEmpty) {
+          expect(await c.deleteJob(real(c).last), isNull);
+        }
+      });
+    }
+
+    test('baris baru terakhir yang hilang adalah kegagalan', () async {
+      final c = await open('if ${once.replaceAll(r'\$', r'$')}; then $good; '
+          r'else x=$(/bin/cat "$new"); printf %s "$x" >"$SPOOL"; fi');
+      expect(await c.addJob('@daily', 'x'), contains('dikembalikan'));
+      expect(stored(), before);
+    });
+
+    test('job terakhir dihapus: kosong, atau crontab-nya hilang', () async {
+      for (final install in [good, r'/bin/rm -f "$new" "$SPOOL"']) {
+        final c = await open(install, text: '@daily x\n');
+        expect(await c.deleteJob(c.jobs.single), isNull);
+        expect(c.jobs, isEmpty);
+      }
+    });
+
+    test('sambungan putus sesudah dikirim: belum pasti', () async {
+      server.spool.writeAsStringSync(before);
+      var cut = false;
+      final c = CronController(
+        const SshCredentials(host: 'contoh', username: 'hegi'),
+        exec: (cmd, input) async {
+          if (cut) throw const CronUnanswered();
+          return server.exec(cmd, input);
+        },
+      );
+      await c.refresh();
+      cut = true;
+      expect(await c.addJob('@daily', 'x'),
+          allOf(contains('tidak bisa dipastikan'), contains('Muat ulang')));
+      expect(utf8.decode(c.oldText!), before);
+      expect(c.connectError, contains('terputus'));
+      expect(c.snapshot, isNull, reason: 'daftar lama bukan keadaan sekarang');
+    });
+  });
+
+  group('beberapa tulisan sekaligus', () {
+    const three = '0 1 * * * a\n0 2 * * * b\n0 3 * * * c\n';
+
+    test('dua job: keduanya tersimpan', () async {
+      server.spool.writeAsStringSync(three);
+      final c = await server.open();
+      final [a, b, d] = c.jobs;
+      expect(
+          await Future.wait([
+            c.toggleJob(a),
+            c.deleteJob(b),
+            c.refresh().then((_) => null),
+            c.toggleJob(d), // barisnya bergeser oleh penghapusan
+            c.addJob('@daily', 'x'),
+          ]),
+          everyElement(isNull));
+      expect(stored(), '# 0 1 * * * a\n# 0 3 * * * c\n@daily x\n');
+    });
+
+    test('job yang sama ditekan dua kali: sekali saja', () async {
+      server.spool.writeAsStringSync(three);
+      final c = await server.open();
+      final [a, b, _] = c.jobs;
+      expect(
+          await Future.wait([
+            c.toggleJob(a), c.toggleJob(a), //
+            c.deleteJob(b), c.deleteJob(b),
+          ]),
+          everyElement(isNull));
+      expect(stored(), '# 0 1 * * * a\n0 3 * * * c\n');
+      expect(server.installs, 2);
+    });
+
+    test('baris kembar yang bergeser tidak ditebak', () async {
+      server.spool.writeAsStringSync('0 1 * * * a\n0 2 * * * b\n0 2 * * * b\n');
+      final c = await server.open();
+      final [a, _, last] = c.jobs;
+      final r = await Future.wait([c.deleteJob(a), c.updateJob(last, '@daily', 'z')]);
+      expect(r, [isNull, contains('tidak ada yang ditulis')]);
+      expect(stored(), '0 2 * * * b\n0 2 * * * b\n');
+    });
+
+    test('tab ditutup: yang masih mengantre tidak dijalankan', () async {
+      server.spool.writeAsStringSync(three);
+      final c = await server.open();
+      final first = c.toggleJob(c.jobs[0]), second = c.toggleJob(c.jobs[1]);
+      await Future<void>.delayed(Duration.zero);
+      c.dispose();
+      await first;
+      expect(await second, isNotNull);
+      expect(stored(), '# $three');
     });
   });
 
