@@ -301,6 +301,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
     if (_mayBlock) {
       if (paste && !_trusted && _unread + size > pasteRoom) {
         _held = data;
+        _heldIn = state;
         _notify();
         return false;
       }
@@ -358,6 +359,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
   /// Tempelan yang menunggu jawaban pengguna, belum dikirim sedikit pun.
   String? get heldPaste => _held;
   String? _held;
+  ShellState? _heldIn;
 
   /// Jawaban untuk [heldPaste]. [trust]: jangan bertanya lagi untuk program
   /// ini. false bila keadaannya sudah lain dari yang ditanyakan, jadi tidak
@@ -366,7 +368,8 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
     final data = _held;
     _held = null;
     if (data == null || !send || _closing != null) return true;
-    if (!_mayBlock) return false;
+    // `changed` bisa berarti prompt: sejak itu shell tidak melapor lagi.
+    if (!_mayBlock || state != _heldIn) return false;
     _trusted = true;
     _shell!.writeInput(data);
     _trusted = trust;
