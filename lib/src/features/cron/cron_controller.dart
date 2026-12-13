@@ -1,7 +1,6 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../models/ssh_credentials.dart';
 import '../../ssh/connection_progress.dart';
@@ -10,6 +9,23 @@ import 'cron_models.dart';
 import 'cron_service.dart';
 import 'crontab_edit.dart';
 import '../../ssh/ssh_errors.dart';
+
+/// Isi crontab [bytes] dari sebelum simpanan pada waktu [at].
+class OldCrontab {
+  const OldCrontab(this.bytes, this.at);
+
+  final Uint8List bytes;
+  final DateTime at;
+
+  /// Byte yang bukan UTF-8 dibaca sebagai latin1, supaya tidak ada yang hilang.
+  String get text {
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      return latin1.decode(bytes);
+    }
+  }
+}
 
 /// Mengelola crontab satu server (via SSH): list + tambah/edit/hapus/toggle.
 class CronController extends ChangeNotifier {
@@ -28,13 +44,19 @@ class CronController extends ChangeNotifier {
   bool refreshing = false;
   String? connectError;
 
-  /// Crontab lama yang mungkin sudah tidak ada di server: penulisannya gagal
-  /// dan isinya di sana tidak bisa dipastikan. Ada sampai pengguna menutupnya.
-  Uint8List? get oldText => _oldText;
-  Uint8List? _oldText;
+  /// Crontab dari sebelum tiap simpanan yang hasilnya tidak bisa dipastikan,
+  /// yang terbaru di ujung. Semuanya ada sampai pengguna menutupnya: yang
+  /// terbaru bisa saja sudah rusak oleh kegagalan sebelumnya.
+  List<OldCrontab> get oldTexts => List.unmodifiable(_oldTexts);
+  final _oldTexts = <OldCrontab>[];
 
-  void dropOldText() {
-    _oldText = null;
+  /// Belum ada simpanan yang terbukti berhasil sesudah [oldTexts] yang terbaru.
+  bool get uncertain => _uncertain;
+  bool _uncertain = false;
+
+  void dropOldTexts() {
+    _oldTexts.clear();
+    _uncertain = false;
     _notify();
   }
 
@@ -180,9 +202,16 @@ class CronController extends ChangeNotifier {
         } catch (e) {
           return _friendly(e); // perintahnya tidak sempat dikirim
         }
-        // Yang pertama lebih utuh daripada yang dibaca sesudahnya.
-        _oldText ??= err?.oldText;
-        if (err == null) saved?.call();
+        if (err?.oldText case final old?) {
+          _oldTexts
+            ..removeWhere((o) => listEquals(o.bytes, old))
+            ..add(OldCrontab(old, DateTime.now()));
+          _uncertain = true;
+        }
+        if (err == null) {
+          _uncertain = false;
+          saved?.call();
+        }
         await _load();
         return err?.message;
       });

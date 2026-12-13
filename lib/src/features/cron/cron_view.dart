@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -21,14 +19,15 @@ class CronView extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final old = controller.oldText;
+        final old = controller.oldTexts;
         final content = _content(context);
-        if (old == null) return content;
+        if (old.isEmpty) return content;
         return Column(
           children: [
-            _OldCrontab(
-              text: utf8.decode(old, allowMalformed: true),
-              onClose: controller.dropOldText,
+            _OldCrontabs(
+              old: old,
+              uncertain: controller.uncertain,
+              onClose: controller.dropOldTexts,
             ),
             Expanded(child: content),
           ],
@@ -131,18 +130,35 @@ class CronView extends StatelessWidget {
 }
 
 /// Crontab lama yang mungkin tidak ada lagi di server, untuk disalin.
-class _OldCrontab extends StatelessWidget {
-  const _OldCrontab({required this.text, required this.onClose});
+class _OldCrontabs extends StatelessWidget {
+  const _OldCrontabs({
+    required this.old,
+    required this.uncertain,
+    required this.onClose,
+  });
 
-  final String text;
+  final List<OldCrontab> old;
+  final bool uncertain;
   final VoidCallback onClose;
+
+  static void _copy(OldCrontab o) =>
+      Clipboard.setData(ClipboardData(text: o.text));
+
+  static String _label(OldCrontab o) {
+    final t = [o.at.hour, o.at.minute, o.at.second]
+        .map((n) => '$n'.padLeft(2, '0'))
+        .join('.');
+    return 'Sebelum pukul $t · ${o.bytes.length} byte';
+  }
 
   @override
   Widget build(BuildContext context) => Container(
         key: const Key('cron.old'),
         width: double.infinity,
         color: Color.alphaBlend(
-            AppTheme.danger.withValues(alpha: 0.12), AppTheme.surface),
+            (uncertain ? AppTheme.danger : AppTheme.textMuted)
+                .withValues(alpha: 0.12),
+            AppTheme.surface),
         padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
         child: Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -150,19 +166,39 @@ class _OldCrontab extends StatelessWidget {
           spacing: 12,
           children: [
             Text(
-              'Isi crontab di server belum pasti. Yang lama masih tersimpan di '
-              'sini sampai tab ini ditutup.',
+              uncertain
+                  ? 'Isi crontab di server belum pasti. Yang lama masih '
+                      'tersimpan di sini sampai tab ini ditutup.'
+                  : 'Simpanan terakhir sudah diperiksa. Crontab dari sebelum '
+                      'simpanan yang tidak pasti masih ada di sini sampai tab '
+                      'ini ditutup.',
               style: TextStyle(color: AppTheme.textPrimary, fontSize: 12.5),
             ),
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextButton(
-                  key: const Key('cron.old.copy'),
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: text)),
-                  child: const Text('Salin crontab lama'),
-                ),
+                if (old.length == 1)
+                  TextButton(
+                    key: const Key('cron.old.copy'),
+                    onPressed: () => _copy(old.single),
+                    child: const Text('Salin crontab lama'),
+                  )
+                else
+                  // Yang terbaru belum tentu yang utuh, jadi pengguna memilih.
+                  MenuAnchor(
+                    menuChildren: [
+                      for (final o in old.reversed)
+                        MenuItemButton(
+                          onPressed: () => _copy(o),
+                          child: Text(_label(o)),
+                        ),
+                    ],
+                    builder: (_, menu, _) => TextButton(
+                      key: const Key('cron.old.copy'),
+                      onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+                      child: const Text('Salin crontab lama…'),
+                    ),
+                  ),
                 TextButton(onPressed: onClose, child: const Text('Tutup')),
               ],
             ),
