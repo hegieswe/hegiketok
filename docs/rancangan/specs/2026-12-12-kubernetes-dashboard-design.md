@@ -650,6 +650,8 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | Satu pemeriksaan izin per tipe per namespace. `SelfSubjectRulesReview` lebih ringan untuk banyak namespace | `kube/list_permissions.dart` |
 | Pemeriksaan izin yang gagal diingat sebagai "boleh" sampai tersambung ulang | `kube/list_permissions.dart` |
 | Transport lama ditutup paksa setelah empat kali pergantian sertifikat, walau masih ada stream di atasnya | `kube/kube_transport.dart` |
+| Membatalkan jabat tangan TLS yang diam memakai jembatan loopback, jadi tiap koneksi memegang 3 descriptor. Lebih murah: adapter `RawSocket` + `RawSecureSocket`, 1 descriptor | `kube/socket_bridge.dart`, `kube/kube_transport.dart` |
+| Kode batas berkas terbuka di macOS (§11) belum pernah dikompilasi ke dalam app; baru diperiksa tipenya dan dicoba sebagai program terpisah. Periksa di build berikutnya | `macos/Runner/AppDelegate.swift` (dari akar repo) |
 | `SshConnection.close()` tidak memutus soket yang sudah login tetapi diam | `ssh/ssh_connector.dart` |
 
 ### Kubeconfig dan plugin login
@@ -707,6 +709,7 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | --- | --- |
 | Menulis ke PTY memblokir seluruh app bila programnya tidak membaca (§11). Perbaikan sebenarnya: utas penulis atau antrean di `flutter_pty`, juga untuk terminal lokal biasa; pertanyaan di terminal kubectl lalu bisa dihapus | `flutter_pty`, `features/terminal/local_terminal_session.dart`, `features/kube/kubectl_terminal.dart` |
 | Sisa celah `( … )` yang diketik lebih dulu di bash di bawah 4.4 (§11) | `kube/shell_launch.dart` |
+| bash di bawah 4.4: jawaban otomatis terminal, seperti `ESC[…R`, terhitung sebagai teks yang diketik, jadi jaminan bisa tidak kembali. Hanya tertahan, tidak pernah keliru menjamin | `kube/shell_launch.dart` |
 | fish di bawah 3.4 tidak mengenal `set -qf`: pesan galat di tiap pemeriksaan, tanpa jaminan | `kube/shell_launch.dart` |
 | `shopt -s nocasematch` membuat perbandingan di bash mengabaikan huruf besar-kecil, jadi `KUBECONFIG` atau berkas konteks yang hanya berbeda besar-kecil hurufnya bisa lolos sebagai "dijamin"; nameref yang diekspor pada nama `HELM_*` belum diperiksa | `kube/shell_launch.dart` |
 | `readonly IFS` atau daftar hook yang readonly menghilangkan jaminan dengan penjelasan yang keliru (bash dan zsh) | `kube/shell_launch.dart` |
@@ -714,6 +717,14 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | Baris kubectl di palet bergeser di bawah mouse yang diam saat daftar cluster datang | `features/command_palette/command_palette.dart` |
 | Enter di palet tidak menyelesaikan dulu teks yang sedang disusun (IME) | `features/command_palette/command_palette.dart` |
 | Pita di dock bisa meluber di bawah sekitar 112 px; tinggi dock terendah 160 px | `features/kube/exec_view.dart` |
+
+### Cron, layanan, dan Docker
+
+| Titipan | Berkas |
+| --- | --- |
+| Crontab yang terpotong dikembalikan oleh app, dengan perintah kedua. Tab yang ditutup atau sambungan yang putus di antaranya meninggalkan crontab terpotong. Pindahkan pengembaliannya ke dalam skrip di server | `features/cron/cron_service.dart` |
+| Komentar biasa di crontab yang kebetulan berbentuk jadwal (enam kata atau lebih) tampil sebagai job nonaktif | `features/cron/crontab_edit.dart` |
+| Berhasil atau tidaknya aksi layanan, Docker, dan penghentian proses dinilai dari teks keluarannya, bukan dari status keluar. "docker: command not found" terhitung berhasil; menghentikan proses terhitung berhasil bila tidak ada keluaran | `features/services/service_service.dart`, `features/docker/docker_service.dart`, `features/server_info/server_info_controller.dart` |
 
 ### Tahap 4: Helm
 
