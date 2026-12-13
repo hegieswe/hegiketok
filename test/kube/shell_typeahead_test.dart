@@ -121,6 +121,33 @@ void main() {
     });
   }
 
+  for (final (name, early, late) in [
+    ('diketik selagi ( … ) berjalan', '', nested),
+    ('mulai diketik sebelum prompt', '(/bin/bash --norc -i)', '\r'),
+  ]) {
+    test('shell bersarang $name tanpa dilaporkan tidak pernah dijamin',
+        () async {
+      if (skip != null) return markTestSkipped(skip!);
+      await start();
+      try {
+        await until(ShellState.guaranteed);
+        session.writeInput('sleep 1\r');
+        await wait(100);
+        session.writeInput('(sleep 2)\r$early');
+        await until(ShellState.unconfirmed);
+        await wait(300);
+        session.writeInput(late);
+        await expectNested();
+        session.writeInput('exit\r');
+        await until(ShellState.unconfirmed);
+        session.writeInput('\r');
+        await until(ShellState.guaranteed);
+      } finally {
+        await stop();
+      }
+    });
+  }
+
   test('pemakaian biasa tetap dijamin, dan pager tidak menyangkutkannya',
       () async {
     if (skip != null) return markTestSkipped(skip!);
@@ -137,6 +164,9 @@ void main() {
       session.writeInput('a\rb\r');
       await wait(100);
       session.writeInput('\x04');
+      await until(ShellState.unconfirmed);
+      // Ctrl-D tadi bisa saja masih di baris ini, jadi Enter kedua diperlukan.
+      session.writeInput('\r');
       await until(ShellState.unconfirmed);
       session.writeInput('\r');
       await until(ShellState.guaranteed);

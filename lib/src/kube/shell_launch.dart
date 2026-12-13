@@ -146,6 +146,7 @@ class ShellLaunch {
 
   static final _pasted = RegExp('\x1b\\[200~.*?\x1b\\[201~', dotAll: true);
   static final _enter = RegExp('[\r\n\x0f]');
+  static final _endsInEnter = RegExp('[\r\n\x0f](?:\x1b\\[201~)?\$');
 
   // bash di bawah 4.4 tidak melaporkan `( … )`, jadi `(zsh)` yang sudah
   // diketik sebelum prompt muncul membuka shell lain tanpa diketahui. Yang
@@ -154,8 +155,14 @@ class ShellLaunch {
   // menjalankannya juga.
   bool _old = false, _atPrompt = false;
 
-  /// Mungkin ada baris yang belum dijalankan sejak prompt terakhir.
+  /// Mungkin ada baris yang belum dijalankan sejak prompt terakhir. Prompt
+  /// yang tampil bukan buktinya: sesudahnya `(sleep 3)` yang diketik lebih
+  /// dulu bisa sedang berjalan tanpa dilaporkan. Karena itu hanya dihapus oleh
+  /// Enter di baris kosong, yang tidak bisa membuka shell lain.
   bool _ahead = false;
+
+  /// Ada yang diketik sesudah Enter terakhir.
+  bool _partial = false;
 
   /// Panggil untuk setiap masukan pengguna, sebelum dikirim ke PTY. Enter
   /// mengakhiri jaminan sampai prompt berikutnya, tanpa menunggu laporan
@@ -163,9 +170,12 @@ class ShellLaunch {
   void onInput(String data) {
     final enters = _enter.allMatches(data).length;
     if (enters > 0) {
-      // Dari prompt yang sepi: baris sebelumnya sudah habis dijalankan.
-      _ahead = !_atPrompt || enters > 1;
+      final bare = !_partial && data.length == 1;
+      _ahead = !_atPrompt || enters > 1 || (_ahead && !bare);
       _atPrompt = false;
+      _partial = !_endsInEnter.hasMatch(data);
+    } else if (data.isNotEmpty) {
+      _partial = true;
     }
     final state = _state.value;
     if ((state == ShellState.guaranteed || state == ShellState.unconfirmed) &&
