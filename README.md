@@ -254,9 +254,10 @@ It does **not** cover:
 
 **bash older than 4.4**, including the 3.2 that comes with macOS, does not report
 a nested shell such as `(zsh)`. If you press Enter before the prompt appears, or
-paste several lines, HegiKetok withholds the guarantee until you press Enter once
-at an empty prompt. One rare gap remains: several lines in parentheses typed
-ahead, followed by another Enter while the first one runs.
+paste several lines, HegiKetok withholds the guarantee until you press Enter at
+an empty prompt; other commands do not bring it back. After a pager, a second
+Enter can be needed. One rare gap remains: several lines in parentheses typed
+ahead, followed by Enter on an empty line while the first one runs.
 
 **Large pastes**: a program that does not read its input, such as
 `kubectl logs -f`, leaves room for only about 1 KB. More than that would freeze

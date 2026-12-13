@@ -408,9 +408,12 @@ diperbaiki ada di §12.
 - macOS menolak sertifikat server yang berlaku lebih dari 825 hari. Cluster
   seperti itu belum bisa dibuka; app hanya menjelaskan sebabnya.
 - Tiap namespace yang dipilih memakai satu koneksi watch. Pilihan yang sangat
-  banyak bisa mencapai batas berkas terbuka macOS (256); pemilih hanya
-  memperingatkan. Koneksi HTTPS langsung memakai tiga berkas, bukan satu, supaya
-  soketnya selalu bisa dilepas.
+  banyak bisa mencapai batas berkas terbuka; pemilih hanya memperingatkan.
+  Koneksi HTTPS langsung memakai tiga berkas, bukan satu, supaya soketnya selalu
+  bisa dilepas. Di macOS app menaikkan batas lunaknya dari 256 ke 4.096 (atau ke
+  batas kerasnya) saat mulai, jadi ada tempat untuk lebih dari seribu koneksi.
+  Shell dan program yang dibuka app mewarisi batas itu. Bila tidak bisa
+  dinaikkan, koneksi HTTPS sekitar ke-80 gagal, dan sesi SSH baru ikut gagal.
 - Konteks yang login-nya hanya nama dan sandi (basic auth), atau yang memakai
   impersonation (`as`, `as-uid`, `as-groups`, `as-user-extra`), ditolak sebelum
   permintaan pertama, dengan alasannya. Kubernetes sudah membuang basic auth
@@ -558,10 +561,12 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
   `( … )`, jadi `(zsh)` yang diketik sebelum prompt muncul membuka shell
   bersarang tanpa diketahui. Karena itu Enter yang dikirim sebelum prompt, atau
   beberapa sekaligus (tempelan beberapa baris, atau jawaban di pager), menahan
-  jaminannya: tampil "Tujuan belum dipastikan, tekan Enter di prompt kosong", dan
-  satu Enter di sana memulihkannya. Sisa celahnya: beberapa baris `( … )` yang
-  diketik lebih dulu, lalu satu Enter lagi selagi yang pertama berjalan, masih
-  bisa tampil "dijamin" di shell bersarang yang terakhir.
+  jaminannya: tampil "Tujuan belum dipastikan, tekan Enter di prompt kosong".
+  Hanya Enter di baris kosong yang memulihkannya; sesudah perintah lain jaminannya
+  tetap ditahan. Bila ada yang diketik tanpa Enter sebelumnya (mis. `q` di pager),
+  Enter kedua diperlukan. Sisa celahnya: beberapa baris `( … )` yang diketik
+  lebih dulu, lalu Enter di baris kosong selagi yang pertama berjalan, masih bisa
+  tampil "dijamin" di shell bersarang yang terakhir.
 - **Tempelan ke program yang tidak membaca masukan**, seperti `kubectl logs -f`
   atau `sleep`. Antrean terminal macOS menampung 1.022 byte; lebih dari itu
   seluruh app macet sampai programnya membaca atau berhenti. Di terminal kubectl,
@@ -569,6 +574,10 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
   Program yang meminta bracketed paste (prompt zsh, fish, dan bash 5.1, atau vim)
   tidak ditanya. Yang tidak tertangani: tombol yang ditahan lama, dan di bash
   lama, tempelan beberapa baris di prompt yang salah satu perintahnya lama.
+  Setelah "Tidak dijamin lagi", app tidak bisa melihat bahwa programnya selesai,
+  jadi pertanyaannya juga muncul di prompt bash lama, dan "Jangan tanya lagi"
+  berlaku sampai terminalnya ditutup (di shell dengan bracketed paste: sampai
+  prompt berikutnya).
   **Terminal lokal biasa punya batas yang sama, tanpa pertanyaan.**
 - **bash.** Trap DEBUG pengguna bersama fungsi bernama kubectl, k, oc, atau helm:
   tanpa jaminan. Baris `( … )` baru diperiksa di prompt berikutnya. Pada
