@@ -377,26 +377,31 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('programnya selesai selagi ditanya: tidak dijalankan prompt',
-      (tester) async {
-    await start(tester);
-    final p = await guaranteed(tester);
-    final t = item().shell!.terminal;
-    t.textInput('sleep 1\r');
-    final sent = p.input;
-    t.paste(lines(2000));
-    await pumpReal(tester, 20);
-    expect(ask, findsOneWidget);
-    p.prompt();
-    await pumpReal(tester, 5);
-    await tester.tap(send);
-    await pumpReal(tester, 20);
-    expect(p.input, sent);
-    expect(shows('tempelan tidak dikirim'), isTrue);
-    t.textInput('ls');
-    expect(p.input, '${sent}ls', reason: 'terminalnya tetap bisa dipakai');
-    await finish(tester);
-  });
+  for (final (what, report) in [
+    ('programnya selesai', (FakePty p) => p.prompt()),
+    ('jaminannya hilang', (FakePty p) => p.report('changed')),
+  ]) {
+    testWidgets('$what selagi ditanya: tempelannya tidak dijalankan prompt',
+        (tester) async {
+      await start(tester);
+      final p = await guaranteed(tester);
+      final t = item().shell!.terminal;
+      t.textInput('sleep 1\r');
+      final sent = p.input;
+      t.paste(lines(2000));
+      await pumpReal(tester, 20);
+      expect(ask, findsOneWidget);
+      report(p);
+      await pumpReal(tester, 5);
+      await tester.tap(send);
+      await pumpReal(tester, 20);
+      expect(p.input, sent);
+      expect(shows('tempelan tidak dikirim'), isTrue);
+      t.textInput('ls');
+      expect(p.input, '${sent}ls', reason: 'terminalnya tetap bisa dipakai');
+      await finish(tester);
+    });
+  }
 
   testWidgets('namespace yang dipilih di tab', (tester) async {
     await start(tester);

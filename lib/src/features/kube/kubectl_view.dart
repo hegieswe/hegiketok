@@ -85,8 +85,8 @@ class _KubectlViewState extends State<KubectlView> {
     if (!sent) {
       kubeToast(
         context,
-        'Program tadi sudah selesai, jadi tempelan tidak dikirim. Tempel lagi '
-        'bila memang untuk prompt ini.',
+        'Keadaan terminal ini berubah selagi ditanya, jadi tempelan tidak '
+        'dikirim. Tempel lagi bila masih diperlukan.',
         duration: const Duration(seconds: 5),
       );
     }
