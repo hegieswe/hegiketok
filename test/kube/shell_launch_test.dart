@@ -543,8 +543,15 @@ echo PALSU-"OK"
       osc('run');
       expect(input(enter), ShellState.running);
       expect(osc('oldprompt'), ShellState.unconfirmed, reason: enter);
-      expect(input('x'), ShellState.unconfirmed);
-      // Satu Enter di prompt yang sepi memulihkannya.
+      // Baris lain belum: perintah yang tidak dilaporkan bisa masih berjalan.
+      for (final line in ['(zsh)', 'x']) {
+        expect(input(line), ShellState.unconfirmed);
+        expect(input('\r'), ShellState.running);
+        expect(osc('oldprompt'), ShellState.unconfirmed, reason: line);
+      }
+      expect(input('(zsh)\r'), ShellState.running);
+      expect(osc('oldprompt'), ShellState.unconfirmed);
+      // Satu Enter di prompt kosong memulihkannya.
       expect(input('\r'), ShellState.running);
       expect(osc('oldprompt'), ShellState.guaranteed, reason: enter);
     }
@@ -559,6 +566,15 @@ echo PALSU-"OK"
       input('\r');
       expect(osc('oldprompt'), ShellState.guaranteed);
     }
+    // Baris yang mulai diketik sebelum prompt bukan baris kosong.
+    input('sleep 1\r');
+    input('(sleep 3)\r');
+    input('(zsh)');
+    expect(osc('oldprompt'), ShellState.unconfirmed);
+    input('\r');
+    expect(osc('oldprompt'), ShellState.unconfirmed);
+    input('\r');
+    expect(osc('oldprompt'), ShellState.guaranteed);
     osc('changed');
     expect(osc('oldprompt'), ShellState.changed);
   });
