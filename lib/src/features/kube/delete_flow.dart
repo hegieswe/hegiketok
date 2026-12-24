@@ -135,10 +135,7 @@ Future<void> _runDelete(
   bool checkFirst = false,
 }) async {
   if (runner.busy) {
-    kubeToast(
-      context,
-      kTabBusyMessage,
-    );
+    kubeToast(context, kTabBusyMessage);
     return;
   }
   if (deleteRefusal(object) case final refusal?) {
@@ -194,20 +191,41 @@ Future<void> _runDelete(
   }
 
   ready();
-  final spec = deleteSpec(
-    type,
-    object,
-    consequences: deleteConsequences(type, object, boundVolume: volume),
-  );
+  bool staleOf(ActionResult r) =>
+      r is ActionFailed && r.failure.kind == KubeFailureKind.conflict;
+  // Selesai tanpa catatan bermasalah atau peringatan, dan konflik: satu
+  // pemberitahuan dari sini sesudah dibaca ulang, bukan toast runner lalu
+  // toast ini (atau dialog lalu toast).
+  final spec =
+      deleteSpec(
+        type,
+        object,
+        consequences: deleteConsequences(type, object, boundVolume: volume),
+      ).shownBy(
+        (r) =>
+            staleOf(r) ||
+            (r is ActionDone &&
+                r.logProblem == null &&
+                r.result.warnings.isEmpty),
+      );
   final result = await runner.run(context, spec);
-  final stale =
-      result is ActionFailed && result.failure.kind == KubeFailureKind.conflict;
+  final stale = staleOf(result);
   if (result is! ActionDone && !stale) return;
   if (!context.mounted) return;
 
+  final what = '${type.kind} ${spec.name}';
+  // Bila tidak bisa dibaca ulang: tetap satu pemberitahuan.
+  final fallback = stale
+      ? '$what tidak dihapus: objeknya berubah di server sejak dilihat. '
+            'Lihat perubahannya, lalu ulangi bila masih perlu.'
+      : '$what sudah diminta dihapus.';
+
   // Baca ulang: GET saja, tanpa izin pengubah.
   final now = session.client;
-  if (now == null) return;
+  if (now == null) {
+    if (spec.selfShown?.call(result) ?? false) kubeToast(context, fallback);
+    return;
+  }
   Map<String, dynamic>? latest;
   var gone = false;
   try {
@@ -216,12 +234,16 @@ Future<void> _runDelete(
     );
   } catch (e) {
     gone = describeKubeError(e).kind == KubeFailureKind.notFound;
-    if (!gone) return;
+    if (!gone) {
+      if (context.mounted && (spec.selfShown?.call(result) ?? false)) {
+        kubeToast(context, fallback);
+      }
+      return;
+    }
   }
   if (!context.mounted) return;
   onRefreshed?.call(latest);
 
-  final what = '${type.kind} ${spec.name}';
   final sameObject = _meta(latest, 'uid') == _meta(object, 'uid');
   final String message;
   if (!stale) {
@@ -229,7 +251,7 @@ Future<void> _runDelete(
         ? '$what sudah dihapus.'
         : !sameObject
         ? '$what sudah dihapus; objek baru bernama sama sudah dibuat lagi.'
-        : switch (deletingOf(latest!)) {
+        : switch (latest == null ? null : deletingOf(latest)) {
             final d? => deletingText(type, d),
             null => '$what sudah diminta dihapus.',
           };

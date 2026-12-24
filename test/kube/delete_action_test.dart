@@ -489,6 +489,8 @@ void main() {
         },
       });
       await waitFor(tester, find.textContaining('sudah dihapus'), 'toast');
+      // Toast "selesai" runner tidak muncul lebih dulu.
+      expect(find.textContaining(': selesai.'), findsNothing);
       expect(refreshed, [null]);
       await stop(tester);
     });
@@ -537,12 +539,11 @@ void main() {
       await tester.tap(find.byKey(deleteKey));
       await waitFor(tester, find.byKey(dialog), 'dialog');
       await tester.tap(find.byKey(confirm));
-      await waitFor(tester, find.byKey(const Key('kube.action.result')),
-          'dialog hasil');
+      // Satu pemberitahuan sesudah dibaca ulang, tanpa dialog hasil dulu.
+      await waitFor(tester, find.textContaining('tidak dihapus'), 'toast');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
       expect(find.textContaining('diganti'), findsWidgets);
       expect(real(), isEmpty);
-      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
-      await waitFor(tester, find.textContaining('tidak dihapus'), 'toast');
       expect(api.object(_pods, 'shop', 'api-0')!['metadata']['uid'],
           fresh['metadata']['uid']);
       expect(refreshed.single!['metadata']['uid'], fresh['metadata']['uid']);
