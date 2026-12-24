@@ -103,8 +103,15 @@ Ada juga custom resource `Backup` (`lab.hegiketok.dev`).
 
 ```bash
 ./testlab/lab.sh k8s-wait
-flutter test test/kube/lab_*_test.dart
+flutter test test/kube/lab_*_test.dart --exclude-tags lab-aksi
+flutter test test/kube/lab_actions_test.dart
 ```
+
+`lab_actions_test.dart` (tag `lab-aksi`) dijalankan sendiri, sesudah yang lain.
+`flutter test` menjalankan beberapa berkas bersamaan, dan tes aksi men-cordon
+node uji: tes "kesehatan" di `lab_integration_test.dart` menghitung node yang
+di-cordon sebagai masalah, dan pod uji yang dihapus tes lain bisa terbaca
+sebagai pod yang dievakuasi.
 
 | Berkas di `test/kube/` | Yang diuji |
 | --- | --- |
@@ -112,7 +119,7 @@ flutter test test/kube/lab_*_test.dart
 | `lab_ui_integration_test.dart` | Tab cluster: ringkasan, tabel, detail, akun terbatas |
 | `lab_interactive_test.dart` | Log, shell, port-forward, dan terminal kubectl (zsh dan kubectl sungguhan), langsung dan lewat bastion; tombol yang nonaktif untuk akun terbatas |
 | `lab_kubectl_fallback_test.dart` | Shell dan port-forward lewat kubectl sungguhan. Server yang menolak WebSocket ditirukan di sisi app |
-| `lab_actions_test.dart` | Aksi tahap 3 lewat jalur yang sama dengan tombolnya (izin, catatan aksi, dry-run, permintaan nyata): edit YAML termasuk Secret, restart, scale, rollback, hapus, cordon dan drain, CronJob, dan container debug. Langsung dan lewat bastion; akun terbatas ditolak; catatan aksi tidak memuat nilai Secret. Lihat [Tes aksi](#tes-aksi-tahap-3) |
+| `lab_actions_test.dart` | Aksi tahap 3 lewat jalur yang sama dengan tombolnya (izin, catatan aksi, dry-run, permintaan nyata): edit YAML termasuk Secret, restart, scale, rollback, hapus, cordon dan drain, CronJob, container debug, dan terakhir hapus namespace uji itu sendiri. Langsung dan lewat bastion; akun terbatas ditolak; catatan aksi tidak memuat nilai Secret. Jalankan sendiri. Lihat [Tes aksi](#tes-aksi-tahap-3) |
 
 Satu berkas saja, atau satu kelompok tes:
 
@@ -151,7 +158,8 @@ hanya berjalan di macOS dan butuh `clang` (Xcode Command Line Tools).
 flutter test test/kube/lab_actions_test.dart
 ```
 
-Jalankan seluruh berkas sekaligus. Tes "catatan aksi" memeriksa catatan dari
+Jalankan sendiri, tidak bersamaan dengan berkas lab lain (lihat [Tes
+otomatis](#tes-otomatis)), dan seluruh berkas sekaligus. Tes "catatan aksi" memeriksa catatan dari
 semua tes aksi, jadi bila hanya sebagian yang dipilih (`--name`,
 `--plain-name`) tes itu dilewati dengan alasannya. Grup "lewat bastion" butuh
 `./testlab/lab.sh up`. Satu tes boleh berjalan sampai 8 menit, karena restart,
@@ -159,12 +167,16 @@ rollback, dan drain menunggu objeknya tenang.
 
 Tes ini **mengubah lab**, tetapi hanya:
 
-- namespace `hegi-uji-aksi`: dibuat di awal (sisa tes lama dihapus dulu) dan
-  dihapus di akhir sampai benar-benar hilang, juga bila tesnya gagal;
+- namespace `hegi-uji-aksi`: dibuat di awal (sisa tes lama dihapus dulu,
+  hanya bila berlabel `hegiketok-test=aksi`) dan dihapus di akhir sampai
+  benar-benar hilang, juga bila tesnya gagal. Tes terakhir menghapusnya lewat
+  app untuk memeriksa bahwa dry-run DELETE namespace tidak memulai
+  penghapusan;
 - node `k3d-hegilab-agent-1`: di-cordon dan di-drain sebentar, lalu selalu
   di-uncordon lagi, juga bila tesnya gagal. Drain hanya mengevakuasi pod di
-  `hegi-uji-aksi`; pod namespace lain di node itu tidak disentuh, dan itu
-  diperiksa.
+  `hegi-uji-aksi`; pod namespace lain di node itu tidak disentuh. Itu
+  diperiksa dari catatan aksi (semua eviction untuk pod di rencana) dan dari
+  pod namespace lain yang masih ada (tidak sedang dihapus).
 
 Catatan aksinya ditulis ke folder sementara, bukan ke catatan app. Setiap
 dry-run diperiksa: tidak boleh meninggalkan jejak di server.

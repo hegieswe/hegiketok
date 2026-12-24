@@ -277,12 +277,12 @@ editor and `Ctrl+D` the delete dialog for the selected row.
 | --- | --- | --- |
 | *Edit* (YAML) | any object you may `patch` | change |
 | *Restart* (rollout restart) | Deployment, StatefulSet, DaemonSet | change |
-| *Scale* | Deployment, StatefulSet, ReplicaSet | change; to 0 is destructive |
+| *Scale* | Deployment, StatefulSet, ReplicaSet, OpenShift DeploymentConfig | change; to 0 is destructive |
 | *Rollback* to an earlier revision | Deployment | destructive |
 | *Hapus* (delete) | any object you may `delete` | destructive |
 | *Cordon* / *Uncordon* | Node | change |
 | *Drain* | Node | destructive |
-| *Suspend* / *Lanjutkan* (resume), *Jalankan sekarang* (run now) | CronJob | change |
+| *Suspend* / *Resume*, *Jalankan sekarang* (run now) | CronJob | change |
 | *Debug* (ephemeral debug container) | Pod | change |
 
 Every action goes the same way:
@@ -294,10 +294,12 @@ Every action goes the same way:
 3. The action is written to the action log. If the log cannot be written, the
    action does not run.
 4. The change is sent as a server dry run. Validation errors, webhook
-   rejections, and server warnings are shown in full; nothing has changed yet.
+   rejections, and server warnings are shown in full (for a drain, also the
+   warnings for each pod's eviction); nothing has changed yet.
 5. A second dialog shows the dry-run result, and you apply it from there. The
    real change is only sent if the access level and the global read-only
    switch still allow it and the tab still points at the same server.
+   Warnings that come back with the real change are shown in a dialog.
 
 | Level | Change | Destructive (delete, drain, scale to 0, rollback) |
 | --- | --- | --- |
@@ -306,20 +308,25 @@ Every action goes the same way:
 | Production (*Produksi*) | type the object's name | type the object's name |
 
 In Production you type the name of the object itself (for example the pod,
-Deployment, node, or namespace), exactly, with matching case. Pasting is allowed;
-the field is never filled in for you. The dialog also shows the cluster,
-namespace, kind, and name. `Esc` always cancels.
+Deployment, node, or namespace), exactly, with matching case. The one exception
+is *Jalankan sekarang*: the new Job gets a random suffix, so you type the
+CronJob's name instead (the field says *Ketik nama CronJob*). Pasting is
+allowed; the field is never filled in for you. The dialog also shows the
+cluster, namespace, kind, and name. `Esc` always cancels.
 
 **Every change refers to the object you saw.** Edits, scale, rollback, and
 delete send the object's `resourceVersion` (delete also its `uid`). If the
 object changed on the server in the meantime, even only its status, the server
 refuses and nothing is changed; reload and try again. Restart, cordon,
-suspend, and debug containers only check that it is still the same object (its
-`uid`), so a running rollout does not get in their way.
+suspend, debug containers, and the evictions of a drain only check that it is
+still the same object (its `uid`), so a running rollout does not get in their
+way. *Jalankan sekarang* reads the CronJob again just before it creates the
+Job, and refuses if the CronJob was replaced or its spec changed.
 
 **Nothing is sent twice.** If the connection drops after a change was sent, or
-the server or a proxy answers with an error that leaves this open (500, 502,
-504, or 503 without a retry hint), HegiKetok does not retry. It says the
+the server or a proxy answers with an error that leaves this open (any 5xx,
+including 520 or 524 from a proxy, except 501, 505, and a 503 with a retry
+hint), HegiKetok does not retry. It says the
 result is *tidak bisa dipastikan* (cannot be confirmed), reads the object
 again, and logs the action as uncertain. Check before you try again.
 
@@ -328,9 +335,12 @@ again, and logs the action as uncertain. Check before you try again.
   saving. Only what you changed is sent, as a merge patch, so hidden parts are
   never overwritten. Secret values stay masked; a masked value you leave alone
   keeps its old value. New and changed values are masked in the diff and the
-  log too. Objects over 1 MB cannot be edited here.
+  log too. An unquoted number with a leading zero, such as `0400`, is
+  refused, because kubectl reads it as octal; write the decimal number or
+  quote it. Objects over 1 MB cannot be edited here.
 - **Scale** warns when an HPA controls the workload; the HPA will change the
-  number again.
+  number again. At 0 replicas the HPA stops working, and the workload stays
+  at 0 until you scale it by hand.
 - **Delete** removes one object, in the background like `kubectl delete`.
   There is no force delete and no bulk delete. An object waiting for a
   finalizer is shown as *sedang dihapus* (being deleted).
@@ -338,9 +348,10 @@ again, and logs the action as uncertain. Check before you try again.
   and static pods). Pods without a controller and pods with `emptyDir` data
   need a tick first. One confirmation covers the node and the pods in that
   plan. A pod held by a PodDisruptionBudget is tried again every 5 seconds;
-  the drain stops after 10 minutes with a list of what is left. Cancelling
-  leaves the node cordoned.
-- **CronJob**: the tooltip of *Suspend* / *Lanjutkan* shows the next run.
+  the drain stops after 10 minutes with a list of what is left. Pods that
+  land on the node after the plan was made are not evicted; the drain lists
+  them at the end. Cancelling leaves the node cordoned.
+- **CronJob**: the tooltip of *Suspend* / *Resume* shows the next run.
   *Jalankan sekarang* creates a Job `<cronjob>-manual-…` from the CronJob's
   template, like `kubectl create job --from=cronjob/…`.
 - **Debug container**: offered when an image has no shell, and as a button on
@@ -353,8 +364,9 @@ again, and logs the action as uncertain. Check before you try again.
 
 The dry run and the real change are logged as separate entries, each with
 time, cluster (kubeconfig file and context
-name), server address, namespace, kind, name, verb, and the result (succeeded,
-failed, uncertain, or cancelled). The log never contains request bodies, YAML,
+name), server address, namespace, kind, name, verb, the result (succeeded,
+failed, uncertain, or cancelled), and a short description without values (for
+example which keys changed, replica counts, or the debug image). The log never contains request bodies, YAML,
 Secret values, tokens, or the server's error messages, which can echo what was
 sent; only an error category is kept.
 
@@ -381,8 +393,13 @@ shell or a kubectl terminal are not logged.
   force delete and no bulk delete. Because edits, scale, rollback, and delete
   refer to the object you saw, a very busy object (a pod that keeps
   restarting, a Deployment in the middle of a rollout) can be refused until it
-  is quiet for a moment. Rollback is also offered for a paused Deployment; the
-  new template only rolls out after you resume it.
+  is quiet for a moment. Rollback is not offered for a paused Deployment.
+- **Drain** treats a pod whose controller was deleted as managed and evicts
+  it without a tick (kubectl refuses it without `--force`); the plan says that
+  controllers are not checked.
+- **Quitting the app** while an action or a drain is running asks first. If
+  you quit anyway, the log shows the result as unknown, and a node that was
+  being drained stays cordoned.
 - **Debug containers** cannot be removed from a pod. A debug shell closed
   without `exit` keeps running, but cannot be reopened from HegiKetok
   (`kubectl attach` still can); each *Debug* adds a new container. They need
@@ -488,16 +505,21 @@ a small local cluster. It needs Docker, [k3d](https://k3d.io), and `kubectl`:
 ./testlab/lab.sh up          # SSH lab; provides the bastion
 ./testlab/lab.sh k8s-up      # create the cluster and its sample data
 ./testlab/lab.sh k8s-wait    # wait until the sample data is ready (a few minutes)
-flutter test test/kube/lab_*_test.dart
+flutter test test/kube/lab_*_test.dart --exclude-tags lab-aksi
+flutter test test/kube/lab_actions_test.dart   # on its own, afterwards
 ./testlab/lab.sh k8s-down    # remove the cluster
 ```
 
 Run `k8s-wait` first: while the lab is still starting, these tests fail. They
 only accept the lab's own kubeconfig in `testlab/kube/` and refuse any server
 that is not the local lab, so they never touch your other clusters.
-`lab_actions_test.dart` changes the lab: it creates and deletes the namespace
-`hegi-uji-aksi`, and briefly cordons and drains the node
-`k3d-hegilab-agent-1`, which it always uncordons again. To try the lab in the
+`lab_actions_test.dart` (tag `lab-aksi`) changes the lab: it creates and
+deletes the namespace `hegi-uji-aksi`, and briefly cordons and drains the node
+`k3d-hegilab-agent-1`, which it always uncordons again. Run it on its own:
+`flutter test` runs several files at once, and a cordoned node makes the
+health check in `lab_integration_test.dart` fail. While the lab is running, a
+plain `flutter test` also runs the lab tests; add `--exclude-tags lab-aksi`
+and run `lab_actions_test.dart` separately. To try the lab in the
 app, add `testlab/kube/config` as an extra kubeconfig file. See
 [testlab/README.md](testlab/README.md) (in Indonesian) for details.
 
