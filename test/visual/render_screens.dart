@@ -14,7 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show ServerSocket, Socket;
+import 'dart:io' show Directory, ServerSocket, Socket;
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
@@ -25,6 +25,7 @@ import 'package:nexus_term/src/features/server_info/server_info_view.dart';
 import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
+import 'package:nexus_term/src/kube/action_log.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
@@ -48,6 +49,7 @@ import '../support/fake_kubectl_terminal.dart';
 import '../support/fake_pod_logs.dart';
 import '../support/kube_view_fixtures.dart';
 import '../support/silent_ssh.dart';
+import '../support/temp_dir.dart';
 import '../support/visual.dart';
 
 /// Pasang app untuk dipotret: font asli, bayangan asli, kerapatan 2x.
@@ -339,6 +341,81 @@ void main() {
     );
     await tester.pumpAndSettle();
     await shoot(tester, 'settings-shortcuts-$theme');
+  });
+
+  scene('catatan aksi', (tester, theme) async {
+    late Directory dir;
+    late ActionLog log;
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('hegi-visual-actionlog-');
+      log = ActionLog('${dir.path}/kube-actions.jsonl');
+      var minute = 0;
+      Future<String> begin(String ctx, String file, String? ns, String kind,
+              String name, String verb, {bool dryRun = false}) =>
+          log.begin(ActionRecord(
+            time: DateTime(2026, 12, 24, 9, minute += 3, 12),
+            contextName: ctx,
+            contextFile: file,
+            server: ctx == 'acme-prod'
+                ? 'https://api.acme.example.com'
+                : 'https://10.20.0.5:6443',
+            namespace: ns,
+            kind: kind,
+            name: name,
+            verb: verb,
+            dryRun: dryRun,
+          ));
+      const dev = '/Users/demo/.kube/config';
+      const prod = '/Users/demo/kube/acme-prod.yaml';
+      await begin('dev-cluster', dev, null, 'Node', 'k3d-hegilab-agent-1', 'cordon');
+      var id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete', dryRun: true);
+      await log.finish(id, ActionOutcome.succeeded);
+      id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete');
+      await log.finish(id, ActionOutcome.succeeded);
+      id = await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'scale', dryRun: true);
+      await log.finish(id, ActionOutcome.failed,
+          detail: 'admission webhook "policy.acme.example.com" menolak: '
+              'replicas di namespace payments minimal 3.');
+      id = await begin('acme-prod', prod, 'payments',
+          'Deployment', 'checkout-service-with-a-really-long-generated-name-v2', 'patch');
+      await log.finish(id, ActionOutcome.uncertain,
+          detail: 'Sambungan putus setelah permintaan terkirim; objek dibaca ulang.');
+      id = await begin('dev-cluster', dev, 'team-a', 'CronJob', 'nightly-report', 'patch');
+      await log.finish(id, ActionOutcome.cancelled);
+      await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'restart');
+    });
+    addTearDown(() => deleteTemp(dir, quiet: true));
+    await pumpApp(tester, theme: theme, height: 760, overrides: [
+      actionLogProvider.overrideWith((ref) async => log),
+    ]);
+    await pressChord(tester, LogicalKeyboardKey.comma);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const Key('settings.actionLog'));
+    await tester.scrollUntilVisible(entry, 200,
+        scrollable: find
+            .descendant(of: find.byType(Drawer), matching: find.byType(Scrollable))
+            .first);
+    await tester.pumpAndSettle();
+    await shoot(tester, 'action-log-entry-$theme');
+    await tester.tap(entry);
+    for (var i = 0; i < 100 && find.text('berhasil').evaluate().isEmpty; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    await shoot(tester, 'action-log-$theme');
+    await tester.tap(find.byKey(const Key('actionLog.cluster')));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'action-log-clusters-$theme');
+    await tester.tap(find.text('acme-prod').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('actionLog.outcome.failed')));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'action-log-filtered-$theme');
+    await tester.tap(find.byKey(const Key('actionLog.outcome.succeeded')));
+    await tester.pumpAndSettle();
+    await shoot(tester, 'action-log-nomatch-$theme');
   });
 
   scene('command palette', (tester, theme) async {

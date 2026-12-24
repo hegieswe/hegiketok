@@ -2,8 +2,10 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../features/settings/settings_providers.dart';
+import 'action_log.dart';
 import 'cluster_settings.dart';
 import 'kube_errors.dart';
 import 'kubeconfig.dart';
@@ -200,3 +202,19 @@ final kubeconfigFilePickerProvider = Provider<Future<String?> Function()>(
     return file?.path;
   },
 );
+
+/// Catatan aksi lokal di folder data app. Satu instans selama app berjalan,
+/// jadi semua tulis lewat satu antrean. Gagal menemukan foldernya dilaporkan
+/// sebagai [ActionLogUnavailable]: aksi tanpa catatan tidak dijalankan.
+final actionLogProvider = FutureProvider<ActionLog>((ref) async {
+  final Directory dir;
+  try {
+    dir = await getApplicationSupportDirectory();
+  } catch (e) {
+    throw ActionLogUnavailable(
+      'Catatan aksi tidak bisa dibuka: folder data app tidak ditemukan ($e), '
+      'jadi aksinya tidak dijalankan. Mulai ulang app lalu coba lagi.',
+    );
+  }
+  return ActionLog('${dir.path}/$kActionLogFileName');
+});

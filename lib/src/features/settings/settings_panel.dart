@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../kube/kube_providers.dart';
 import '../../theme/app_theme.dart';
+import '../kube/action_log_view.dart' show showActionLogDialog;
 import '../kube/cluster_settings_dialog.dart' show showKubeconfigFilesDialog;
 import '../ssh/known_hosts_dialog.dart';
 import '../updates/update_checker.dart';
@@ -153,6 +154,14 @@ class SettingsPanel extends ConsumerWidget {
                   ),
                   const SizedBox(height: 8),
                   const _KubeconfigFilesTile(),
+                  const SizedBox(height: 8),
+                  _SettingsTile(
+                    key: const Key('settings.actionLog'),
+                    icon: Icons.history_rounded,
+                    title: 'Catatan aksi',
+                    subtitle: 'Riwayat aksi pengubah dan hasilnya',
+                    onTap: () => showActionLogDialog(context),
+                  ),
                   const SizedBox(height: 24),
                   _sectionLabel('KEAMANAN'),
                   const SizedBox(height: 10),
