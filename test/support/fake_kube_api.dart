@@ -952,6 +952,18 @@ class FakeKubeApi {
   /// `Retry-After` pada 429 untuk satu pod), juga untuk [replyTo].
   Map<String, String> Function(FakeMutation m)? headersFor;
 
+  /// DELETE dan eviction Pod tidak langsung menghapus: pod-nya diberi
+  /// `deletionTimestamp` dan `deletionGracePeriodSeconds` (dari
+  /// `terminationGracePeriodSeconds`, bawaan 30) seperti di cluster
+  /// sungguhan, dan baru hilang lewat [finishDeletion].
+  bool gracefulPods = false;
+
+  /// Selesaikan penghapusan pod [namespace]/[name] yang sedang berhenti.
+  void finishDeletion(String namespace, String name) {
+    final o = object(pods, namespace, name);
+    if (o != null) emit(pods, o, event: 'DELETED');
+  }
+
   /// Permintaan pengubah berikutnya: body dibaca habis, lalu koneksi diputus
   /// tanpa jawaban, seperti API server atau proxy yang mati setelah
   /// menerima permintaan. Tidak diterapkan. Sekali pakai.
@@ -1168,6 +1180,31 @@ class FakeKubeApi {
           return _json(res, _withKind(p.type, _objects[p.type]![key]!));
         }
         return _json(res, _withKind(p.type, marked));
+      }
+      // Pod dengan masa tenggang (seperti API server sungguhan): tetap ada
+      // dengan deletionTimestamp sampai [finishDeletion].
+      if (gracefulPods && p.type.plural == 'pods' && p.type.group.isEmpty) {
+        final marked = jsonDecode(jsonEncode(current)) as Map<String, dynamic>;
+        final m = marked['metadata'] as Map;
+        final grace =
+            (current['spec'] as Map?)?['terminationGracePeriodSeconds'] ?? 30;
+        m['deletionTimestamp'] ??=
+            '${DateTime.now().toUtc().toIso8601String().split('.').first}Z';
+        m['deletionGracePeriodSeconds'] ??= grace;
+        if (!dry && meta['deletionTimestamp'] == null) {
+          emit(p.type, marked, event: 'MODIFIED');
+          marked
+            ..clear()
+            ..addAll(_objects[p.type]![key]!);
+        }
+        return req.method == 'DELETE'
+            ? _json(res, _withKind(p.type, marked))
+            : _json(res, status: 201, {
+                'kind': 'Status',
+                'apiVersion': 'v1',
+                'metadata': <String, dynamic>{},
+                'status': 'Success',
+              });
       }
       if (!dry) emit(p.type, current, event: 'DELETED');
       return req.method == 'DELETE'

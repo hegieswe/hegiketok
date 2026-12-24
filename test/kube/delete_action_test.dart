@@ -610,6 +610,32 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('pod dengan masa tenggang: "sedang dihapus, menunggu '
+        'container-nya berhenti", lalu hilang', (tester) async {
+      await start(tester);
+      api.gracefulPods = true;
+      await pumpDetail(tester, _pods, api.object(_pods, 'shop', 'api-0')!);
+      await tester.tap(find.byKey(deleteKey));
+      await confirmBoth(tester);
+      await waitFor(
+        tester,
+        find.textContaining('menunggu container-nya berhenti'),
+        'toast',
+      );
+      final after = api.object(_pods, 'shop', 'api-0')!;
+      expect(after['metadata']['deletionTimestamp'], isNotNull);
+      expect(after['metadata']['deletionGracePeriodSeconds'], 30);
+      // Dry-run tidak menandai apa-apa: hanya yang nyata.
+      expect(dry(), hasLength(1));
+      await pumpDetail(tester, _pods, after);
+      expect(find.byKey(const Key('kube.detail.deleting')), findsOneWidget);
+      expect(find.textContaining('masa tenggang 30 detik'), findsWidgets);
+      expect(tipOf(tester, deleteKey), contains('sedang dihapus'));
+      api.finishDeletion('shop', 'api-0');
+      expect(api.object(_pods, 'shop', 'api-0'), isNull);
+      await stop(tester);
+    });
+
     testWidgets('Namespace di Produksi: isi ikut terhapus, yang diketik '
         'nama namespace', (tester) async {
       await start(
