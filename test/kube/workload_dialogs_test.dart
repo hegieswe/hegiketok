@@ -350,6 +350,33 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('RBAC menolak semuanya: tiap tombol aksi Deployment '
+        'terlihat, nonaktif, dan menyebut izin yang kurang', (tester) async {
+      await start(tester);
+      api.accessPolicy = (_) => false;
+      await pumpDetail(
+        tester,
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!,
+      );
+      const keys = [
+        Key('kube.workload.restart'),
+        Key('kube.workload.scale'),
+        Key('kube.workload.rollback'),
+        Key('kube.delete'),
+      ];
+      await pumpUntil(
+        tester,
+        () => keys.every((k) => tipOf(tester, k).contains('Butuh izin')),
+        reason: 'alasan RBAC di semua tombol',
+      );
+      for (final k in keys) {
+        expect(tipOf(tester, k), contains('namespace shop'), reason: '$k');
+      }
+      expect(api.mutations, isEmpty);
+      await stop(tester);
+    });
+
     testWidgets('tanpa izin patch deployments/scale: Scale menyebutnya', (
       tester,
     ) async {

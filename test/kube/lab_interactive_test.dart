@@ -137,7 +137,11 @@ class _Rig {
   final shells = <ExecSession>[];
 
   Future<AccessGrant> grant(KubeAction a, String target) async =>
-      (await access.request(a, target: target, confirm: (_) async => const Clicked()))!;
+      (await access.request(
+        a,
+        target: target,
+        confirm: (_) async => const Clicked(),
+      ))!;
 
   Future<ExecSession> shell(String pod) async {
     final o = await _read(

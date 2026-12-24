@@ -346,81 +346,81 @@ void main() {
   });
 
   for (final (size, w, h) in [('', 1280.0, 760.0), (' 800x520', 800.0, 520.0)]) {
-  scene('catatan aksi$size', (tester, theme) async {
-    final tag = size.isEmpty ? '' : '-min';
-    late Directory dir;
-    late ActionLog log;
-    await tester.runAsync(() async {
-      dir = await Directory.systemTemp.createTemp('hegi-visual-actionlog-');
-      log = ActionLog('${dir.path}/kube-actions.jsonl');
-      var minute = 0;
-      Future<String> begin(String ctx, String file, String? ns, String kind,
-              String name, String verb, {bool dryRun = false}) =>
-          log.begin(ActionRecord(
-            time: DateTime(2026, 12, 24, 9, minute += 3, 12),
-            contextName: ctx,
-            contextFile: file,
-            server: ctx == 'acme-prod'
-                ? 'https://api.acme.example.com'
-                : 'https://10.20.0.5:6443',
-            namespace: ns,
-            kind: kind,
-            name: name,
-            verb: verb,
-            dryRun: dryRun,
-          ));
-      const dev = '/Users/demo/.kube/config';
-      const prod = '/Users/demo/kube/acme-prod.yaml';
-      await begin('dev-cluster', dev, null, 'Node', 'k3d-hegilab-agent-1', 'cordon');
-      var id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete', dryRun: true);
-      await log.finish(id, ActionOutcome.succeeded);
-      id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete');
-      await log.finish(id, ActionOutcome.succeeded);
-      id = await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'scale', dryRun: true);
-      await log.finish(id, ActionOutcome.failed,
-          detail: 'admission webhook "policy.acme.example.com" menolak: '
-              'replicas di namespace payments minimal 3.');
-      id = await begin('acme-prod', prod, 'payments',
-          'Deployment', 'checkout-service-with-a-really-long-generated-name-v2', 'patch');
-      await log.finish(id, ActionOutcome.uncertain,
-          detail: 'Sambungan putus setelah permintaan terkirim; objek dibaca ulang.');
-      id = await begin('dev-cluster', dev, 'team-a', 'CronJob', 'nightly-report', 'patch');
-      await log.finish(id, ActionOutcome.cancelled);
-      await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'restart');
+    scene('catatan aksi$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-actionlog-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+        var minute = 0;
+        Future<String> begin(String ctx, String file, String? ns, String kind,
+                String name, String verb, {bool dryRun = false}) =>
+            log.begin(ActionRecord(
+              time: DateTime(2026, 12, 24, 9, minute += 3, 12),
+              contextName: ctx,
+              contextFile: file,
+              server: ctx == 'acme-prod'
+                  ? 'https://api.acme.example.com'
+                  : 'https://10.20.0.5:6443',
+              namespace: ns,
+              kind: kind,
+              name: name,
+              verb: verb,
+              dryRun: dryRun,
+            ));
+        const dev = '/Users/demo/.kube/config';
+        const prod = '/Users/demo/kube/acme-prod.yaml';
+        await begin('dev-cluster', dev, null, 'Node', 'k3d-hegilab-agent-1', 'cordon');
+        var id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete', dryRun: true);
+        await log.finish(id, ActionOutcome.succeeded);
+        id = await begin('dev-cluster', dev, 'team-a', 'Pod', 'api-7f9c-x2', 'delete');
+        await log.finish(id, ActionOutcome.succeeded);
+        id = await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'scale', dryRun: true);
+        await log.finish(id, ActionOutcome.failed,
+            detail: 'admission webhook "policy.acme.example.com" menolak: '
+                'replicas di namespace payments minimal 3.');
+        id = await begin('acme-prod', prod, 'payments',
+            'Deployment', 'checkout-service-with-a-really-long-generated-name-v2', 'patch');
+        await log.finish(id, ActionOutcome.uncertain,
+            detail: 'Sambungan putus setelah permintaan terkirim; objek dibaca ulang.');
+        id = await begin('dev-cluster', dev, 'team-a', 'CronJob', 'nightly-report', 'patch');
+        await log.finish(id, ActionOutcome.cancelled);
+        await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'restart');
+      });
+      addTearDown(() => deleteTemp(dir, quiet: true));
+      await pumpApp(tester, theme: theme, width: w, height: h, overrides: [
+        actionLogProvider.overrideWith((ref) async => log),
+      ]);
+      await pressChord(tester, LogicalKeyboardKey.comma);
+      await tester.pumpAndSettle();
+      final entry = find.byKey(const Key('settings.actionLog'));
+      await tester.scrollUntilVisible(entry, 200,
+          scrollable: find
+              .descendant(of: find.byType(Drawer), matching: find.byType(Scrollable))
+              .first);
+      await tester.pumpAndSettle();
+      await shoot(tester, 'action-log-entry$tag-$theme');
+      await tester.tap(entry);
+      for (var i = 0; i < 100 && find.text('berhasil').evaluate().isEmpty; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      await shoot(tester, 'action-log$tag-$theme');
+      await tester.tap(find.byKey(const Key('actionLog.cluster')));
+      await tester.pumpAndSettle();
+      await shoot(tester, 'action-log-clusters$tag-$theme');
+      await tester.tap(find.text('acme-prod').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('actionLog.outcome.failed')));
+      await tester.pumpAndSettle();
+      await shoot(tester, 'action-log-filtered$tag-$theme');
+      await tester.tap(find.byKey(const Key('actionLog.outcome.succeeded')));
+      await tester.pumpAndSettle();
+      await shoot(tester, 'action-log-nomatch$tag-$theme');
     });
-    addTearDown(() => deleteTemp(dir, quiet: true));
-    await pumpApp(tester, theme: theme, width: w, height: h, overrides: [
-      actionLogProvider.overrideWith((ref) async => log),
-    ]);
-    await pressChord(tester, LogicalKeyboardKey.comma);
-    await tester.pumpAndSettle();
-    final entry = find.byKey(const Key('settings.actionLog'));
-    await tester.scrollUntilVisible(entry, 200,
-        scrollable: find
-            .descendant(of: find.byType(Drawer), matching: find.byType(Scrollable))
-            .first);
-    await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-entry$tag-$theme');
-    await tester.tap(entry);
-    for (var i = 0; i < 100 && find.text('berhasil').evaluate().isEmpty; i++) {
-      await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)));
-      await tester.pump();
-    }
-    await tester.pumpAndSettle();
-    await shoot(tester, 'action-log$tag-$theme');
-    await tester.tap(find.byKey(const Key('actionLog.cluster')));
-    await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-clusters$tag-$theme');
-    await tester.tap(find.text('acme-prod').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('actionLog.outcome.failed')));
-    await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-filtered$tag-$theme');
-    await tester.tap(find.byKey(const Key('actionLog.outcome.succeeded')));
-    await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-nomatch$tag-$theme');
-  });
   }
 
   scene('command palette', (tester, theme) async {

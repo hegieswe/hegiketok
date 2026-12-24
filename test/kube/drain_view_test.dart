@@ -325,6 +325,23 @@ void main() {
     });
   });
 
+  testWidgets('RBAC menolak semuanya: Cordon dan Drain terlihat, nonaktif, '
+      'dan menyebut izin yang kurang', (tester) async {
+    await start(tester);
+    api.accessPolicy = (_) => false;
+    await pumpDetail(tester);
+    await pumpUntil(
+      tester,
+      () =>
+          tipOf(tester, cordonKey).contains('Butuh izin') &&
+          tipOf(tester, drainKey).contains('Butuh izin'),
+      reason: 'alasan RBAC',
+    );
+    expect(tipOf(tester, cordonKey), contains('nodes'));
+    expect(api.mutations, isEmpty);
+    await stop(tester);
+  });
+
   group('drain', () {
     testWidgets('rencana: DaemonSet dilewati, pod tanpa pengendali dan '
         'emptyDir memblokir sampai dicentang', (tester) async {
