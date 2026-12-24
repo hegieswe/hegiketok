@@ -129,7 +129,12 @@ class ActionLog {
       'outcome': ActionOutcome.started.name,
       if (r.detail != null) 'detail': _cap(r.detail!),
     };
-    await _append(line, failure: 'Catatan aksi tidak bisa ditulis');
+    await _append(
+      line,
+      failure: (where) =>
+          'Catatan aksi tidak bisa ditulis ke $where, jadi aksinya tidak '
+          'dijalankan. Periksa ruang disk dan izin folder itu, lalu coba lagi.',
+    );
     _running.add(id);
     _changes.add(null);
     return id;
@@ -145,7 +150,15 @@ class ActionLog {
       if (detail != null) 'detail': _cap(detail),
     };
     try {
-      await _append(line, failure: 'Hasil aksi tidak bisa dicatat');
+      // Dipanggil SETELAH aksinya dikirim: pesannya tidak boleh menyiratkan
+      // aksinya batal, agar pengguna tidak mengulangnya.
+      await _append(
+        line,
+        failure: (where) =>
+            'Aksinya sudah dijalankan, tetapi hasilnya tidak bisa dicatat ke '
+            '$where. Periksa keadaan objeknya di cluster sebelum mencoba '
+            'lagi, lalu periksa ruang disk dan izin folder itu.',
+      );
     } finally {
       _running.remove(id);
       _changes.add(null);
@@ -198,7 +211,11 @@ class ActionLog {
     return '$t-$n-$rnd';
   }
 
-  Future<void> _append(Map<String, Object?> line, {required String failure}) {
+  /// [failure] menyusun pesan galat dari "path (sebab)".
+  Future<void> _append(
+    Map<String, Object?> line, {
+    required String Function(String where) failure,
+  }) {
     final text = '${jsonEncode(line)}\n';
     final done = _queue.then((_) => _write(text, failure));
     // Antrean jalan terus walau satu tulis gagal.
@@ -206,7 +223,10 @@ class ActionLog {
     return done;
   }
 
-  Future<void> _write(String text, String failure) async {
+  Future<void> _write(
+    String text,
+    String Function(String where) failure,
+  ) async {
     try {
       final file = File(path);
       var size = await file.exists() ? await file.length() : -1;
@@ -236,10 +256,7 @@ class ActionLog {
       _ready = true;
     } on Object catch (e) {
       _ready = false;
-      throw ActionLogUnavailable(
-        '$failure ke $path (${_reason(e)}), jadi aksinya tidak dijalankan. '
-        'Periksa ruang disk dan izin folder itu, lalu coba lagi.',
-      );
+      throw ActionLogUnavailable(failure('$path (${_reason(e)})'));
     }
   }
 

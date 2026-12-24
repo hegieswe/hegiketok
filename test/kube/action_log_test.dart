@@ -150,6 +150,30 @@ void main() {
     },
   );
 
+  test('pesan gagal begin menyebut aksi tidak dijalankan; pesan gagal finish '
+      'tidak, karena aksinya sudah dikirim', () async {
+    File('${dir.path}/bukan-folder').writeAsStringSync('x');
+    final log = ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl');
+    final ActionLogUnavailable b;
+    final ActionLogUnavailable f;
+    try {
+      await log.begin(rec());
+      fail('begin harus melempar');
+    } on ActionLogUnavailable catch (e) {
+      b = e;
+    }
+    try {
+      await log.finish('x', ActionOutcome.succeeded);
+      fail('finish harus melempar');
+    } on ActionLogUnavailable catch (e) {
+      f = e;
+    }
+    expect(b.message, contains('tidak dijalankan'));
+    expect(f.message, isNot(contains('tidak dijalankan')));
+    expect(f.message, contains('sudah dijalankan'));
+    expect(f.message, contains('sebelum mencoba lagi'));
+  });
+
   test('di atas 5 MB diputar ke .1; paling banyak dua berkas', () async {
     Directory(File(path).parent.path).createSync(recursive: true);
     // Isi lama (baris rusak juga dilewati saat dibaca) sedikit di atas 5 MB.
