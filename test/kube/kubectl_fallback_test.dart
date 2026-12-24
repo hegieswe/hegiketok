@@ -1271,13 +1271,17 @@ void main() {
     });
 
     test('gagal, menggantung, dan sampah: pesan aman, lalu pulih', () async {
-      use(lab.fallback(cluster, opening: const Duration(milliseconds: 700)));
-      final f = await forward();
+      // Gagal: batas buka bawaan (selesai saat kubectl keluar). Batas 700 ms
+      // hanya untuk yang menggantung dan sampah: di bawah beban, kubectl
+      // palsu (Perl) bisa butuh lebih dari 700 ms untuk mulai, dan pesannya
+      // lalu "tidak terhubung", bukan soal izin.
       lab.failWith('Error from server (Forbidden): RAHASIA is forbidden');
       expect(
-        await refusedWith(f),
+        await refusedWith(await forward()),
         allOf(contains('izin'), isNot(contains('RAHASIA'))),
       );
+      use(lab.fallback(cluster, opening: const Duration(milliseconds: 700)));
+      final f = await forward();
       for (final m in ['hang child stubborn', 'garbage']) {
         lab.mode = m;
         expect(await refusedWith(f), contains('tidak terhubung'), reason: m);

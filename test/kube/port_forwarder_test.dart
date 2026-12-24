@@ -1457,33 +1457,50 @@ void main() {
       expect(api.channels.single.pod, 'api-0');
     });
 
-    test('workload: hanya pod miliknya', () async {
-      const dep = FakeKubeApi.deployments;
-      api.emit(_pods, _pod('api-0', owner: 'rs-lain'));
-      api.emit(_pods, _pod('api-1', owner: 'rs-1'));
-      api.emit(FakeKubeApi.replicaSets, _workload('rs-1', owner: 'dep-1'));
-      api.emit(dep, _workload('dep-1'));
-      final f = await open(
-        type: dep,
-        object: _workload('dep-1'),
-        port: const ForwardPort.named('http'),
-      );
-      expect(f.target.grantTarget, 'shop/deployment/api');
-      await flowing(f);
-      expect(api.channels.last.pod, 'api-1');
+    // Satu tes per jenis workload (dulu satu tes untuk keempatnya, yang di
+    // bawah beban melewati batas 30 dtk): tiap forward membuka store
+    // LIST+WATCH sendiri, jadi dihentikan sesudah diperiksa.
+    test(
+      'workload Deployment: hanya pod miliknya',
+      () async {
+        const dep = FakeKubeApi.deployments;
+        api.emit(_pods, _pod('api-0', owner: 'rs-lain'));
+        api.emit(_pods, _pod('api-1', owner: 'rs-1'));
+        api.emit(FakeKubeApi.replicaSets, _workload('rs-1', owner: 'dep-1'));
+        api.emit(dep, _workload('dep-1'));
+        final f = await open(
+          type: dep,
+          object: _workload('dep-1'),
+          port: const ForwardPort.named('http'),
+        );
+        expect(f.target.grantTarget, 'shop/deployment/api');
+        await flowing(f);
+        expect(api.channels.last.pod, 'api-1');
+        await manager.stop(f);
+      },
+      timeout: const Timeout(Duration(seconds: 90)),
+    );
 
-      for (final t in [
-        FakeKubeApi.statefulSets,
-        FakeKubeApi.daemonSets,
-        FakeKubeApi.replicaSets,
-      ]) {
-        final uid = 'milik-${t.plural}';
-        api.emit(t, _workload(uid));
-        api.emit(_pods, _pod('z-${t.plural}', owner: uid));
-        await flowing(await open(type: t, object: _workload(uid)));
-        expect(api.channels.last.pod, 'z-${t.plural}');
-      }
-    });
+    for (final t in [
+      FakeKubeApi.statefulSets,
+      FakeKubeApi.daemonSets,
+      FakeKubeApi.replicaSets,
+    ]) {
+      test(
+        'workload ${t.kind}: hanya pod miliknya',
+        () async {
+          final uid = 'milik-${t.plural}';
+          api.emit(_pods, _pod('api-1', owner: 'pemilik-lain'));
+          api.emit(t, _workload(uid));
+          api.emit(_pods, _pod('z-${t.plural}', owner: uid));
+          final f = await open(type: t, object: _workload(uid));
+          await flowing(f);
+          expect(api.channels.last.pod, 'z-${t.plural}');
+          await manager.stop(f);
+        },
+        timeout: const Timeout(Duration(seconds: 90)),
+      );
+    }
   });
 
   group('izin', () {

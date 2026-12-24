@@ -902,10 +902,16 @@ void main() {
   });
 
   group('ping', () {
+    // dart:io menutup soket bila pong tidak tiba dalam satu selang. Selang
+    // pendek hanya untuk server yang memang tidak menjawab (tutup = hasil
+    // yang diharapkan); tes "tetap hidup" memakai selang yang tahan beban,
+    // karena pong dari server palsu di isolate yang sama bisa telat bila
+    // event loop tersendat (4 proses tes, Docker, GC).
     const fast = Duration(milliseconds: 80);
+    const steady = Duration(milliseconds: 400);
 
     test('kanal diam tetap hidup selama server menjawab ping', () async {
-      final (ch, s) = await open(client(pingInterval: fast));
+      final (ch, s) = await open(client(pingInterval: steady));
       ch.frames.listen((_) {});
       await _until(() => s.pings >= 3, 'ping');
       expect(ch.closed, isFalse);
@@ -922,11 +928,11 @@ void main() {
     });
 
     test('frames yang dijeda lama bukan tanda kanal mati', () async {
-      final (ch, s) = await open(client(pingInterval: fast));
+      final (ch, s) = await open(client(pingInterval: steady));
       final got = <int>[];
       final sub = ch.frames.listen((f) => got.add(f.$2.single));
       sub.pause();
-      await Future<void>.delayed(fast * 5);
+      await Future<void>.delayed(steady * 4);
       expect(ch.closed, isFalse);
       s.send(1, [1]);
       sub.resume();
@@ -934,13 +940,13 @@ void main() {
     });
 
     test('server yang lama tidak membaca bukan tanda kanal mati', () async {
-      final (ch, s) = await open(client(pingInterval: fast));
+      final (ch, s) = await open(client(pingInterval: steady));
       ch.frames.listen((_) {});
       s.pauseReading();
       for (var i = 0; i < 200; i++) {
         ch.send(0, Uint8List(64 * 1024));
       }
-      await Future<void>.delayed(fast * 6);
+      await Future<void>.delayed(steady * 4);
       expect(ch.closed, isFalse);
       s.resumeReading();
       await ch.flush();

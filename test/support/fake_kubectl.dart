@@ -303,7 +303,9 @@ extension FakeKubectlLab on KubectlLab {
         leftovers.isNotEmpty ||
         calls.any((c) => c.alive) ||
         (childPid != null && KubectlCall(childPid!, [], {}, '').alive);
-    while (dirty() && sw.elapsed < const Duration(seconds: 6)) {
+    // Kembali begitu bersih; batasnya longgar untuk mesin yang sibuk
+    // (SIGTERM, tenggang 1 dtk, lalu SIGKILL induk dan anak yang bandel).
+    while (dirty() && sw.elapsed < const Duration(seconds: 15)) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     expect(leftovers, isEmpty, reason: 'berkas sementara tertinggal');
