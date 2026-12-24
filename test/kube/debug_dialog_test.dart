@@ -31,8 +31,8 @@ import '../support/temp_dir.dart';
 const _podPath = '/api/v1/namespaces/default/pods/web-1-a';
 const _ephemeral = '$_podPath/ephemeralcontainers';
 
-Map<String, dynamic> _pod({String uid = 'uid-1'}) => {
-  'metadata': {'name': 'web-1-a', 'namespace': 'default', 'uid': uid},
+Map<String, dynamic> _pod({String uid = 'uid-1', String name = 'web-1-a'}) => {
+  'metadata': {'name': name, 'namespace': 'default', 'uid': uid},
   'spec': {
     'containers': [
       {'name': 'app', 'image': 'contoh/distroless:1'},
@@ -544,6 +544,245 @@ void main() {
       await until(tester, find.textContaining('pods/attach'), 'pesan');
       expect(find.byKey(const Key('kube.debug.dialog')), findsNothing);
       expect(patches(), isEmpty);
+      await tester.pump(const Duration(seconds: 10));
+      await finish(tester);
+    });
+
+    /// Container debug di pod [name] yang sudah ditambahkan dijadikan berjalan.
+    void runDebug(String name) {
+      final o = api.object(FakeKubeApi.pods, 'default', name)!;
+      final names = [
+        for (final c in o['spec']['ephemeralContainers'] as List)
+          (c as Map)['name'],
+      ];
+      (o['status'] as Map)['ephemeralContainerStatuses'] = [
+        for (final n in names)
+          {
+            'name': n,
+            'state': {'running': <String, dynamic>{}},
+          },
+      ];
+      api.emit(FakeKubeApi.pods, o);
+    }
+
+    Future<void> throughRunner(WidgetTester tester, {bool prod = false}) async {
+      await tester.tap(find.byKey(const Key('kube.debug.submit')));
+      if (prod) {
+        await until(
+          tester,
+          find.byKey(const Key('kube.action.typedName')),
+          'ketik nama',
+        );
+        await tester.enterText(
+          find.byKey(const Key('kube.action.typedName')),
+          'web-1-a',
+        );
+        await tester.pump();
+      } else {
+        await until(
+          tester,
+          find.byKey(const Key('kube.action.dialog')),
+          'langkah 1',
+        );
+      }
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.action.dryRunOk')),
+        'dry-run',
+      );
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await pumpUntil(
+        tester,
+        () => tab.shells.isWaitingForDebug(_pod()),
+        reason: 'menunggu container',
+      );
+    }
+
+    testWidgets('shell "tanpa shell" ditutup selagi menunggu: shell debug '
+        'tetap masuk dock dan dikatakan', (tester) async {
+      await start(tester);
+      api.ephemeralState = (_) => {
+        'waiting': {'reason': 'ContainerCreating'},
+      };
+      await pumpTab(tester);
+      await noShell(tester);
+      await tester.tap(find.byKey(const Key('kube.shell.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      await throughRunner(tester);
+      // Tampilan yang memulai (shell yang tanpa shell) ditutup.
+      final dead = tab.dock.items.whereType<ShellDockItem>().single;
+      tab.dock.close(dead);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('kube.shell.debug')), findsNothing);
+      runDebug('web-1-a');
+      await pumpUntil(
+        tester,
+        () => tab.dock.items.whereType<ShellDockItem>().any((i) => i.debug),
+        reason: 'shell debug di dock',
+      );
+      await until(
+        tester,
+        find.textContaining('Siap di dock: Debug web-1-a'),
+        'pemberitahuan',
+      );
+      await pumpUntil(
+        tester,
+        () => api.channels.any((c) => c.uri.path.endsWith('/attach')),
+        reason: 'attach',
+      );
+      await tester.pump(const Duration(seconds: 10));
+      await finish(tester);
+    });
+
+    testWidgets('Produksi, shell "tanpa shell" ditutup selagi menunggu: tidak '
+        'ada tempat bertanya, jadi tidak di-attach, dan dikatakan bahwa '
+        'container-nya tetap ada di pod', (tester) async {
+      await start(tester);
+      api.ephemeralState = (_) => {
+        'waiting': {'reason': 'ContainerCreating'},
+      };
+      await pumpTab(tester, prefs: level('production'));
+      await openDetail(tester);
+      await tester.tap(find.byKey(const Key('kube.detail.shell')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.container.app')),
+        'pemilih',
+      );
+      await tester.tap(find.byKey(const Key('kube.container.app')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.access.confirm')),
+        'konfirmasi shell',
+      );
+      await tester.tap(find.byKey(const Key('kube.access.confirm')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.shell.debug')),
+        'tawaran debug',
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('kube.shell.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      await throughRunner(tester, prod: true);
+      final dead = tab.dock.items.whereType<ShellDockItem>().single;
+      tab.dock.close(dead);
+      await tester.pump(const Duration(milliseconds: 300));
+      runDebug('web-1-a');
+      await until(
+        tester,
+        find.textContaining(
+          'sudah berjalan di pod web-1-a, tetapi shell-nya '
+          'tidak dibuka',
+        ),
+        'pemberitahuan',
+      );
+      expect(
+        find.textContaining('tetap ada di pod web-1-a sampai pod dihapus'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('kube.access.dialog')), findsNothing);
+      expect(
+        api.channels.where((c) => c.uri.path.endsWith('/attach')),
+        isEmpty,
+      );
+      expect(tab.dock.items.whereType<ShellDockItem>(), isEmpty);
+      await tester.pump(const Duration(seconds: 12));
+      await finish(tester);
+    });
+
+    testWidgets('Produksi: klik shell dibatalkan setelah container berjalan → '
+        'dikatakan bahwa container-nya tetap ada di pod', (tester) async {
+      await start(tester);
+      await pumpTab(tester, prefs: level('production'));
+      await openDetail(tester);
+      await tester.tap(find.byKey(const Key('kube.detail.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      await tester.tap(find.byKey(const Key('kube.debug.submit')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.action.typedName')),
+        'ketik nama',
+      );
+      await tester.enterText(
+        find.byKey(const Key('kube.action.typedName')),
+        'web-1-a',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.action.dryRunOk')),
+        'dry-run',
+      );
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.access.confirm')),
+        'konfirmasi shell',
+      );
+      await tester.tap(find.text('Batal'));
+      await until(
+        tester,
+        find.textContaining('tetap ada di pod web-1-a sampai pod dihapus'),
+        'pemberitahuan',
+      );
+      expect(find.textContaining('sudah berjalan'), findsOneWidget);
+      expect(
+        api.channels.where((c) => c.uri.path.endsWith('/attach')),
+        isEmpty,
+      );
+      await tester.pump(const Duration(seconds: 12));
+      await finish(tester);
+    });
+
+    testWidgets('debug pod lain selagi yang pertama menunggu: yang pertama '
+        'tetap selesai', (tester) async {
+      await start(tester);
+      api.emit(FakeKubeApi.pods, _pod(uid: 'uid-2', name: 'web-1-b'));
+      api.ephemeralState = (_) => {
+        'waiting': {'reason': 'ContainerCreating'},
+      };
+      await pumpTab(tester);
+      await openDetail(tester);
+      await tester.tap(find.byKey(const Key('kube.detail.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      await throughRunner(tester);
+
+      // Pod kedua: Debug dimulai (dialognya terbuka) selagi yang pertama
+      // menunggu.
+      await tester.tap(find.text('web-1-b'));
+      await pumpUntil(
+        tester,
+        () =>
+            find.byKey(const Key('kube.detail.debug')).evaluate().isNotEmpty &&
+            find.text('web-1-b').evaluate().length > 1,
+        reason: 'detail kedua',
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('kube.detail.debug')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.debug.dialog')),
+        'dialog kedua',
+      );
+      expect(
+        tab.shells.isDebugging(_pod(uid: 'uid-2', name: 'web-1-b')),
+        isTrue,
+      );
+      expect(tab.shells.isWaitingForDebug(_pod()), isTrue);
+
+      runDebug('web-1-a');
+      await pumpUntil(
+        tester,
+        () => tab.dock.items.whereType<ShellDockItem>().any(
+          (i) => i.debug && i.pod == 'web-1-a',
+        ),
+        reason: 'shell debug pod pertama',
+      );
+      await tester.tap(find.byKey(const Key('kube.debug.cancel')));
+      await settle(tester);
       await tester.pump(const Duration(seconds: 10));
       await finish(tester);
     });

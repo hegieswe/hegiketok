@@ -222,6 +222,8 @@ class ShellLauncher extends ChangeNotifier {
       KubeAction.shell,
       target: execTarget(ns, name, container),
       confirm: (d) async {
+        // Tampilan yang memulai sudah ditutup: tidak ada tempat bertanya.
+        // Dilaporkan oleh [debug] (container tetap ada di pod).
         confirmed =
             context.mounted &&
             (await confirmAccess(
@@ -328,16 +330,17 @@ class ShellLauncher extends ChangeNotifier {
   /// Koneksi yang menjawab 404 untuk subresource `ephemeralcontainers`.
   KubeClient? _noEphemeralFor;
 
-  /// Pod yang sedang disiapkan container debug-nya, tandanya, dan apakah
-  /// sedang menunggu container-nya berjalan.
-  (String, Object)? _debugging;
-  bool _debugWaiting = false;
+  /// Container debug yang sedang disiapkan, per pod: satu pod tidak pernah
+  /// membatalkan yang lain. Setelah patch nyata, container-nya sudah ada di
+  /// pod, jadi jalannya tidak boleh berhenti diam-diam (lihat [debug]).
+  final _debugRuns = <String, _DebugRun>{};
 
-  bool isDebugging(Map<String, dynamic> pod) => _debugging?.$1 == _id(pod);
+  bool isDebugging(Map<String, dynamic> pod) =>
+      _debugRuns.containsKey(_id(pod));
 
   /// Sedang menunggu container debug [pod] berjalan.
   bool isWaitingForDebug(Map<String, dynamic> pod) =>
-      isDebugging(pod) && _debugWaiting;
+      _debugRuns[_id(pod)]?.waiting ?? false;
 
   static const _noEphemeral =
       'Server ini tidak melayani container debug ephemeral (subresource '
@@ -376,6 +379,12 @@ class ShellLauncher extends ChangeNotifier {
   /// Jalankan container debug di [pod] dan buka shell-nya di dock.
   /// [target]: container yang dipilihkan untuk berbagi proses (biasanya yang
   /// tadi dicoba dibuka shell-nya). Bila tidak bisa, alasannya ditampilkan.
+  ///
+  /// Setelah patch nyata berhasil, container debug-nya sudah ada di pod dan
+  /// tidak bisa dilepas. Sejak itu setiap akhir selain shell yang terbuka
+  /// dilaporkan (juga bila tampilan yang memulainya sudah ditutup, atau tab
+  /// ditutup selagi menunggu), lewat pemberitahuan app, bukan lewat
+  /// [context] yang mungkin sudah dilepas.
   Future<void> debug(
     BuildContext context,
     Map<String, dynamic> pod, {
@@ -383,29 +392,39 @@ class ShellLauncher extends ChangeNotifier {
   }) async {
     final runner = this.runner;
     final id = _id(pod);
-    if (runner == null || _disposed || _debugging?.$1 == id) return;
+    if (runner == null || _disposed || _debugRuns.containsKey(id)) return;
     final from = DockRequest(dock);
-    final run = _debugging = (id, Object());
-    _debugWaiting = false;
+    final run = _debugRuns[id] = _DebugRun(
+      ScaffoldMessenger.maybeOf(context),
+    );
     notifyListeners();
-    bool current() => !_disposed && identical(_debugging?.$2, run.$2);
+    bool current() => !_disposed && identical(_debugRuns[id], run);
     String? message;
     try {
-      await _debug(context, runner, pod, target, current, from);
+      await _debug(context, runner, pod, target, current, from, run);
     } on _Refused catch (e) {
       message = e.message;
     } finally {
       if (current()) {
-        _debugging = null;
-        _debugWaiting = false;
+        _debugRuns.remove(id);
         notifyListeners();
-      } else {
-        message = null;
       }
     }
-    if (message != null && context.mounted) {
-      kubeToast(context, message, duration: const Duration(seconds: 8));
+    if (run.container case final c? when !run.opened) {
+      final kept =
+          'Container debug $c tetap ada di pod ${run.pod} sampai pod '
+          'dihapus.';
+      message = message != null
+          ? '$message${message.contains('tetap ada') ? '' : ' $kept'}'
+          : run.running
+          ? 'Container debug $c sudah berjalan di pod ${run.pod}, tetapi '
+                'shell-nya tidak dibuka. $kept'
+          : 'Container debug $c sudah ditambahkan ke pod ${run.pod}, tetapi '
+                'shell-nya tidak dibuka. $kept';
+    } else if (_disposed) {
+      message = null; // tab ditutup sebelum ada yang berubah
     }
+    if (message != null) run.say(message, const Duration(seconds: 10));
   }
 
   Future<void> _debug(
@@ -415,6 +434,7 @@ class ShellLauncher extends ChangeNotifier {
     String? target,
     bool Function() current,
     DockRequest from,
+    _DebugRun run,
   ) async {
     final early = debugDenied(shown);
     if (early != null && early != _attach.reason(shown)) throw _Refused(early);
@@ -462,6 +482,13 @@ class ShellLauncher extends ChangeNotifier {
       name: container,
     );
     final result = await runner.run(context, spec);
+    if (result is ActionDone) {
+      // Dari sini container-nya sudah ada di pod: [debug] melaporkan setiap
+      // akhir yang tidak membuka shell, juga bila tab ditutup sekarang.
+      run
+        ..container = container
+        ..pod = name;
+    }
     if (!current()) return;
     if (result case ActionFailed(:final failure, dryRun: true)
         when failure.kind == KubeFailureKind.notFound ||
@@ -479,16 +506,13 @@ class ShellLauncher extends ChangeNotifier {
 
     final client = session.client;
     if (client == null) throw const _Refused(_offline);
-    _debugWaiting = true;
+    run.waiting = true;
     notifyListeners();
-    if (context.mounted) {
-      kubeToast(
-        context,
-        'Menunggu container debug $container berjalan (paling lama '
-        '${debugWaitLimit.inMinutes >= 1 ? '${debugWaitLimit.inMinutes} menit' : '${debugWaitLimit.inSeconds} detik'})…',
-        duration: const Duration(seconds: 4),
-      );
-    }
+    run.say(
+      'Menunggu container debug $container berjalan (paling lama '
+      '${debugWaitLimit.inMinutes >= 1 ? '${debugWaitLimit.inMinutes} menit' : '${debugWaitLimit.inSeconds} detik'})…',
+      const Duration(seconds: 4),
+    );
     final wait = await waitForDebugContainer(
       client,
       namespace: ns,
@@ -508,10 +532,11 @@ class ShellLauncher extends ChangeNotifier {
       case DebugRunning():
         break;
     }
-    _debugWaiting = false;
+    run
+      ..waiting = false
+      ..running = true;
     notifyListeners();
-    // Pemberitahuan "Menunggu…" sudah tidak benar lagi.
-    if (context.mounted) ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    run.hide(); // "Menunggu…" sudah tidak benar lagi
 
     // Izin kedua, terpisah: shell ke container debug itu.
     if (access.check(KubeAction.shell) case Denied(:final reason)) {
@@ -552,23 +577,29 @@ class ShellLauncher extends ChangeNotifier {
     }
     final now = session.client;
     if (now == null) throw const _Refused(_offline);
-    if (!context.mounted) return;
-    from.show(
-      context,
-      ShellDockItem(
-        client: now,
-        access: access,
-        grant: grant,
-        confirmed: confirmed,
-        cluster: session.context.name,
-        namespace: ns,
-        pod: name,
-        uid: uid,
-        container: container,
-        debug: true,
-        onReopen: (_, _) {},
-      ),
+    if (dock.disposed) return; // tab ditutup: dilaporkan oleh [debug]
+    final item = ShellDockItem(
+      client: now,
+      access: access,
+      grant: grant,
+      confirmed: confirmed,
+      cluster: session.context.name,
+      namespace: ns,
+      pod: name,
+      uid: uid,
+      container: container,
+      debug: true,
+      onReopen: (_, _) {},
     );
+    run.opened = true;
+    if (context.mounted) {
+      from.show(context, item);
+    } else {
+      // Tampilan yang memulainya (mis. shell "tanpa shell" di dock) sudah
+      // ditutup: shell-nya tetap masuk dock, tanpa merebut fokus.
+      dock.add(item);
+      run.say('Siap di dock: ${item.title}', const Duration(seconds: 4));
+    }
   }
 
   @override
@@ -577,6 +608,44 @@ class ShellLauncher extends ChangeNotifier {
     _permission.dispose();
     _attach.dispose();
     super.dispose();
+  }
+}
+
+/// Satu container debug yang sedang disiapkan.
+class _DebugRun {
+  _DebugRun(this._messenger);
+
+  /// Pemberitahuan app, ditangkap saat mulai: tetap ada walau tampilan yang
+  /// memulainya dilepas.
+  final ScaffoldMessengerState? _messenger;
+
+  /// Container debug yang sudah ditambahkan ke [pod] (patch nyata berhasil);
+  /// null = belum ada yang berubah.
+  String? container;
+  String pod = '';
+  bool waiting = false;
+  bool running = false;
+
+  /// Shell-nya sudah masuk dock.
+  bool opened = false;
+
+  void say(String message, Duration duration) {
+    final m = _messenger;
+    if (m == null || !m.mounted) return;
+    m
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: duration,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  void hide() {
+    final m = _messenger;
+    if (m != null && m.mounted) m.hideCurrentSnackBar();
   }
 }
 
