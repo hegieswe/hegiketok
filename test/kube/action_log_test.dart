@@ -179,12 +179,35 @@ void main() {
     File('${dir.path}/bukan-folder').writeAsStringSync('x');
     final log = ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl');
     try {
-      await log.finish('x', ActionOutcome.failed, sent: false);
+      await log.finish('x', ActionOutcome.failed, sent: ActionSent.notSent);
       fail('finish harus melempar');
     } on ActionLogUnavailable catch (e) {
       expect(e.message, isNot(contains('sudah dijalankan')));
       expect(e.message, contains('Belum ada perubahan nyata'));
     }
+  });
+
+  test('finish setelah ditolak server atau hasil tidak pasti: kalimatnya '
+      'sendiri-sendiri, tidak menyebut sudah dijalankan', () async {
+    File('${dir.path}/bukan-folder').writeAsStringSync('x');
+    final log = ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl');
+    Future<String> message(ActionSent sent) async {
+      try {
+        await log.finish('x', ActionOutcome.failed, sent: sent);
+      } on ActionLogUnavailable catch (e) {
+        return e.message;
+      }
+      fail('finish harus melempar');
+    }
+
+    final rejected = await message(ActionSent.rejected);
+    expect(rejected, contains('menolak'));
+    expect(rejected, contains('tidak ada yang berubah'));
+    expect(rejected, isNot(contains('sudah dijalankan')));
+    final uncertain = await message(ActionSent.uncertain);
+    expect(uncertain, contains('tidak pasti'));
+    expect(uncertain, contains('sebelum mencoba lagi'));
+    expect(uncertain, isNot(contains('sudah dijalankan')));
   });
 
   test('di atas 5 MB diputar ke .1; paling banyak dua berkas', () async {

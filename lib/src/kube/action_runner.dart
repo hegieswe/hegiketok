@@ -40,6 +40,9 @@ class KubeActionSpec {
     this.diff,
     this.logNote,
     this.redact,
+    this.confirmName,
+    this.confirmKind,
+    this.verify,
   });
 
   /// [KubeAction.mutate] atau [KubeAction.destructive] (hapus, drain, scale
@@ -85,6 +88,27 @@ class KubeActionSpec {
   /// Penyamar teks dari server (pesan galat, webhook, peringatan) sebelum
   /// ditampilkan, mis. nilai Secret yang dikirim; null = apa adanya.
   final String Function(String text)? redact;
+
+  /// Nama yang diketik di Produksi bila bukan [name]: objek yang ditindak
+  /// pengguna, mis. CronJob untuk Job yang dibuat darinya (namanya acak).
+  final String? confirmName;
+
+  /// Jenis objek [confirmName] untuk label dialog ("Ketik nama CronJob").
+  final String? confirmKind;
+
+  /// Pemeriksaan terakhir sesudah hasil dry-run disetujui, tepat sebelum
+  /// permintaan nyata: alasan menolak (layak ditampilkan), atau null. Untuk
+  /// permintaan tanpa prasyarat di server (membuat Job dari CronJob): objek
+  /// asalnya dibaca ulang dan dibandingkan dengan yang dilihat pengguna.
+  final Future<String?> Function(KubeClient client)? verify;
+
+  /// Nama yang diketik di Produksi.
+  String get typedName => confirmName ?? name;
+
+  /// Jenis objek yang namanya diketik.
+  String get typedKind => confirmName == null
+      ? type.kind
+      : (confirmKind ?? type.kind);
 }
 
 /// Hasil [ActionRunner.run].
@@ -253,9 +277,7 @@ class ActionRunner extends ChangeNotifier {
     } on KubeFailure catch (f) {
       return f.message;
     }
-    if (_access.check(spec.action, target: target) case Denied(:final reason)) {
-      return reason;
-    }
+    if (_check(spec, target) case Denied(:final reason)) return reason;
     return _session.client == null ? _notConnected : null;
   }
 
@@ -264,14 +286,11 @@ class ActionRunner extends ChangeNotifier {
   late final Listenable decisionChanges = Listenable.merge([_access, _session]);
 
   /// Jalankan [spec]. Klik kedua selagi aksi lain berjalan langsung
-  /// [ActionDenied], tanpa bertanya dan tanpa mengirim apa-apa. Semua hasil
-  /// selain [ActionCancelled] sudah ditampilkan lewat [ActionUi.show].
+  /// [ActionCancelled], tanpa bertanya dan tanpa mengirim apa-apa (tombolnya
+  /// sudah menunjukkan aksi yang berjalan). Semua hasil selain
+  /// [ActionCancelled] sudah ditampilkan lewat [ActionUi.show].
   Future<ActionResult> run(BuildContext c, KubeActionSpec spec) async {
-    if (_running != null) {
-      return const ActionDenied(
-        'Aksi lain sedang berjalan di tab ini. Tunggu sampai selesai.',
-      );
-    }
+    if (_running != null) return const ActionCancelled();
     _running = spec.title;
     _notify();
     try {
@@ -299,9 +318,10 @@ class ActionRunner extends ChangeNotifier {
     try {
       (request, target) = _prepare(spec);
     } on KubeFailure catch (f) {
-      return ActionFailed(f);
+      // Tidak ada yang dikirim: bukan penolakan server.
+      return ActionDenied(f.message);
     }
-    if (_access.check(spec.action, target: target) case Denied(:final reason)) {
+    if (_check(spec, target) case Denied(:final reason)) {
       return ActionDenied(reason);
     }
     final client = _session.client;
@@ -329,23 +349,24 @@ class ActionRunner extends ChangeNotifier {
     final grant = await _access.request(
       spec.action,
       target: target,
-      typedName: spec.name,
+      typedName: spec.typedName,
+      confirmName: spec.confirmName,
       confirm: (d) async => answer = await _confirm(c, d, spec),
     );
     if (grant == null) {
-      if (answer case TypedName(:final text) when text != spec.name) {
+      if (answer case TypedName(:final text) when text != spec.typedName) {
         return const ActionDenied(
           'Nama yang diketik tidak sama dengan nama objeknya, jadi tidak ada '
           'yang dikirim.',
         );
       }
       if (answer == null) {
-        return switch (_access.check(spec.action, target: target)) {
+        return switch (_check(spec, target)) {
           Denied(:final reason) => ActionDenied(reason),
           _ => const ActionCancelled(),
         };
       }
-      return ActionDenied(switch (_access.check(spec.action, target: target)) {
+      return ActionDenied(switch (_check(spec, target)) {
         Denied(:final reason) => reason,
         _ => _changed,
       });
@@ -367,7 +388,7 @@ class ActionRunner extends ChangeNotifier {
         dryId,
         ActionOutcome.cancelled,
         'izin tidak berlaku lagi sebelum dry-run dikirim',
-        sent: false,
+        sent: ActionSent.notSent,
       );
       return problem == null ? ActionDenied(e.reason) : ActionDenied(problem);
     } catch (e) {
@@ -377,7 +398,7 @@ class ActionRunner extends ChangeNotifier {
         dryId,
         ActionOutcome.failed,
         failureCategory(f),
-        sent: false,
+        sent: ActionSent.notSent,
       );
       return ActionFailed(f, dryRun: true, logProblem: problem);
     }
@@ -386,12 +407,19 @@ class ActionRunner extends ChangeNotifier {
       dryId,
       ActionOutcome.succeeded,
       null,
-      sent: false,
+      sent: ActionSent.notSent,
     );
     if (dryProblem != null) return ActionDenied(dryProblem);
 
-    // 4. Hasil dry-run dilihat pengguna, dengan keputusan saat ini.
-    final now = _access.check(spec.action, target: target);
+    // 4. Hasil dry-run dilihat pengguna, dengan keputusan saat ini. Izin yang
+    //    toh tidak akan lolos lagi (mis. tingkat naik ke Produksi) tidak
+    //    ditawarkan lagi.
+    try {
+      grant.recheck();
+    } on AccessDenied catch (e) {
+      return ActionDenied(e.reason);
+    }
+    final now = _check(spec, target);
     if (now case Denied(:final reason)) return ActionDenied(reason);
     if (!c.mounted) return const ActionCancelled();
     final go = await _confirm(c, now, spec, dryRun: dry);
@@ -401,6 +429,18 @@ class ActionRunner extends ChangeNotifier {
     } on AccessDenied catch (e) {
       return ActionDenied(e.reason);
     }
+    if (spec.verify case final verify?) {
+      final String? refusal;
+      try {
+        refusal = await verify(client);
+      } catch (e) {
+        return ActionDenied(
+          'Pemeriksaan terakhir sebelum dikirim gagal ($e), jadi tidak ada '
+          'yang dikirim.',
+        );
+      }
+      if (refusal != null) return ActionDenied(refusal);
+    }
 
     // 5. Permintaan nyata, tercatat sebelum dikirim.
     final String realId;
@@ -409,43 +449,56 @@ class ActionRunner extends ChangeNotifier {
     } on ActionLogUnavailable catch (e) {
       return ActionDenied(e.message);
     }
+    return _real(log, realId, client, spec, request, grant);
+  }
+
+  /// Permintaan nyata yang sudah tercatat [id], lalu hasilnya dicatat.
+  /// Keberhasilan dicatat di luar penangkap galat permintaan, jadi perubahan
+  /// yang sudah diterapkan tidak pernah dilaporkan gagal.
+  Future<ActionResult> _real(
+    ActionLog log,
+    String id,
+    KubeClient client,
+    KubeActionSpec spec,
+    MutationRequest request,
+    AccessGrant grant,
+  ) async {
+    final MutationResult done;
     try {
-      final done = await client.mutate(request, grant: grant, dryRun: false);
-      final problem = await _finish(
-        log,
-        realId,
-        ActionOutcome.succeeded,
-        null,
-      );
-      return ActionDone(done, logProblem: problem);
+      done = await client.mutate(request, grant: grant, dryRun: false);
     } on AccessDenied catch (e) {
-      // Ditolak gerbang sebelum ada byte terkirim.
+      // Ditolak gerbang (atau sambungan sudah ditutup) sebelum ada byte
+      // terkirim.
       final problem = await _finish(
         log,
-        realId,
+        id,
         ActionOutcome.cancelled,
-        'tidak dikirim: izin tidak berlaku lagi',
-        sent: false,
+        'tidak dikirim: ${e.reason}',
+        sent: ActionSent.notSent,
       );
       return ActionDenied(problem ?? e.reason);
     } on MutationUncertain catch (u) {
       final problem = await _finish(
         log,
-        realId,
+        id,
         ActionOutcome.uncertain,
         failureCategory(u.failure),
+        sent: ActionSent.uncertain,
       );
       return _reread(client, spec, u.failure, problem);
     } catch (e) {
       final f = _failureOf(e);
       final problem = await _finish(
         log,
-        realId,
+        id,
         ActionOutcome.failed,
         failureCategory(f),
+        sent: ActionSent.rejected,
       );
       return ActionFailed(f, logProblem: problem);
     }
+    final problem = await _finish(log, id, ActionOutcome.succeeded, null);
+    return ActionDone(done, logProblem: problem);
   }
 
   /// Satu persetujuan untuk serangkaian aksi [steps] yang sudah ditampilkan
@@ -468,12 +521,19 @@ class ActionRunner extends ChangeNotifier {
   ) async {
     ({ScopedApproval? approval, ActionResult? refused}) no(ActionResult r) =>
         (approval: null, refused: r);
-    if (_running != null) {
-      return no(
-        const ActionDenied(
-          'Aksi lain sedang berjalan di tab ini. Tunggu sampai selesai.',
-        ),
-      );
+    if (_running != null) return no(const ActionCancelled());
+    // Langkah turunan membawa aksi persetujuannya: langkah yang lebih ketat
+    // akan melewati konfirmasi yang seharusnya diminta.
+    for (final s in steps) {
+      if (s.action == KubeAction.destructive &&
+          approval.action != KubeAction.destructive) {
+        return no(
+          ActionDenied(
+            'Langkah "${s.title}" butuh persetujuan yang lebih tegas daripada '
+            '"${approval.title}", jadi tidak dijalankan.',
+          ),
+        );
+      }
     }
     final String target;
     final List<(KubeActionSpec, MutationRequest, String)> prepared;
@@ -487,10 +547,9 @@ class ActionRunner extends ChangeNotifier {
           },
       ];
     } on KubeFailure catch (f) {
-      return no(ActionFailed(f));
+      return no(ActionDenied(f.message));
     }
-    if (_access.check(approval.action, target: target)
-        case Denied(:final reason)) {
+    if (_check(approval, target) case Denied(:final reason)) {
       return no(ActionDenied(reason));
     }
     final client = _session.client;
@@ -544,11 +603,13 @@ class ActionRunner extends ChangeNotifier {
       final grant = await _access.request(
         approval.action,
         target: target,
-        typedName: approval.name,
+        typedName: approval.typedName,
+        confirmName: approval.confirmName,
         confirm: (d) async => answer = await _confirm(c, d, approval),
       );
       if (grant == null) {
-        if (answer case TypedName(:final text) when text != approval.name) {
+        if (answer case TypedName(:final text)
+            when text != approval.typedName) {
           return no(
             const ActionDenied(
               'Nama yang diketik tidak sama dengan nama objeknya, jadi tidak '
@@ -556,7 +617,7 @@ class ActionRunner extends ChangeNotifier {
             ),
           );
         }
-        return no(switch (_access.check(approval.action, target: target)) {
+        return no(switch (_check(approval, target)) {
           Denied(:final reason) => ActionDenied(reason),
           _ when answer == null => const ActionCancelled(),
           _ => const ActionDenied(_changed),
@@ -613,6 +674,13 @@ class ActionRunner extends ChangeNotifier {
       );
     }
   }
+
+  /// Keputusan saat ini untuk [spec] pada [target].
+  AccessDecision _check(KubeActionSpec spec, String target) => _access.check(
+    spec.action,
+    target: target,
+    confirmName: spec.confirmName,
+  );
 
   /// Tab yang sudah ditutup (atau [c] yang sudah dilepas) = batal.
   Future<Confirmation?> _confirm(
@@ -707,13 +775,16 @@ class ActionRunner extends ChangeNotifier {
     String id,
     ActionOutcome o,
     String? detail, {
-    bool sent = true,
+    ActionSent sent = ActionSent.applied,
   }) async {
     try {
       await log.finish(id, o, detail: detail, sent: sent);
       return null;
     } on ActionLogUnavailable catch (e) {
       return e.message;
+    } catch (e) {
+      // Galat lain tidak boleh mengubah hasil aksinya.
+      return 'Hasil aksi ini tidak bisa dicatat ($e).';
     }
   }
 
@@ -765,7 +836,9 @@ class ScopedApproval {
     this._lease,
     this._log,
     this._client,
-  );
+  ) {
+    _runner._access.addListener(_watch);
+  }
 
   final ActionRunner _runner;
 
@@ -780,11 +853,29 @@ class ScopedApproval {
   /// Alasan persetujuan ini tidak berlaku lagi sekarang (tingkat, mode
   /// hanya-baca global, server tab, atau sudah ditutup); null = masih.
   String? get deniedReason {
-    if (_closed || _lease.expired) return _expiredReason;
-    return switch (_runner._access.check(spec.action, target: _target)) {
+    if (_closed || _lease.expired) return _revokedReason ?? _expiredReason;
+    return switch (_runner._check(spec, _target)) {
       Denied(:final reason) => reason,
       _ => null,
     };
+  }
+
+  /// Alasan sewa digugurkan oleh [_watch].
+  String? _revokedReason;
+
+  /// Setiap perubahan tingkat, mode global, atau server: bila sewanya kini
+  /// tidak lolos, ia gugur selamanya. Menyalakan lalu mematikan lagi mode
+  /// hanya-baca di antara dua permintaan tetap menghentikan sisanya.
+  void _watch() {
+    if (_closed || _lease.expired) return;
+    try {
+      _lease.recheck();
+    } on AccessDenied catch (e) {
+      _revokedReason =
+          '${e.reason} Persetujuan ini dihentikan; ulangi dari awal bila '
+          'masih perlu.';
+      _lease.revoke();
+    }
   }
 
   static const _expiredReason =
@@ -798,7 +889,7 @@ class ScopedApproval {
     try {
       (request, target) = _runner._prepare(step);
     } on KubeFailure catch (f) {
-      return ScopedStep._failed(this, step, ActionFailed(f, dryRun: true));
+      return ScopedStep._failed(this, step, ActionDenied(f.message));
     }
     if (_closed) {
       return ScopedStep._failed(this, step, const ActionDenied(_expiredReason));
@@ -822,7 +913,7 @@ class ScopedApproval {
         id,
         ActionOutcome.succeeded,
         null,
-        sent: false,
+        sent: ActionSent.notSent,
       );
       if (problem != null) {
         return ScopedStep._failed(this, step, ActionDenied(problem));
@@ -834,7 +925,7 @@ class ScopedApproval {
         id,
         ActionOutcome.cancelled,
         'izin tidak berlaku lagi sebelum dry-run dikirim',
-        sent: false,
+        sent: ActionSent.notSent,
       );
       return ScopedStep._failed(this, step, ActionDenied(problem ?? e.reason));
     } catch (e) {
@@ -844,7 +935,7 @@ class ScopedApproval {
         id,
         ActionOutcome.failed,
         failureCategory(f),
-        sent: false,
+        sent: ActionSent.notSent,
       );
       return ScopedStep._failed(
         this,
@@ -862,7 +953,14 @@ class ScopedApproval {
     MutationResult dry,
   ) async {
     if (deniedReason != null) return false;
-    final now = _runner._access.check(spec.action, target: _target);
+    // Sewa yang toh tidak akan mengeluarkan izin lagi (mis. tingkat naik ke
+    // Produksi) tidak ditawarkan.
+    try {
+      _lease.recheck();
+    } on AccessDenied {
+      return false;
+    }
+    final now = _runner._check(spec, _target);
     if (!c.mounted) return false;
     final go = await _runner._confirm(c, now, shown, dryRun: dry);
     return go != null && deniedReason == null;
@@ -873,6 +971,7 @@ class ScopedApproval {
     if (_closed) return;
     _closed = true;
     _lease.revoke();
+    _runner._access.removeListener(_watch);
     _runner._running = null;
     _runner._notify();
   }
@@ -924,41 +1023,6 @@ class ScopedStep {
     } on ActionLogUnavailable catch (e) {
       return ActionDenied(e.message);
     }
-    try {
-      final done = await a._client.mutate(request, grant: grant, dryRun: false);
-      final problem = await ActionRunner._finish(
-        a._log,
-        id,
-        ActionOutcome.succeeded,
-        null,
-      );
-      return ActionDone(done, logProblem: problem);
-    } on AccessDenied catch (e) {
-      final problem = await ActionRunner._finish(
-        a._log,
-        id,
-        ActionOutcome.cancelled,
-        'tidak dikirim: izin tidak berlaku lagi',
-        sent: false,
-      );
-      return ActionDenied(problem ?? e.reason);
-    } on MutationUncertain catch (u) {
-      final problem = await ActionRunner._finish(
-        a._log,
-        id,
-        ActionOutcome.uncertain,
-        failureCategory(u.failure),
-      );
-      return runner._reread(a._client, spec, u.failure, problem);
-    } catch (e) {
-      final f = ActionRunner._failureOf(e);
-      final problem = await ActionRunner._finish(
-        a._log,
-        id,
-        ActionOutcome.failed,
-        failureCategory(f),
-      );
-      return ActionFailed(f, logProblem: problem);
-    }
+    return runner._real(a._log, id, a._client, spec, request, grant);
   }
 }

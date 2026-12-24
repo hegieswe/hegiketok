@@ -667,6 +667,85 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('Produksi: yang diketik nama CronJob-nya, labelnya "Ketik '
+        'nama CronJob"; dialog tetap menyebut nama Job', (tester) async {
+      await start(tester);
+      level = ProtectionLevel.production;
+      access.refresh();
+      await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
+      await tester.tap(find.byKey(const Key('kube.cronjob.run')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      expect(
+        find.textContaining('Ketik nama CronJob untuk melanjutkan: backup'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Ketik nama Job'), findsNothing);
+      expect(find.textContaining(RegExp(r'backup-manual-[a-z0-9]{5}')),
+          findsWidgets);
+      await tester.enterText(
+        find.byKey(const Key('kube.action.typedName')),
+        'backup',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.dryRunOk'), 'dry-run');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await pumpUntil(tester, () => !runner.busy, reason: 'aksi selesai');
+      expect(real(), hasLength(1));
+      await stop(tester);
+    });
+
+    for (final (what, change) in <(String, void Function(FakeKubeApi))>[
+      (
+        'spec-nya diubah',
+        (api) {
+          final o = api.object(_cronJobs, 'shop', 'backup')!;
+          (o['metadata'] as Map)['generation'] = 2;
+          api.emit(_cronJobs, o);
+        },
+      ),
+      (
+        'diganti objek baru bernama sama',
+        (api) {
+          final o = api.object(_cronJobs, 'shop', 'backup')!;
+          api.emit(_cronJobs, o, event: 'DELETED');
+          (o['metadata'] as Map)['uid'] = 'cj-uid-baru';
+          api.emit(_cronJobs, o, event: 'ADDED');
+        },
+      ),
+      (
+        'sudah dihapus',
+        (api) => api.emit(
+          _cronJobs,
+          api.object(_cronJobs, 'shop', 'backup')!,
+          event: 'DELETED',
+        ),
+      ),
+    ]) {
+      testWidgets('CronJob $what selagi dialog terbuka: Job tidak dibuat, '
+          'alasannya tampil', (tester) async {
+        await start(tester);
+        await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
+        await tester.tap(find.byKey(const Key('kube.cronjob.run')));
+        await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+        await tester.tap(find.byKey(const Key('kube.action.confirm')));
+        await waitFor(tester, const Key('kube.action.dryRunOk'), 'dry-run');
+        change(api);
+        await tester.tap(find.byKey(const Key('kube.action.confirm')));
+        await pumpUntil(
+          tester,
+          () => find.textContaining('Job-nya tidak dibuat').evaluate()
+              .isNotEmpty,
+          reason: 'penolakan tampil',
+        );
+        expect(dry(), hasLength(1));
+        expect(real(), isEmpty);
+        await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+        await pumpUntil(tester, () => !runner.busy, reason: 'aksi selesai');
+        await stop(tester);
+      });
+    }
+
     Future<void> runNow(WidgetTester tester) async {
       await tester.tap(find.byKey(const Key('kube.cronjob.run')));
       await confirmBothSteps(tester);

@@ -73,6 +73,22 @@ class ActionRecord {
   );
 }
 
+/// Sejauh mana permintaan nyata sebuah aksi sampai ke cluster, untuk pesan
+/// [ActionLog.finish] yang gagal.
+enum ActionSent {
+  /// Dry-run, atau batal sebelum permintaan nyata dikirim.
+  notSent,
+
+  /// Terkirim dan ditolak server: tidak ada yang berubah.
+  rejected,
+
+  /// Terkirim, hasilnya tidak diketahui.
+  uncertain,
+
+  /// Terkirim dan diterapkan.
+  applied,
+}
+
 /// Catatan tidak bisa ditulis atau dibuka. Aksi yang belum tercatat tidak
 /// boleh dijalankan.
 class ActionLogUnavailable implements Exception {
@@ -142,14 +158,14 @@ class ActionLog {
 
   /// Catat hasil aksi [id]. Melempar [ActionLogUnavailable] bila gagal.
   ///
-  /// [sent]: permintaan nyata sudah dikirim ke cluster. false untuk dry-run
-  /// dan aksi yang batal sebelum dikirim, supaya pesan gagalnya tidak
-  /// menyebut aksinya sudah dijalankan.
+  /// [sent]: sejauh mana permintaan nyatanya sampai ke cluster, supaya pesan
+  /// gagalnya tidak menyebut aksinya sudah dijalankan padahal belum, atau
+  /// sebaliknya.
   Future<void> finish(
     String id,
     ActionOutcome o, {
     String? detail,
-    bool sent = true,
+    ActionSent sent = ActionSent.applied,
   }) async {
     final line = <String, Object?>{
       't': 'finish',
@@ -163,14 +179,26 @@ class ActionLog {
       // batal, agar pengguna tidak mengulangnya.
       await _append(
         line,
-        failure: (where) => sent
-            ? 'Aksinya sudah dijalankan, tetapi hasilnya tidak bisa dicatat '
-                  'ke $where. Periksa keadaan objeknya di cluster sebelum '
-                  'mencoba lagi, lalu periksa ruang disk dan izin folder itu.'
-            : 'Hasilnya tidak bisa dicatat ke $where. Belum ada perubahan '
-                  'nyata yang dikirim ke cluster, dan aksinya tidak '
-                  'dilanjutkan. Periksa ruang disk dan izin folder itu, lalu '
-                  'coba lagi.',
+        failure: (where) => switch (sent) {
+          ActionSent.applied =>
+            'Aksinya sudah dijalankan, tetapi hasilnya tidak bisa dicatat ke '
+                '$where. Periksa keadaan objeknya di cluster sebelum mencoba '
+                'lagi, lalu periksa ruang disk dan izin folder itu.',
+          ActionSent.uncertain =>
+            'Permintaannya sudah terkirim tetapi hasilnya tidak pasti, dan '
+                'itu tidak bisa dicatat ke $where. Periksa keadaan objeknya '
+                'di cluster sebelum mencoba lagi, lalu periksa ruang disk dan '
+                'izin folder itu.',
+          ActionSent.rejected =>
+            'Server menolak permintaannya, jadi tidak ada yang berubah, '
+                'tetapi penolakan itu tidak bisa dicatat ke $where. Periksa '
+                'ruang disk dan izin folder itu.',
+          ActionSent.notSent =>
+            'Hasilnya tidak bisa dicatat ke $where. Belum ada perubahan '
+                'nyata yang dikirim ke cluster, dan aksinya tidak '
+                'dilanjutkan. Periksa ruang disk dan izin folder itu, lalu '
+                'coba lagi.',
+        },
       );
     } finally {
       _running.remove(id);

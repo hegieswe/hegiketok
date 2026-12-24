@@ -279,7 +279,7 @@ class _ActionDialogState extends State<_ActionDialog> {
                 TextSpan(
                   children: [
                     TextSpan(
-                      text: 'Ketik nama ${spec.type.kind} untuk melanjutkan: ',
+                      text: 'Ketik nama ${spec.typedKind} untuk melanjutkan: ',
                     ),
                     TextSpan(
                       text: expected,

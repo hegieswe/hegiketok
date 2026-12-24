@@ -491,6 +491,63 @@ void main() {
       },
     );
 
+    test('confirmName: di Produksi yang diketik nama itu, bukan nama objek '
+        'target; dicatat di izin dan ditegakkan saat dipakai', () async {
+      level = ProtectionLevel.production;
+      const jobs = KubeResourceType(
+        group: 'batch',
+        version: 'v1',
+        kind: 'Job',
+        plural: 'jobs',
+        namespaced: true,
+      );
+      final job = mutationTarget(
+        'create',
+        jobs,
+        namespace: 'shop',
+        name: 'backup-manual-x1y2z',
+      );
+      expect(
+        access.check(KubeAction.mutate, target: job, confirmName: 'backup'),
+        isA<NeedsTypedName>().having((d) => d.expected, 'expected', 'backup'),
+      );
+      // Nama Job-nya sendiri tidak diterima.
+      final wrong = await access.request(
+        KubeAction.mutate,
+        target: job,
+        typedName: 'backup',
+        confirmName: 'backup',
+        confirm: (_) async => const TypedName('backup-manual-x1y2z'),
+      );
+      expect(wrong, isNull);
+      final g = await access.request(
+        KubeAction.mutate,
+        target: job,
+        typedName: 'backup',
+        confirmName: 'backup',
+        confirm: (d) async {
+          asked.add(d);
+          return const TypedName('backup');
+        },
+      );
+      expect((asked.single as NeedsTypedName).expected, 'backup');
+      expect(g, isNotNull);
+      expect((g!.typedName, g.confirmName), ('backup', 'backup'));
+      g.consume(KubeAction.mutate);
+      g.recheck();
+      // typedName yang tidak sama dengan confirmName: tanpa bertanya.
+      expect(
+        await access.request(
+          KubeAction.mutate,
+          target: job,
+          typedName: 'backup-manual-x1y2z',
+          confirmName: 'backup',
+          confirm: (_) async => fail('tidak boleh bertanya'),
+        ),
+        isNull,
+      );
+    });
+
     group('mutationTarget', () {
       test('format tetap: verb, grup/versi/resource/subresource, '
           'namespace/nama', () {

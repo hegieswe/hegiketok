@@ -18,6 +18,7 @@ import 'dart:math';
 import 'action_runner.dart';
 import 'cron_schedule.dart';
 import 'kube_client.dart';
+import 'kube_errors.dart';
 import 'protection.dart';
 
 /// CronJob `batch/v1`.
@@ -270,6 +271,38 @@ String manualJobSuffix([Random? random]) {
   ]);
 }
 
+/// CronJob [shown] dibaca ulang tepat sebelum Job dibuat darinya: alasan
+/// menolak bila sudah dihapus, diganti objek baru bernama sama (uid), atau
+/// spec-nya diubah (generation; status yang berubah tiap jadwal tidak
+/// dihitung); null bila masih yang dilihat. Membuat Job tidak punya
+/// prasyarat di server, jadi ini satu-satunya penjaga template yang basi.
+Future<String?> cronJobChangedReason(
+  KubeClient client,
+  Map<String, dynamic> shown,
+  KubeResourceType cronJobType,
+) async {
+  final cj = _name(shown);
+  final ns = _namespace(shown);
+  const tail = ', jadi Job-nya tidak dibuat. Periksa CronJob-nya lalu '
+      'jalankan lagi.';
+  final Map<String, dynamic> now;
+  try {
+    now = await client.getJson(cronJobType.path(namespace: ns, name: cj));
+  } catch (e) {
+    final f = e is KubeFailure ? e : describeKubeError(e);
+    return f.kind == KubeFailureKind.notFound
+        ? 'CronJob $cj sudah dihapus$tail'
+        : 'CronJob $cj tidak bisa dibaca ulang (${f.message})$tail';
+  }
+  if (_meta(now)['uid'] != _meta(shown)['uid']) {
+    return 'CronJob $cj sudah diganti objek baru bernama sama$tail';
+  }
+  if (_meta(now)['generation'] != _meta(shown)['generation']) {
+    return 'CronJob $cj berubah sejak dilihat (spec-nya diubah)$tail';
+  }
+  return null;
+}
+
 /// Buat Job dari [cronJob] sekarang, bernama [manualJobName] dengan
 /// [suffix]. [cronJobType] untuk apiVersion ownerReferences.
 KubeActionSpec runNowSpec(
@@ -315,6 +348,11 @@ KubeActionSpec runNowSpec(
             'berlaku untuk Job manual, jadi keduanya jalan bersamaan.',
     ],
     logNote: 'job=$job',
+    // Nama Job-nya acak: di Produksi yang diketik nama CronJob-nya, objek
+    // yang ditindak pengguna.
+    confirmName: cj,
+    confirmKind: 'CronJob',
+    verify: (client) => cronJobChangedReason(client, cronJob, cronJobType),
     build: () {
       final name = manualJobName(cj, suffix);
       final tpl = _map(spec['jobTemplate']);

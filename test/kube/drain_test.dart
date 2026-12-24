@@ -425,6 +425,55 @@ void main() {
       expect(api.mutations, isEmpty);
     });
 
+    test('mode hanya-baca dinyalakan lalu dimatikan lagi di antara dua '
+        'permintaan: persetujuannya tetap gugur', () async {
+      final plan0 = plan();
+      final spec = DrainRun(
+        runner,
+        plan0,
+        node: node(),
+        includeUnmanaged: false,
+        allowEmptyDir: false,
+      ).approvalSpec();
+      final (:approval, :refused) = await runner.approveScoped(_Ctx(), spec, [
+        for (final p in plan0.evict) evictionSpec(p, node: _node),
+      ]);
+      expect(refused, isNull);
+      final first = await approval!.dryRun(
+        evictionSpec(plan0.evict.first, node: _node),
+      );
+      expect(first.failure, isNull);
+      globalReadOnly = true;
+      access.refresh();
+      globalReadOnly = false;
+      access.refresh();
+      expect(approval.deniedReason, isNotNull);
+      final next = await approval.dryRun(
+        evictionSpec(plan0.evict.last, node: _node),
+      );
+      expect(next.failure, isA<ActionDenied>());
+      expect(
+        api.mutations.where((m) => _isEviction(m, plan0.evict.last.name)),
+        isEmpty,
+      );
+      approval.close();
+    });
+
+    test('approveScoped menolak langkah yang lebih ketat daripada '
+        'persetujuannya', () async {
+      final plan0 = plan();
+      final cordon = cordonSpec(node(), on: true);
+      final (:approval, :refused) = await runner.approveScoped(
+        _Ctx(),
+        cordon,
+        [for (final p in plan0.evict) evictionSpec(p, node: _node)],
+      );
+      expect(approval, isNull);
+      expect(refused, isA<ActionDenied>());
+      expect(ui.asked, isEmpty);
+      expect(runner.busy, isFalse);
+    });
+
     test(
       'sewa bercakupan di tingkat akses: issueFor menolak target lain',
       () async {

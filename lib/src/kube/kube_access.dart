@@ -37,13 +37,17 @@ String? _mutationName(String target) {
   }
 }
 
-/// Yang harus diketik untuk [a] pada [target] di Produksi: nama objeknya
-/// bila [target] buatan `mutationTarget`, selain itu seluruh target.
-String _nameToType(KubeAction a, String target) => switch (a) {
-  KubeAction.mutate || KubeAction.destructive =>
-    _mutationName(target) ?? target,
-  _ => target,
-};
+/// Yang harus diketik untuk [a] pada [target] di Produksi: [confirmName]
+/// bila diberikan (objek yang ditindak pengguna, mis. CronJob untuk Job
+/// bernama acak yang dibuat darinya), lalu nama objeknya bila [target] buatan
+/// `mutationTarget`, selain itu seluruh target. [confirmName] hanya berlaku
+/// untuk aksi pengubah.
+String _nameToType(KubeAction a, String target, [String? confirmName]) =>
+    switch (a) {
+      KubeAction.mutate || KubeAction.destructive =>
+        confirmName ?? _mutationName(target) ?? target,
+      _ => target,
+    };
 
 /// Izin sekali pakai untuk satu [action] pada [target].
 final class AccessGrant {
@@ -55,6 +59,7 @@ final class AccessGrant {
     this._lease,
     this.typedName, {
     String? scope,
+    this.confirmName,
   }) : _scope = scope ?? target,
        _issuedAt = _access._clock();
 
@@ -70,6 +75,10 @@ final class AccessGrant {
   /// catatan ini yang lolos saat tingkatnya meminta ketik nama
   /// ([NeedsTypedName]), juga bila tingkatnya baru naik sesudah izin keluar.
   final String? typedName;
+
+  /// Nama yang diminta diketik bila bukan nama objek [target]; lihat
+  /// [KubeAccess.request].
+  final String? confirmName;
   final int _epoch;
   final AccessLease? _lease;
 
@@ -94,7 +103,7 @@ final class AccessGrant {
         _access._clock() - _issuedAt > lifetime) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, _scope, _epoch, typedName);
+    _access._ensure(action, _scope, _epoch, typedName, confirmName);
     _used = true;
   }
 
@@ -106,7 +115,7 @@ final class AccessGrant {
     if (!_used || (_lease?._revoked ?? false)) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, _scope, _epoch, typedName);
+    _access._ensure(action, _scope, _epoch, typedName, confirmName);
   }
 
   /// Pakai izin ini (pemeriksaan sama dengan [consume]) untuk akses yang
@@ -122,7 +131,14 @@ final class AccessGrant {
       );
     }
     consume(expected);
-    return AccessLease._(_access, action, target, _epoch, typedName);
+    return AccessLease._(
+      _access,
+      action,
+      target,
+      _epoch,
+      typedName,
+      confirmName: confirmName,
+    );
   }
 
   /// Seperti [lease], tetapi sewanya hanya mengeluarkan izin untuk target di
@@ -159,6 +175,7 @@ final class AccessGrant {
       _epoch,
       typedName,
       scope: scope,
+      confirmName: confirmName,
     );
   }
 }
@@ -177,6 +194,7 @@ final class AccessLease {
     this._epoch,
     this.typedName, {
     Set<String>? scope,
+    this.confirmName,
   }) : _allowed = scope;
 
   final KubeAccess _access;
@@ -185,6 +203,9 @@ final class AccessLease {
 
   /// Dari izin asalnya; lihat [AccessGrant.typedName].
   final String? typedName;
+
+  /// Dari izin asalnya; lihat [AccessGrant.confirmName].
+  final String? confirmName;
   final int _epoch;
 
   /// Cakupan sewa dari [AccessGrant.scopedLease]; null = sewa biasa.
@@ -201,8 +222,23 @@ final class AccessLease {
   AccessGrant issue() {
     if (_revoked) throw const AccessDenied(_expired);
     if (_allowed != null) return issueFor(target);
-    _access._ensure(action, target, _epoch, typedName);
-    return AccessGrant._(_access, action, target, _epoch, this, typedName);
+    _access._ensure(action, target, _epoch, typedName, confirmName);
+    return AccessGrant._(
+      _access,
+      action,
+      target,
+      _epoch,
+      this,
+      typedName,
+      confirmName: confirmName,
+    );
+  }
+
+  /// Sewa ini masih akan mengeluarkan izin sekarang (keputusan tingkat,
+  /// mode global, server); [AccessDenied] bila tidak. Hanya pemeriksaan.
+  void recheck() {
+    if (_revoked) throw const AccessDenied(_expired);
+    _access._ensure(action, target, _epoch, typedName, confirmName);
   }
 
   /// Izin sekali pakai untuk [requested], hanya dari sewa bercakupan dan
@@ -216,7 +252,7 @@ final class AccessLease {
         'Permintaan ini tidak termasuk yang disetujui, jadi tidak dikirim.',
       );
     }
-    _access._ensure(action, target, _epoch, typedName);
+    _access._ensure(action, target, _epoch, typedName, confirmName);
     return AccessGrant._(
       _access,
       action,
@@ -225,6 +261,7 @@ final class AccessLease {
       this,
       typedName,
       scope: target,
+      confirmName: confirmName,
     );
   }
 
@@ -289,8 +326,8 @@ final class KubeAccess extends ChangeNotifier {
   /// Untuk `mutate` dan `destructive`, [target] harus buatan
   /// `mutationTarget` (`kube_client.dart`): di Produksi yang diminta diketik
   /// hanya nama objeknya.
-  /// Target lain diketik utuh.
-  AccessDecision check(KubeAction a, {String? target}) {
+  /// Target lain diketik utuh. [confirmName]: lihat [request].
+  AccessDecision check(KubeAction a, {String? target, String? confirmName}) {
     if (_disposed) {
       return const Denied(reason: 'Tab cluster ini sudah ditutup.');
     }
@@ -304,18 +341,24 @@ final class KubeAccess extends ChangeNotifier {
       level,
       a,
       globalReadOnly: _globalReadOnly(),
-      targetName: target == null ? null : _nameToType(a, target),
+      targetName: target == null ? null : _nameToType(a, target, confirmName),
     );
   }
 
   /// Keputusan saat ini untuk [a] pada [target] masih mengizinkan izin yang
   /// mencatat [typedName]. Dipanggil setiap izin dipakai, dengan tingkat yang
   /// berlaku detik itu.
-  void _ensure(KubeAction a, String target, int epoch, String? typedName) {
+  void _ensure(
+    KubeAction a,
+    String target,
+    int epoch,
+    String? typedName, [
+    String? confirmName,
+  ]) {
     // Dicatat lebih dulu, supaya pergantian jalur tidak terlewat bila
     // aksinya juga sedang ditolak.
     final current = _currentEpoch();
-    switch (check(a, target: target)) {
+    switch (check(a, target: target, confirmName: confirmName)) {
       case Denied(:final reason):
         throw AccessDenied(reason);
       case NeedsTypedName(:final expected) when typedName != expected:
@@ -348,15 +391,20 @@ final class KubeAccess extends ChangeNotifier {
   /// [typedName]: nama yang akan diminta dialog pemanggil. Bila diisi dan
   /// berbeda dengan nama untuk [target], hasilnya null tanpa bertanya: dialog
   /// tidak boleh meminta nama yang lain dari yang ditegakkan di sini.
+  ///
+  /// [confirmName]: untuk aksi pengubah, nama yang diketik di Produksi bila
+  /// bukan nama objek [target] (Job dari CronJob: nama CronJob-nya). Ikut
+  /// tercatat di izin dan ditegakkan setiap izin dipakai.
   Future<AccessGrant?> request(
     KubeAction a, {
     required String target,
     String? typedName,
+    String? confirmName,
     required Future<Confirmation?> Function(AccessDecision) confirm,
   }) async {
-    var decision = check(a, target: target);
+    var decision = check(a, target: target, confirmName: confirmName);
     if (decision is Denied) return null;
-    final expected = _nameToType(a, target);
+    final expected = _nameToType(a, target, confirmName);
     if (typedName != null && typedName != expected) return null;
     final epoch = _currentEpoch();
     Confirmation? answer;
@@ -364,13 +412,21 @@ final class KubeAccess extends ChangeNotifier {
       answer = await confirm(decision);
       if (answer == null) return null;
       if (_currentEpoch() != epoch) return null;
-      decision = check(a, target: target);
+      decision = check(a, target: target, confirmName: confirmName);
     }
     final typed = switch (answer) {
       TypedName(:final text) when text == expected => text,
       _ => null,
     };
-    AccessGrant grant() => AccessGrant._(this, a, target, epoch, null, typed);
+    AccessGrant grant() => AccessGrant._(
+      this,
+      a,
+      target,
+      epoch,
+      null,
+      typed,
+      confirmName: confirmName,
+    );
     return switch (decision) {
       Allowed() || NeedsClick() => grant(),
       NeedsTypedName(expected: final e) when typed == e => grant(),

@@ -91,11 +91,9 @@ class _BrokenFinishLog extends ActionLog {
     String id,
     ActionOutcome o, {
     String? detail,
-    bool sent = true,
+    ActionSent sent = ActionSent.applied,
   }) async {
-    throw ActionLogUnavailable(
-      sent ? 'catatan rusak: sudah dikirim' : 'catatan rusak: belum dikirim',
-    );
+    throw ActionLogUnavailable('catatan rusak: ${sent.name}');
   }
 }
 
@@ -579,6 +577,25 @@ void main() {
       expect(api.mutations, isEmpty);
     });
 
+    test('tingkat naik ke Produksi selagi dry-run berjalan: hasil dry-run '
+        'tidak ditawarkan, karena izinnya toh tidak akan lolos', () async {
+      ui.onAsk = (a) {
+        if (a.dryRun != null) return;
+        api.latency = const Duration(milliseconds: 300);
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 100),
+            () => level = ProtectionLevel.production,
+          ),
+        );
+      };
+      final r = await runner.run(c, scale(4));
+      expect(r, isA<ActionDenied>(), reason: '$r');
+      expect((r as ActionDenied).reason, contains('diketik'));
+      expect(ui.asked, hasLength(1), reason: 'hasil dry-run tidak ditawarkan');
+      expect(real(), isEmpty);
+    });
+
     test('mode global menyala selagi dry-run berjalan', () async {
       ui.onAsk = (a) {
         if (a.dryRun != null) return;
@@ -624,7 +641,9 @@ void main() {
     expect(runner.busy, isTrue);
     final results = await Future.wait([first, second]);
     expect(results[0], isA<ActionDone>());
-    expect(results[1], isA<ActionDenied>());
+    // Klik kedua tidak menampilkan apa-apa: batal, bukan penolakan.
+    expect(results[1], isA<ActionCancelled>());
+    expect(ui.shown, hasLength(1));
     expect(real(), hasLength(1));
     expect(api.mutations, hasLength(2));
     expect(runner.busy, isFalse);
@@ -700,7 +719,77 @@ void main() {
     api.rejectNextMutation(422, 'Invalid', 'tidak sah');
     final r = await broken.run(c, scale(3));
     expect(r, isA<ActionFailed>());
-    expect(r.logProblem, 'catatan rusak: belum dikirim');
+    expect(r.logProblem, 'catatan rusak: notSent');
+  });
+
+  Future<ActionRunner> brokenAfterDryRun() async {
+    // Catatan rusak hanya untuk hasil permintaan nyata.
+    var finishes = 0;
+    final log2 = _CountingLog(logPath, onFinish: () {
+      if (++finishes == 2) throw const ActionLogUnavailable('-');
+    });
+    final broken = ActionRunner(
+      session,
+      access,
+      () async => _SentLog(log2),
+      ui: ui,
+    );
+    addTearDown(broken.dispose);
+    return broken;
+  }
+
+  test('permintaan nyata ditolak server lalu hasilnya tidak bisa dicatat: '
+      'pesannya bilang ditolak, bukan sudah dijalankan', () async {
+    final broken = await brokenAfterDryRun();
+    ui.onAsk = (a) {
+      if (a.dryRun != null) {
+        api.rejectNextMutation(409, 'Conflict', 'the object has been modified');
+      }
+    };
+    final r = await broken.run(c, scale(3));
+    expect(r, isA<ActionFailed>());
+    expect(r.logProblem, 'rejected');
+  });
+
+  test('permintaan nyata tidak pasti lalu hasilnya tidak bisa dicatat: '
+      'pesannya bilang tidak pasti', () async {
+    final broken = await brokenAfterDryRun();
+    ui.onAsk = (a) {
+      if (a.dryRun != null) api.dropNextMutationAfterBody = true;
+    };
+    final r = await broken.run(c, scale(3));
+    expect(r, isA<ActionUncertain>());
+    expect(r.logProblem, 'uncertain');
+  });
+
+  test('galat lain saat mencatat keberhasilan tidak membuat perubahan yang '
+      'sudah diterapkan dilaporkan gagal', () async {
+    var finishes = 0;
+    final log2 = _CountingLog(logPath, onFinish: () {
+      if (++finishes == 2) throw StateError('disk penuh');
+    });
+    final r2 = ActionRunner(session, access, () async => log2, ui: ui);
+    addTearDown(r2.dispose);
+    final r = await r2.run(c, scale(3));
+    expect(r, isA<ActionDone>());
+    expect(r.logProblem, contains('disk penuh'));
+    expect(real(), hasLength(1));
+    // Tidak ada baris "failed" kedua.
+    expect(logLines().where((l) => l['outcome'] == 'failed'), isEmpty);
+  });
+
+  test('sambungan ditutup selagi dialog hasil terbuka: tidak dikirim, '
+      'dicatat batal', () async {
+    ui.onAsk = (a) {
+      if (a.dryRun != null) session.client!.close();
+    };
+    final r = await runner.run(c, scale(3));
+    expect(r, isA<ActionDenied>(), reason: '$r');
+    expect((r as ActionDenied).reason, contains('tidak ada yang dikirim'));
+    expect(real(), isEmpty);
+    final last = logLines().last;
+    expect(last['t'], 'finish');
+    expect(last['outcome'], 'cancelled');
   });
 
   test('hasil tidak bisa dicatat setelah dry-run berhasil: tidak dilanjutkan',
@@ -771,10 +860,38 @@ void main() {
       build: s.build,
     );
     final r = await runner.run(c, wrong);
-    expect(r, isA<ActionFailed>());
+    // Tidak ada yang dikirim: bukan "ditolak server".
+    expect(r, isA<ActionDenied>());
+    expect((r as ActionDenied).reason, contains('tidak bisa disiapkan'));
     expect(ui.asked, isEmpty);
     expect(api.mutations, isEmpty);
   });
+}
+
+/// Meneruskan ke [inner]; galat `finish` diganti nama [ActionSent]-nya.
+class _SentLog implements ActionLog {
+  _SentLog(this.inner);
+  final ActionLog inner;
+
+  @override
+  Future<void> finish(
+    String id,
+    ActionOutcome o, {
+    String? detail,
+    ActionSent sent = ActionSent.applied,
+  }) async {
+    try {
+      await inner.finish(id, o, detail: detail, sent: sent);
+    } on ActionLogUnavailable {
+      throw ActionLogUnavailable(sent.name);
+    }
+  }
+
+  @override
+  Future<String> begin(ActionRecord r) => inner.begin(r);
+
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }
 
 class _CountingLog extends ActionLog {
@@ -786,7 +903,7 @@ class _CountingLog extends ActionLog {
     String id,
     ActionOutcome o, {
     String? detail,
-    bool sent = true,
+    ActionSent sent = ActionSent.applied,
   }) async {
     onFinish();
     await super.finish(id, o, detail: detail, sent: sent);
