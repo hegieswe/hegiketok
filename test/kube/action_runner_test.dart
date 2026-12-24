@@ -196,6 +196,9 @@ void main() {
     );
   }
 
+  String metaOf(KubeResourceType t, String? ns, String name, String key) =>
+      api.object(t, ns, name)!['metadata'][key] as String;
+
   KubeActionSpec scale(int replicas) => KubeActionSpec(
     action: KubeAction.mutate,
     verb: 'patch',
@@ -210,6 +213,14 @@ void main() {
       name: 'api',
       subresource: 'scale',
       body: {
+        'metadata': {
+          'resourceVersion': metaOf(
+            _deployments,
+            'shop',
+            'api',
+            'resourceVersion',
+          ),
+        },
         'spec': {'replicas': replicas},
       },
     ),
@@ -226,6 +237,9 @@ void main() {
       _nodes,
       name: 'k3d-hegilab-agent-1',
       body: {
+        'metadata': {
+          'uid': metaOf(_nodes, null, 'k3d-hegilab-agent-1', 'uid'),
+        },
         'spec': {'unschedulable': true},
       },
     ),

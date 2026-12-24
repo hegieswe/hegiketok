@@ -308,9 +308,9 @@ enum PatchKind {
 
 /// Satu permintaan pengubah untuk [KubeClient.mutate]: satu objek, satu
 /// metode. Dibuat lewat konstruktor bernamanya, yang menolak
-/// ([ArgumentError]) permintaan tanpa prasyarat: hapus dan eviction butuh
-/// `uid` atau `resourceVersion`, update butuh `metadata.resourceVersion`, dan
-/// nama di body harus sama dengan [name].
+/// ([ArgumentError]) permintaan tanpa prasyarat: hapus, eviction, dan patch
+/// butuh `uid` atau `resourceVersion`, dan nama objek baru di body harus sama
+/// dengan [name].
 class MutationRequest {
   MutationRequest._(
     this.method,
@@ -352,8 +352,33 @@ class MutationRequest {
     return jsonEncode(body);
   }
 
+  static bool _patchGuarded(Object body) {
+    bool filled(Object? v) => v is String && v.isNotEmpty;
+    if (body is List) {
+      return body.any(
+        (op) =>
+            op is Map &&
+            op['op'] == 'test' &&
+            const {
+              '/metadata/resourceVersion',
+              '/metadata/uid',
+            }.contains(op['path']) &&
+            filled(op['value']),
+      );
+    }
+    final meta = (body as Map)['metadata'];
+    return meta is Map &&
+        (filled(meta['uid']) || filled(meta['resourceVersion']));
+  }
+
   /// PATCH [body] ke objek (atau [subresource]-nya, mis. `scale`). Body
   /// [PatchKind.json] berupa daftar operasi, selain itu objek.
+  ///
+  /// Body wajib membawa prasyarat, supaya patch hanya berlaku untuk objek
+  /// yang dilihat: `metadata.uid` atau `metadata.resourceVersion` (merge,
+  /// strategic), atau operasi `test` pada `/metadata/resourceVersion` atau
+  /// `/metadata/uid` (JSON patch). [unconditional] melepas syarat itu secara
+  /// sadar.
   factory MutationRequest.patch(
     KubeResourceType type, {
     String? namespace,
@@ -362,9 +387,15 @@ class MutationRequest {
     required Object body,
     PatchKind patch = PatchKind.merge,
     Map<String, String> query = const {},
+    bool unconditional = false,
   }) {
     if (patch == PatchKind.json ? body is! List : body is! Map) {
       throw ArgumentError('Bentuk body tidak cocok dengan jenis patch-nya.');
+    }
+    if (!unconditional && !_patchGuarded(body)) {
+      throw ArgumentError(
+        'Patch butuh prasyarat metadata.uid atau metadata.resourceVersion.',
+      );
     }
     return MutationRequest._(
       'PATCH',
@@ -376,36 +407,6 @@ class MutationRequest {
       patch: patch,
       query: query,
       verb: 'patch',
-    );
-  }
-
-  /// PUT objek utuh. [body] wajib membawa `metadata.resourceVersion` yang
-  /// dimuat, jadi objek yang sudah berubah di server tidak tertimpa (409).
-  factory MutationRequest.update(
-    KubeResourceType type, {
-    String? namespace,
-    required String name,
-    String? subresource,
-    required Map<String, dynamic> body,
-    Map<String, String> query = const {},
-  }) {
-    final meta = body['metadata'];
-    final rv = meta is Map ? meta['resourceVersion'] : null;
-    if (rv is! String || rv.isEmpty) {
-      throw ArgumentError('Update butuh metadata.resourceVersion.');
-    }
-    if (meta['name'] != null && meta['name'] != name) {
-      throw ArgumentError('Nama di body berbeda dengan targetnya.');
-    }
-    return MutationRequest._(
-      'PUT',
-      type,
-      namespace: namespace,
-      name: name,
-      subresource: subresource,
-      body: body,
-      query: query,
-      verb: 'update',
     );
   }
 
@@ -1042,6 +1043,9 @@ class KubeClient {
       text,
     ]);
 
+    // Sambungan yang sudah ditutup: tidak ada yang dikirim, dan izinnya
+    // tidak terpakai.
+    if (_closed) throw _closedDenied;
     final use = _mutationUses[grant];
     if (dryRun) {
       if (use == null) {
@@ -1050,6 +1054,9 @@ class KubeClient {
       } else if (use.spent) {
         throw _grantSpent;
       } else {
+        // Dry-run yang terakhir yang berlaku: bila yang ini gagal, permintaan
+        // nyata tidak boleh bersandar pada dry-run lama yang berhasil.
+        use.checked = null;
         grant.recheck();
       }
     } else {
@@ -1060,7 +1067,6 @@ class KubeClient {
       use.spent = true;
       grant.recheck();
     }
-    if (_closed) throw _closedFailure;
 
     var sent = false;
     try {
@@ -1136,6 +1142,10 @@ class KubeClient {
     return d is Map && d['retryAfterSeconds'] != null;
   }
 
+  static const _closedDenied = AccessDenied(
+    'Sambungan ke cluster ini sudah ditutup, jadi tidak ada yang dikirim. '
+    'Buka lagi setelah cluster tersambung, lalu ulangi dari awal.',
+  );
   static const _wrongAction = AccessDenied(
     'Izin ini untuk aksi lain. Ulangi dari awal.',
   );
@@ -1927,6 +1937,15 @@ class KubeClient {
     if (token != null && token.isNotEmpty) {
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
+    // Diperiksa sebelum body ditulis ke permintaan, tidak bersandar pada
+    // `add` yang baru mengirim belakangan.
+    try {
+      beforeSend?.call();
+    } catch (_) {
+      req.done.ignore();
+      req.abort();
+      rethrow;
+    }
     if (body != null) {
       req.headers.set(HttpHeaders.contentTypeHeader, contentType);
       req.contentLength = body.length;
@@ -1937,13 +1956,6 @@ class KubeClient {
       // `Connection: close` yang ikut terpasang diganti oleh [upgrade].
       req.persistentConnection = false;
       upgrade.forEach(req.headers.set);
-    }
-    try {
-      beforeSend?.call();
-    } catch (_) {
-      req.done.ignore();
-      req.abort();
-      rethrow;
     }
     final res = await req.close();
     if (d.expired) throw d.error;

@@ -120,6 +120,13 @@ void main() {
     await api.close();
   });
 
+  /// uid objek di fake (prasyarat patch).
+  String uidOf(KubeResourceType t, String? ns, String name) =>
+      api.object(t, ns, name)?['metadata']['uid'] as String? ?? 'tidak-ada';
+
+  String rvOf(KubeResourceType t, String? ns, String name) =>
+      api.object(t, ns, name)!['metadata']['resourceVersion'] as String;
+
   MutationRequest labelPod(String name, {String value = 'b'}) =>
       MutationRequest.patch(
         _pods,
@@ -127,6 +134,7 @@ void main() {
         name: name,
         body: {
           'metadata': {
+            'uid': uidOf(_pods, 'shop', name),
             'labels': {'tim': value},
           },
         },
@@ -162,6 +170,7 @@ void main() {
         name: 'api',
         subresource: 'scale',
         body: {
+          'metadata': {'resourceVersion': rvOf(_deployments, 'shop', 'api')},
           'spec': {'replicas': 3},
         },
       );
@@ -171,6 +180,7 @@ void main() {
           namespace: 'shop',
           name: 'api',
           body: {
+            'metadata': {'uid': uidOf(_deployments, 'shop', 'api')},
             'spec': {'replicas': 3},
           },
         ),
@@ -404,6 +414,7 @@ void main() {
         name: 'api-0',
         body: const {},
         query: const {'dryRun': 'All'},
+        unconditional: true,
       );
       final g = await grant(r);
       await expectLater(
@@ -411,6 +422,46 @@ void main() {
         throwsA(isA<ArgumentError>()),
       );
       expect(api.requestUris, isEmpty);
+    });
+
+    test('dry-run terakhir yang gagal membatalkan dry-run lama yang berhasil',
+        () async {
+      final c = client();
+      final r = labelPod('api-0');
+      final g = await grant(r);
+      await c.mutate(r, grant: g, dryRun: true);
+      api.rejectNextMutation(400, 'BadRequest', 'webhook menolak sekarang');
+      await expectLater(
+        c.mutate(r, grant: g, dryRun: true),
+        throwsA(isA<KubeFailure>()),
+      );
+      final before = api.mutations.length;
+      await expectLater(
+        c.mutate(r, grant: g, dryRun: false),
+        throwsA(isA<AccessDenied>()),
+      );
+      expect(api.mutations.length, before);
+    });
+
+    test('sambungan ditutup sesudah dry-run: permintaan nyata tidak dikirim, '
+        'ditolak sebagai tidak terkirim', () async {
+      final c = client();
+      final r = labelPod('api-0');
+      final g = await grant(r);
+      await c.mutate(r, grant: g, dryRun: true);
+      final before = api.mutations.length;
+      c.close();
+      await expectLater(
+        c.mutate(r, grant: g, dryRun: false),
+        throwsA(
+          isA<AccessDenied>().having(
+            (e) => e.reason,
+            'reason',
+            contains('tidak ada yang dikirim'),
+          ),
+        ),
+      );
+      expect(api.mutations.length, before);
     });
   });
 
@@ -464,22 +515,82 @@ void main() {
         'uid': 'uid-lama',
       });
       expect(api.object(_pods, 'shop', 'api-0'), isNotNull);
+    });
 
-      // resourceVersion update tidak bisa dibuang dari map asalnya.
-      final o = api.object(_deployments, 'shop', 'api')!;
-      final rv = o['metadata']['resourceVersion'];
-      final up = MutationRequest.update(
+    test('patch tanpa prasyarat uid/resourceVersion ditolak saat dibuat',
+        () {
+      for (final (kind, body) in <(PatchKind, Object)>[
+        (
+          PatchKind.merge,
+          {
+            'spec': {'replicas': 1},
+          },
+        ),
+        (
+          PatchKind.strategic,
+          {
+            'metadata': {'uid': ''},
+          },
+        ),
+        (
+          PatchKind.json,
+          [
+            {'op': 'replace', 'path': '/spec/replicas', 'value': 1},
+          ],
+        ),
+        (
+          PatchKind.json,
+          [
+            {'op': 'test', 'path': '/spec/replicas', 'value': 1},
+          ],
+        ),
+      ]) {
+        expect(
+          () => MutationRequest.patch(
+            _deployments,
+            namespace: 'shop',
+            name: 'api',
+            body: body,
+            patch: kind,
+          ),
+          throwsArgumentError,
+          reason: '$kind $body',
+        );
+      }
+      for (final (kind, body) in <(PatchKind, Object)>[
+        (
+          PatchKind.merge,
+          {
+            'metadata': {'resourceVersion': '5'},
+          },
+        ),
+        (
+          PatchKind.strategic,
+          {
+            'metadata': {'uid': 'u'},
+          },
+        ),
+        (
+          PatchKind.json,
+          [
+            {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '5'},
+          ],
+        ),
+      ]) {
+        MutationRequest.patch(
+          _deployments,
+          namespace: 'shop',
+          name: 'api',
+          body: body,
+          patch: kind,
+        );
+      }
+      MutationRequest.patch(
         _deployments,
         namespace: 'shop',
         name: 'api',
-        body: o,
-      );
-      (o['metadata'] as Map).remove('resourceVersion');
-      final g3 = await grant(up);
-      await c.mutate(up, grant: g3, dryRun: true);
-      expect(
-        (api.mutations.last.json! as Map)['metadata']['resourceVersion'],
-        rv,
+        body: const {'spec': <String, dynamic>{}},
+        unconditional: true,
       );
     });
 
@@ -489,18 +600,25 @@ void main() {
         PatchKind.merge: (
           'application/merge-patch+json',
           <String, dynamic>{
+            'metadata': {'uid': uidOf(_deployments, 'shop', 'api')},
             'spec': {'replicas': 3},
           },
         ),
         PatchKind.strategic: (
           'application/strategic-merge-patch+json',
           <String, dynamic>{
+            'metadata': {'uid': uidOf(_deployments, 'shop', 'api')},
             'spec': {'replicas': 4},
           },
         ),
         PatchKind.json: (
           'application/json-patch+json',
           [
+            {
+              'op': 'test',
+              'path': '/metadata/uid',
+              'value': uidOf(_deployments, 'shop', 'api'),
+            },
             {'op': 'replace', 'path': '/spec/replicas', 'value': 5},
           ],
         ),
@@ -530,6 +648,7 @@ void main() {
         name: 'api',
         subresource: 'scale',
         body: {
+          'metadata': {'resourceVersion': rvOf(_deployments, 'shop', 'api')},
           'spec': {'replicas': 0},
         },
       );
@@ -548,6 +667,7 @@ void main() {
         _nodes,
         name: 'k3d-hegilab-agent-1',
         body: {
+          'metadata': {'uid': uidOf(_nodes, null, 'k3d-hegilab-agent-1')},
           'spec': {'unschedulable': true},
         },
       );
@@ -558,47 +678,6 @@ void main() {
       expect(api.object(_nodes, null, 'k3d-hegilab-agent-1')!['spec'], {
         'unschedulable': true,
       });
-    });
-
-    test('update (PUT) membawa resourceVersion; yang basi → 409', () async {
-      final c = client();
-      final o = api.object(_deployments, 'shop', 'api')!;
-      final r = MutationRequest.update(
-        _deployments,
-        namespace: 'shop',
-        name: 'api',
-        body: {
-          ...o,
-          'spec': {'replicas': 7},
-        },
-      );
-      expect((r.method, r.verb), ('PUT', 'update'));
-      final g = await grant(r);
-      await c.mutate(r, grant: g, dryRun: true);
-      await c.mutate(r, grant: g, dryRun: false);
-      expect(api.mutations.last.method, 'PUT');
-      expect(api.mutations.last.contentType, 'application/json');
-      expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 7);
-
-      // Body lama (resourceVersion basi) ditolak server.
-      final g2 = await grant(r);
-      await expectLater(
-        c.mutate(r, grant: g2, dryRun: true),
-        throwsA(
-          isA<KubeFailure>()
-              .having((f) => f.kind, 'kind', KubeFailureKind.conflict)
-              .having((f) => f.message, 'message', contains('sudah berubah')),
-        ),
-      );
-      expect(
-        () => MutationRequest.update(
-          _deployments,
-          namespace: 'shop',
-          name: 'api',
-          body: const {'metadata': <String, dynamic>{}},
-        ),
-        throwsArgumentError,
-      );
     });
 
     test(
