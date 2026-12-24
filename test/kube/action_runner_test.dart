@@ -842,8 +842,12 @@ void main() {
     expect(tab.closeNeedsConfirm, isTrue);
     expect(tab.actions.runningTitle, 'Scale Deployment api ke 3');
     // Tab belum pernah digambar: tingkatnya belum terbaca, jadi ditolak.
+    expect(tab.runningActions, [
+      ('Scale Deployment api ke 3', ActionRunner.closeWarning),
+    ]);
     expect(await running, isA<ActionDenied>());
     expect(tab.closeNeedsConfirm, isFalse);
+    expect(tab.runningActions, isEmpty);
     expect(api.mutations, isEmpty);
   });
 

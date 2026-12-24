@@ -71,6 +71,14 @@ class ClusterTab implements WorkspaceTab {
   bool get closeNeedsConfirm =>
       actions.busy || dock.items.any((i) => i.needsCloseConfirm);
 
+  /// Aksi pengubah yang berjalan di luar dock, sebagai `(judul,
+  /// peringatan)` untuk konfirmasi menutup, menyambung ulang, atau keluar.
+  /// Drain tidak ikut: item dock-nya sudah menyebutnya.
+  List<(String, String)> get runningActions => [
+    if (actions.runningTitle case final title? when !actions.scopedBusy)
+      (title, ActionRunner.closeWarning),
+  ];
+
   late final logs = LogLauncher(
     session: session,
     access: access,

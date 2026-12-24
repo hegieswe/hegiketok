@@ -7,7 +7,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_credentials.dart';
 import '../../data/host_providers.dart';
-import '../../kube/action_runner.dart' show ActionRunner;
 import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
@@ -33,6 +32,7 @@ import '../kube/cluster_dock.dart' show confirmEndDockItems;
 import '../kube/forward_view.dart' show ForwardDockItem;
 import '../kube/cluster_settings_dialog.dart' show fileNameOf;
 import '../kube/cluster_tab.dart';
+import '../kube/drain_view.dart' show DrainDockItem;
 import '../kube/global_read_only.dart';
 import '../kube/kube_exit.dart';
 import '../kube/kubectl_terminal.dart';
@@ -203,6 +203,9 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // ikut hilang.
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
+        // Aksi pengubah atau drain yang sedang berjalan terputus tanpa hasil
+        // yang pasti: tanya dulu. Port-forward dan shell tidak (spec 11).
+        if (!await _confirmExitActions()) return AppExitResponse.cancel;
         try {
           await widget.closeForExit();
         } catch (e) {
@@ -423,6 +426,25 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     fromTab: fromTab,
   );
 
+  /// Keluar dari app memutus aksi pengubah dan drain yang sedang berjalan
+  /// di tab cluster mana pun: boleh? true = keluar.
+  Future<bool> _confirmExitActions() async {
+    for (final tab in [..._tabs.whereType<ClusterTab>()]) {
+      if (!mounted) return true;
+      final ok = await confirmEndDockItems(
+        context,
+        tab.dock,
+        title: 'Keluar dari HegiKetok?',
+        action: 'Keluar',
+        where: (i) => i is DrainDockItem,
+        running: tab.runningActions,
+        note: 'Catatan aksinya akan menyebut hasilnya tidak diketahui.',
+      );
+      if (!ok) return false;
+    }
+    return true;
+  }
+
   /// Menyambung ulang [tab] dengan [next] memutus shell yang masih terbuka:
   /// boleh? Port-forward hanya ikut berakhir bila server atau jalurnya
   /// berganti.
@@ -437,6 +459,8 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
           !(kept && (i is ForwardDockItem || i is KubectlTerminalItem)),
       // Terminal kubectl tidak ditutup, hanya tidak bisa dipakai lagi.
       warning: (i) => i is KubectlTerminalItem ? i.leaveWarning : i.closeWarning,
+      // Aksi pengubah yang sedang dikirim ikut terputus.
+      running: tab.runningActions,
       note: kept && tab.activeForwards.value > 0
           ? 'Port-forward tetap terbuka; hanya koneksi yang sedang berjalan di '
                 'dalamnya yang terputus.'
@@ -554,10 +578,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       tab.dock,
       title: 'Tutup tab "${tab.title}"?',
       action: 'Tutup tab',
-      running: [
-        if (tab.actions.runningTitle case final title?)
-          (title, ActionRunner.closeWarning),
-      ],
+      running: tab.runningActions,
     );
     if (!ok || !mounted) return;
     final index = _tabs.indexOf(tab);
