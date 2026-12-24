@@ -1123,6 +1123,188 @@ void main() {
     });
   }
 
+  // Aksi workload: tombol di panel detail, dialog scale (HPA, ke 0), dan
+  // dialog rollback (revisi, diff template, konflik).
+  for (final (size, w, h) in [('', 1440.0, 900.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube aksi workload$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      final api = await labApi(tester);
+      Map<String, dynamic> template(String image, {String? hash}) => {
+            'metadata': {
+              'labels': {'app': 'checkout', 'pod-template-hash': ?hash},
+            },
+            'spec': {
+              'containers': [
+                {
+                  'name': 'app',
+                  'image': image,
+                  'ports': [
+                    {'containerPort': 8080, 'name': 'http'},
+                  ],
+                  'env': [
+                    {'name': 'LOG_LEVEL', 'value': 'info'},
+                  ],
+                },
+              ],
+            },
+          };
+      Map<String, dynamic> rs(String hash, int rev, String image,
+              {String? cause}) =>
+          {
+            'metadata': {
+              'name': 'checkout-$hash',
+              'namespace': 'default',
+              'uid': 'rs-$hash',
+              'creationTimestamp': DateTime.now()
+                  .toUtc()
+                  .subtract(Duration(days: 8 - rev))
+                  .toIso8601String(),
+              'labels': {'app': 'checkout', 'pod-template-hash': hash},
+              'annotations': {
+                'deployment.kubernetes.io/revision': '$rev',
+                'kubernetes.io/change-cause': ?cause,
+              },
+              'ownerReferences': [
+                {
+                  'apiVersion': 'apps/v1',
+                  'kind': 'Deployment',
+                  'name': 'checkout',
+                  'uid': 'dep-checkout',
+                  'controller': true,
+                },
+              ],
+            },
+            'spec': {
+              'replicas': rev == 7 ? 3 : 0,
+              'template': template(image, hash: hash),
+            },
+          };
+      api.addObjects(FakeKubeApi.deployments, [
+        {
+          'metadata': {
+            'name': 'checkout',
+            'namespace': 'default',
+            'uid': 'dep-checkout',
+            'labels': {'app': 'checkout'},
+            'annotations': {'deployment.kubernetes.io/revision': '7'},
+          },
+          'spec': {
+            'replicas': 3,
+            'selector': {
+              'matchLabels': {'app': 'checkout'},
+            },
+            'template': template('registry.example.com/shop/checkout:2.14.1'),
+          },
+          'status': {'replicas': 3, 'readyReplicas': 3},
+        },
+      ]);
+      api.addObjects(FakeKubeApi.replicaSets, [
+        rs('5d8f9', 5, 'registry.example.com/shop/checkout:2.12.0',
+            cause: 'rilis 2.12'),
+        rs('6b7c4', 6, 'registry.example.com/shop/checkout:2.13.3',
+            cause: 'perbaikan timeout pembayaran'),
+        rs('7f2a1', 7, 'registry.example.com/shop/checkout:2.14.1'),
+      ]);
+      api.addObjects(const KubeResourceType(
+        group: 'autoscaling',
+        version: 'v2',
+        kind: 'HorizontalPodAutoscaler',
+        plural: 'horizontalpodautoscalers',
+        namespaced: true,
+        verbs: ['get', 'list', 'watch'],
+      ), [
+        {
+          'metadata': {'name': 'checkout', 'namespace': 'default'},
+          'spec': {
+            'scaleTargetRef': {
+              'apiVersion': 'apps/v1',
+              'kind': 'Deployment',
+              'name': 'checkout',
+            },
+            'minReplicas': 2,
+            'maxReplicas': 8,
+          },
+        },
+      ]);
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-workload-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+      });
+      await pumpCluster(tester, theme, api,
+          namespace: 'default',
+          width: w,
+          height: h,
+          waitRows: false,
+          extraOverrides: [actionLogProvider.overrideWith((ref) async => log)]);
+      Future<void> until(Key key, String reason) => pumpUntil(
+          tester, () => find.byKey(key).evaluate().isNotEmpty,
+          reason: reason);
+      await until(const Key('kube.nav.apps/deployments'), 'navigasi');
+      await tester.tap(find.byKey(const Key('kube.nav.apps/deployments')));
+      await pumpUntil(tester, () => find.text('checkout').evaluate().isNotEmpty,
+          reason: 'deployment');
+      await tester.tap(find.text('checkout'));
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-workload-detail$tag-$theme');
+
+      // Scale: HPA, jumlah baru, lalu ke 0 (destruktif).
+      await tester.tap(find.byKey(const Key('kube.workload.scale')));
+      await until(const Key('kube.scale.hpa'), 'HPA');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-scale$tag-$theme');
+      final input = find.byKey(const Key('kube.scale.input'));
+      await tester.enterText(input, '5');
+      await pumpReal(tester, 5);
+      await shoot(tester, 'kube-scale-5$tag-$theme');
+      await tester.enterText(input, 'lima');
+      await pumpReal(tester, 5);
+      await shoot(tester, 'kube-scale-invalid$tag-$theme');
+      await tester.enterText(input, '0');
+      await pumpReal(tester, 5);
+      await shoot(tester, 'kube-scale-zero$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await until(const Key('kube.action.dialog'), 'dialog izin');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-scale-step1$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.cancel')));
+      await pumpReal(tester, 10);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await pumpReal(tester, 10);
+
+      // Rollback: daftar revisi, diff, langkah 1, lalu konflik.
+      await tester.tap(find.byKey(const Key('kube.workload.rollback')));
+      await until(const Key('kube.rollback.rev.5'), 'revisi');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-rollback$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.6')));
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-rollback-diff$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await until(const Key('kube.action.dialog'), 'dialog izin rollback');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-rollback-step1$tag-$theme');
+      // Deployment berubah sebelum dry-run.
+      final other =
+          api.object(FakeKubeApi.deployments, 'default', 'checkout')!;
+      (other['metadata']['labels'] as Map)['rilis'] = 'kanari';
+      api.emit(FakeKubeApi.deployments, other);
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.action.result'), 'ditolak');
+      await pumpReal(tester, 10);
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await until(const Key('kube.rollback.conflict'), 'konflik');
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-rollback-conflict$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await pumpReal(tester, 10);
+
+      await closeCluster(tester, api);
+      await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+    });
+  }
+
   Future<void> openOverview(WidgetTester tester) async {
     await tester.tap(find.byKey(const Key('kube.nav.overview')));
     await pumpUntil(

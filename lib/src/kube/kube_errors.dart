@@ -322,6 +322,14 @@ KubeFailure _fromTransport(KubeTransportException e) {
 final _cannotVerb = RegExp(r'cannot (\S+) resource');
 final _inNamespace = RegExp(r'in the namespace "([^"]*)"');
 
+/// Pesan JSON patch `test` atas `/metadata/resourceVersion` yang gagal
+/// (evanphx/json-patch v4/v5 di API server).
+final _staleTest = RegExp(
+  r'test(ing value)? .*/metadata/resourceVersion|'
+  r'/metadata/resourceVersion.*\btest failed',
+  caseSensitive: false,
+);
+
 KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
   final f = _describeApi(e, context);
   if (e.warnings.isEmpty) return f;
@@ -517,6 +525,16 @@ KubeFailure _describeApi(KubeApiException e, KubeContext? context) {
         KubeFailureKind.gone,
         'Data yang dipantau sudah kedaluwarsa di server.',
         hint: 'Daftar perlu dimuat ulang.',
+        status: code,
+      );
+    case 422 when serverMsg != null && _staleTest.hasMatch(serverMsg):
+      // Operasi JSON patch `test` atas resourceVersion gagal (rollback):
+      // objeknya sudah berubah, sama artinya dengan 409.
+      return KubeFailure(
+        KubeFailureKind.conflict,
+        'Objek sudah berubah di server sejak terakhir dimuat, jadi '
+        'perubahan ini tidak diterapkan.',
+        hint: 'Muat ulang, lalu ulangi perubahan.',
         status: code,
       );
     case 422:

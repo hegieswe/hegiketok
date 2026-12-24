@@ -1,0 +1,531 @@
+// Aksi workload (spec 7.3 "Aksi"): restart rollout, scale, dan rollback
+// Deployment, sebagai fungsi murni yang menghasilkan [KubeActionSpec].
+// Semuanya dijalankan lewat ActionRunner tab (RBAC → izin → catatan →
+// dry-run → permintaan nyata), tidak pernah langsung ke `KubeClient.mutate`.
+//
+// Prasyarat (spec 7.2 butir 4): setiap permintaan membawa resourceVersion
+// objek yang dilihat pengguna, jadi objek yang sudah berubah di server
+// ditolak (409, atau 422 dari `test` JSON patch yang dipetakan ke conflict)
+// dan tidak ada yang diterapkan.
+//
+// - Restart: merge patch anotasi `kubectl.kubernetes.io/restartedAt` di
+//   template pod, seperti `kubectl rollout restart`.
+// - Scale: merge patch ke subresource `scale`. resourceVersion-nya diambil
+//   dari objek yang dilihat, bukan dari GET `scale` yang baru: Scale adalah
+//   tampilan objek yang sama dengan resourceVersion yang sama, dan GET baru
+//   justru akan menerima perubahan yang belum dilihat pengguna.
+// - Rollback: JSON patch `test /metadata/resourceVersion` lalu
+//   `replace /spec/template` dengan template ReplicaSet revisi tujuan tanpa
+//   label `pod-template-hash`.
+import 'kube_client.dart';
+import 'kube_errors.dart';
+import 'kube_yaml.dart' show toYaml;
+import 'line_diff.dart';
+import 'protection.dart';
+import 'action_runner.dart';
+
+/// Anotasi template pod yang diisi `kubectl rollout restart`.
+const kRestartedAt = 'kubectl.kubernetes.io/restartedAt';
+
+/// Anotasi nomor revisi pada Deployment dan ReplicaSet-nya.
+const kRevisionAnnotation = 'deployment.kubernetes.io/revision';
+
+const _changeCause = 'kubernetes.io/change-cause';
+const _hashLabel = 'pod-template-hash';
+
+// ------------------------------------------------------------------ bantuan
+
+Map<String, dynamic> _map(Object? v) =>
+    v is Map ? v.cast<String, dynamic>() : const {};
+
+String _str(Object? v) => v is String ? v : '';
+
+Map<String, dynamic> _meta(Map<String, dynamic> o) => _map(o['metadata']);
+
+String _name(Map<String, dynamic> o) => _str(_meta(o)['name']);
+
+String? _namespace(Map<String, dynamic> o) {
+  final ns = _meta(o)['namespace'];
+  return ns is String && ns.isNotEmpty ? ns : null;
+}
+
+/// resourceVersion objek; [ArgumentError] bila tidak ada (tanpanya tidak ada
+/// prasyarat, jadi permintaan tidak dibuat).
+String _rv(Map<String, dynamic> o) {
+  final rv = _meta(o)['resourceVersion'];
+  if (rv is! String || rv.isEmpty) {
+    throw ArgumentError('objeknya tidak membawa resourceVersion');
+  }
+  return rv;
+}
+
+bool _is(KubeResourceType t, String group, String kind) =>
+    t.group == group && t.kind == kind;
+
+Object? _copy(Object? v) => switch (v) {
+  Map() => <String, dynamic>{
+    for (final e in v.entries) '${e.key}': _copy(e.value),
+  },
+  List() => [for (final e in v) _copy(e)],
+  _ => v,
+};
+
+bool _same(Object? a, Object? b) {
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (!b.containsKey(e.key) || !_same(e.value, b[e.key])) return false;
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_same(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+/// Server menolak karena objeknya sudah berubah sejak dilihat (409, atau
+/// `test` resourceVersion JSON patch yang gagal).
+bool staleObject(KubeFailure f) => f.kind == KubeFailureKind.conflict;
+
+String _two(int n) => n.toString().padLeft(2, '0');
+
+/// Waktu RFC3339 UTC tanpa pecahan detik, seperti yang ditulis kubectl:
+/// `2026-12-24T15:04:05Z`.
+String rfc3339Utc(DateTime t) {
+  final u = t.toUtc();
+  return '${u.year.toString().padLeft(4, '0')}-${_two(u.month)}-'
+      '${_two(u.day)}T${_two(u.hour)}:${_two(u.minute)}:${_two(u.second)}Z';
+}
+
+// ------------------------------------------------------------------ restart
+
+/// Tipe yang di-restart lewat template pod.
+bool _restartable(KubeResourceType t) =>
+    t.group == 'apps' &&
+    (t.kind == 'Deployment' || t.kind == 'StatefulSet' || t.kind == 'DaemonSet');
+
+/// Tombol "Restart" ditampilkan untuk [t]: yang bisa di-restart, dan Pod,
+/// ReplicaSet, serta Job (nonaktif dengan alasan dari [restartRefusal]).
+bool restartOffered(KubeResourceType t) =>
+    _restartable(t) ||
+    _is(t, '', 'Pod') ||
+    _is(t, 'apps', 'ReplicaSet') ||
+    _is(t, 'batch', 'Job');
+
+/// Alasan [obj] tidak bisa di-restart; null = bisa.
+String? restartRefusal(KubeResourceType t, Map<String, dynamic> obj) {
+  if (_is(t, '', 'Pod')) {
+    return 'Pod tidak bisa di-restart rollout. Hapus pod-nya agar dibuat '
+        'ulang oleh pemiliknya, atau restart workload pemiliknya.';
+  }
+  if (_is(t, 'apps', 'ReplicaSet')) {
+    return 'ReplicaSet tidak bisa di-restart rollout. Restart Deployment '
+        'pemiliknya.';
+  }
+  if (_is(t, 'batch', 'Job')) {
+    return 'Job tidak bisa di-restart. Jalankan Job baru (mis. dari '
+        'CronJob-nya) bila perlu dijalankan ulang.';
+  }
+  if (!_restartable(t)) return '${t.kind} tidak bisa di-restart rollout.';
+  if (_is(t, 'apps', 'Deployment') && _map(obj['spec'])['paused'] == true) {
+    return 'Deployment ini sedang di-pause (spec.paused), jadi restart tidak '
+        'akan menjalankan rollout. Lanjutkan (resume) dulu.';
+  }
+  return null;
+}
+
+/// Restart rollout [obj] (Deployment, StatefulSet, DaemonSet): anotasi
+/// [kRestartedAt] di template pod diisi [now] (UTC), dengan resourceVersion
+/// objek sebagai prasyarat.
+KubeActionSpec restartSpec(
+  KubeResourceType t,
+  Map<String, dynamic> obj,
+  DateTime now,
+) {
+  final name = _name(obj);
+  final ns = _namespace(obj);
+  final at = rfc3339Utc(now);
+  final spec = _map(obj['spec']);
+  final strategy = _str(
+    _map(spec[t.kind == 'Deployment' ? 'strategy' : 'updateStrategy'])['type'],
+  );
+  final what = '${t.kind} $name';
+  return KubeActionSpec(
+    action: KubeAction.mutate,
+    verb: 'patch',
+    type: t,
+    namespace: ns,
+    name: name,
+    title: 'Restart $what',
+    summary: t.kind == 'DaemonSet'
+        ? 'Pod $what di setiap node diganti bertahap dengan yang baru, '
+              'seperti kubectl rollout restart. Konfigurasinya tidak berubah.'
+        : 'Pod $what diganti bertahap dengan yang baru, seperti kubectl '
+              'rollout restart. Konfigurasinya tidak berubah.',
+    details: [
+      'Anotasi $kRestartedAt di template pod diisi $at.',
+      if (strategy == 'Recreate')
+        'Strategi Recreate: semua pod dihentikan dulu sebelum yang baru '
+            'dibuat, jadi layanannya sempat terputus.',
+      if (strategy == 'OnDelete')
+        'updateStrategy OnDelete: pod baru hanya dibuat setelah pod lama '
+            'dihapus.',
+      'Bila $what sudah berubah di server sejak dilihat, server menolaknya '
+          'dan tidak ada yang diubah.',
+    ],
+    logNote: '$kRestartedAt=$at',
+    build: () {
+      if (restartRefusal(t, obj) case final why?) throw ArgumentError(why);
+      return MutationRequest.patch(
+        t,
+        namespace: ns,
+        name: name,
+        body: {
+          'metadata': {'resourceVersion': _rv(obj)},
+          'spec': {
+            'template': {
+              'metadata': {
+                'annotations': {kRestartedAt: at},
+              },
+            },
+          },
+        },
+      );
+    },
+  );
+}
+
+// -------------------------------------------------------------------- scale
+
+/// Tipe yang punya subresource `scale` di tab ini.
+bool scalable(KubeResourceType t) =>
+    (t.group == 'apps' &&
+        (t.kind == 'Deployment' ||
+            t.kind == 'StatefulSet' ||
+            t.kind == 'ReplicaSet')) ||
+    _is(t, 'apps.openshift.io', 'DeploymentConfig');
+
+/// Jumlah replika yang diminta sekarang (`spec.replicas`, bawaan 1).
+int currentReplicas(Map<String, dynamic> obj) {
+  final r = _map(obj['spec'])['replicas'];
+  return r is int ? r : 1;
+}
+
+/// Hasil [checkReplicas].
+sealed class ReplicasCheck {
+  const ReplicasCheck();
+}
+
+class ReplicasOk extends ReplicasCheck {
+  const ReplicasOk(this.value);
+  final int value;
+
+  @override
+  bool operator ==(Object other) => other is ReplicasOk && other.value == value;
+
+  @override
+  int get hashCode => value.hashCode;
+}
+
+class ReplicasInvalid extends ReplicasCheck {
+  const ReplicasInvalid(this.message);
+  final String message;
+}
+
+class ReplicasSame extends ReplicasCheck {
+  const ReplicasSame();
+}
+
+/// Batas atas yang masuk akal untuk satu masukan (int32 di API).
+const _maxReplicas = 2147483647;
+
+final _digits = RegExp(r'^[0-9]+$');
+
+/// Periksa masukan jumlah replika: bilangan bulat ≥ 0 dan berbeda dari
+/// [current].
+ReplicasCheck checkReplicas(String text, int current) {
+  final s = text.trim();
+  if (!_digits.hasMatch(s)) {
+    return const ReplicasInvalid('Isi bilangan bulat 0 atau lebih.');
+  }
+  final n = int.tryParse(s);
+  if (n == null || n > _maxReplicas) {
+    return const ReplicasInvalid('Angkanya terlalu besar.');
+  }
+  if (n == current) return const ReplicasSame();
+  return ReplicasOk(n);
+}
+
+/// Nama HPA di [hpas] yang `scaleTargetRef`-nya menunjuk [t] bernama
+/// [name] (kind + nama; [hpas] dari namespace yang sama).
+List<String> hpasTargeting(
+  KubeResourceType t,
+  String name,
+  List<Map<String, dynamic>> hpas,
+) => [
+  for (final h in hpas)
+    if (_map(_map(h['spec'])['scaleTargetRef']) case final ref
+        when ref['kind'] == t.kind && ref['name'] == name)
+      _name(h),
+];
+
+/// Peringatan bahwa HPA akan mengubah jumlah replika lagi.
+String hpaWarning(List<String> names) =>
+    '${names.length == 1 ? 'HPA ${names.first} mengatur' : 'HPA ${names.join(', ')} mengatur'} '
+    'jumlah replika workload ini dan akan mengubahnya lagi sesuai batas '
+    'min/max dan bebannya.';
+
+/// Scale [obj] ke [replicas] lewat subresource `scale`, dengan
+/// resourceVersion objek yang dilihat. Ke 0 = destruktif. [hpaNote]:
+/// peringatan HPA (atau bahwa HPA tidak bisa diperiksa) untuk dialognya.
+KubeActionSpec scaleSpec(
+  KubeResourceType t,
+  Map<String, dynamic> obj,
+  int replicas, {
+  String? hpaNote,
+}) {
+  final name = _name(obj);
+  final ns = _namespace(obj);
+  final now = currentReplicas(obj);
+  final what = '${t.kind} $name';
+  return KubeActionSpec(
+    action: replicas == 0 ? KubeAction.destructive : KubeAction.mutate,
+    verb: 'patch',
+    type: t,
+    namespace: ns,
+    name: name,
+    title: 'Scale $what ke $replicas',
+    summary: replicas == 0
+        ? 'Semua pod $what dihentikan (replika $now → 0). Layanan yang '
+              'memakainya berhenti melayani sampai di-scale lagi.'
+        : 'Jumlah replika $what diubah dari $now menjadi $replicas.',
+    details: [
+      ?hpaNote,
+      'Bila $what sudah berubah di server sejak dilihat, server menolaknya '
+          'dan tidak ada yang diubah.',
+    ],
+    logNote: 'replika $now → $replicas',
+    build: () {
+      if (replicas < 0) throw ArgumentError('jumlah replika negatif');
+      return MutationRequest.patch(
+        t,
+        namespace: ns,
+        name: name,
+        subresource: 'scale',
+        body: {
+          'metadata': {'resourceVersion': _rv(obj)},
+          'spec': {'replicas': replicas},
+        },
+      );
+    },
+  );
+}
+
+// ----------------------------------------------------------------- rollback
+
+/// Satu revisi Deployment: ReplicaSet miliknya dengan anotasi
+/// [kRevisionAnnotation].
+class Revision {
+  const Revision({
+    required this.number,
+    required this.replicaSet,
+    required this.template,
+    required this.current,
+    required this.sameAsCurrent,
+    this.created,
+    this.changeCause,
+    this.images = const [],
+  });
+
+  final int number;
+
+  /// Nama ReplicaSet-nya.
+  final String replicaSet;
+
+  /// Template pod ReplicaSet tanpa label `pod-template-hash`: yang dikirim
+  /// saat rollback.
+  final Map<String, dynamic> template;
+
+  /// Revisi yang sedang aktif (anotasi revisi Deployment).
+  final bool current;
+
+  /// Templatenya sama dengan template Deployment sekarang: rollback ke sini
+  /// tidak mengubah apa pun.
+  final bool sameAsCurrent;
+
+  final DateTime? created;
+  final String? changeCause;
+
+  /// Image container (bukan init container), berurutan.
+  final List<String> images;
+}
+
+/// Revisi [deployment] dari [replicaSets] miliknya (lewat uid pemilik),
+/// terbaru dulu. ReplicaSet tanpa anotasi revisi atau milik objek lain
+/// diabaikan.
+List<Revision> revisionsOf(
+  Map<String, dynamic> deployment,
+  List<Map<String, dynamic>> replicaSets,
+) {
+  final uid = _str(_meta(deployment)['uid']);
+  if (uid.isEmpty) return const [];
+  final active = int.tryParse(
+    _str(_map(_meta(deployment)['annotations'])[kRevisionAnnotation]),
+  );
+  final now = _map(_map(deployment['spec'])['template']);
+  final out = <Revision>[];
+  for (final rs in replicaSets) {
+    final m = _meta(rs);
+    final owners = m['ownerReferences'];
+    if (owners is! List || !owners.any((o) => o is Map && o['uid'] == uid)) {
+      continue;
+    }
+    final ann = _map(m['annotations']);
+    final n = int.tryParse(_str(ann[kRevisionAnnotation]));
+    if (n == null) continue;
+    final template = templateOf(rs);
+    final containers = _map(template['spec'])['containers'];
+    final cause = _str(ann[_changeCause]);
+    out.add(
+      Revision(
+        number: n,
+        replicaSet: _str(m['name']),
+        template: template,
+        current: n == active,
+        sameAsCurrent: _same(template, now),
+        created: DateTime.tryParse(_str(m['creationTimestamp'])),
+        changeCause: cause.isEmpty ? null : cause,
+        images: [
+          if (containers is List)
+            for (final c in containers)
+              if (c is Map && c['image'] is String) c['image'] as String,
+        ],
+      ),
+    );
+  }
+  out.sort((a, b) => b.number.compareTo(a.number));
+  return out;
+}
+
+/// Template pod [replicaSet] (salinan) tanpa label `pod-template-hash`;
+/// selain label itu tidak ada yang diubah.
+Map<String, dynamic> templateOf(Map<String, dynamic> replicaSet) {
+  final t = _copy(_map(_map(replicaSet['spec'])['template'])) as Map<String, dynamic>;
+  final labels = _map(t['metadata'])['labels'];
+  if (labels is Map) labels.remove(_hashLabel);
+  return t;
+}
+
+/// Alasan [r] tidak bisa dijadikan tujuan rollback; null = bisa.
+String? rollbackRefusal(Revision r) {
+  if (r.current) return 'Revisi ${r.number} sedang aktif.';
+  if (r.sameAsCurrent) {
+    return 'Template revisi ${r.number} sama dengan template sekarang, jadi '
+        'rollback ke sini tidak mengubah apa pun.';
+  }
+  return null;
+}
+
+/// Diff template pod [deployment] sekarang → template [to].
+List<DiffLine> rollbackDiff(Map<String, dynamic> deployment, Revision to) =>
+    diffLines(
+      toYaml(_map(_map(deployment['spec'])['template'])),
+      toYaml(to.template),
+    );
+
+/// Rollback [deployment] ke revisi [to]: JSON patch `test`
+/// `/metadata/resourceVersion` lalu `replace` `/spec/template`. Destruktif:
+/// template yang sedang berjalan diganti. [type]: tipe Deployment dari
+/// discovery; null = dari `apiVersion` objeknya (bawaan `apps/v1`).
+KubeActionSpec rollbackSpec(
+  Map<String, dynamic> deployment,
+  Revision to, {
+  KubeResourceType? type,
+}) {
+  final name = _name(deployment);
+  final ns = _namespace(deployment);
+  type ??= _deploymentType(deployment);
+  return KubeActionSpec(
+    action: KubeAction.destructive,
+    verb: 'patch',
+    type: type,
+    namespace: ns,
+    name: name,
+    title: 'Rollback Deployment $name ke revisi ${to.number}',
+    summary:
+        'Template pod Deployment $name diganti dengan template revisi '
+        '${to.number} (ReplicaSet ${to.replicaSet}), lalu pod diganti '
+        'bertahap. Kubernetes mencatatnya sebagai revisi baru.',
+    details: [
+      if (to.images.isNotEmpty) 'Image: ${to.images.join(', ')}.',
+      if (to.changeCause case final c?) 'Catatan perubahan revisi itu: $c',
+      'Bila Deployment $name sudah berubah di server sejak dialog dibuka, '
+          'server menolaknya dan tidak ada yang diubah.',
+    ],
+    diff: rollbackDiff(deployment, to),
+    logNote: 'ke revisi ${to.number} (${to.replicaSet})',
+    build: () {
+      if (rollbackRefusal(to) case final why?) throw ArgumentError(why);
+      return MutationRequest.patch(
+        type!,
+        namespace: ns,
+        name: name,
+        patch: PatchKind.json,
+        body: [
+          {
+            'op': 'test',
+            'path': '/metadata/resourceVersion',
+            'value': _rv(deployment),
+          },
+          {'op': 'replace', 'path': '/spec/template', 'value': to.template},
+        ],
+      );
+    },
+  );
+}
+
+/// Spec untuk memeriksa apakah [deployment] boleh di-rollback (tingkat, mode
+/// global, RBAC `patch deployments`) sebelum dialognya dibuka. Tidak pernah
+/// dijalankan.
+KubeActionSpec rollbackProbeSpec(
+  KubeResourceType type,
+  Map<String, dynamic> deployment,
+) {
+  final name = _name(deployment);
+  final ns = _namespace(deployment);
+  return KubeActionSpec(
+    action: KubeAction.destructive,
+    verb: 'patch',
+    type: type,
+    namespace: ns,
+    name: name,
+    title: 'Rollback Deployment $name',
+    summary: '',
+    build: () => MutationRequest.patch(
+      type,
+      namespace: ns,
+      name: name,
+      patch: PatchKind.json,
+      body: const <Object>[],
+    ),
+  );
+}
+
+/// Tipe Deployment untuk [deployment]: versi dari `apiVersion`-nya bila ada,
+/// selain itu `apps/v1`.
+KubeResourceType _deploymentType(Map<String, dynamic> deployment) {
+  final api = _str(deployment['apiVersion']);
+  final version = api.startsWith('apps/') ? api.substring(5) : 'v1';
+  return KubeResourceType(
+    group: 'apps',
+    version: version,
+    kind: 'Deployment',
+    plural: 'deployments',
+    namespaced: true,
+  );
+}

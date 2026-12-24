@@ -377,6 +377,32 @@ void main() {
       expect(f.message, contains('spec.replicas'));
     });
 
+    test('422 karena JSON patch `test` resourceVersion gagal → conflict '
+        '(objek berubah)', () {
+      for (final msg in [
+        // evanphx/json-patch v5 (API server baru) dan v4, lalu FakeKubeApi.
+        'the server rejected our request due to an error in our request: '
+            'testing value /metadata/resourceVersion failed: test failed',
+        'Testing value /metadata/resourceVersion failed',
+        'test failed at /metadata/resourceVersion',
+      ]) {
+        final f = describeKubeError(
+          KubeApiException(422, status: _status(422, 'Invalid', msg)),
+        );
+        expect(f.kind, KubeFailureKind.conflict, reason: msg);
+        expect(f.status, 422);
+        expect(f.message, contains('sudah berubah'));
+      }
+      // `test` lain tetap galat validasi biasa.
+      final other = describeKubeError(
+        KubeApiException(
+          422,
+          status: _status(422, 'Invalid', 'testing value /spec/replicas failed'),
+        ),
+      );
+      expect(other.kind, KubeFailureKind.other);
+    });
+
     test('HttpException (koneksi putus) → unreachable', () {
       final f = describeKubeError(
         const HttpException('Connection closed while receiving data'),

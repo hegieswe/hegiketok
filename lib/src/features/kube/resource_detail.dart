@@ -12,11 +12,15 @@ import '../../kube/kube_yaml.dart';
 import '../../kube/relations.dart';
 import '../../kube/resource_columns.dart';
 import '../../kube/resource_store.dart';
+import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'kube_action_button.dart';
 import 'protection_banner.dart' show KubeInlineButton;
 import 'resource_summary.dart';
 import 'resource_table.dart' show severityColor;
+import 'rollback_dialog.dart';
+import 'scale_dialog.dart';
 import 'yaml_editor.dart';
 
 enum _Tab {
@@ -90,7 +94,8 @@ class ResourceDetail extends StatefulWidget {
   /// Tombol aksi objek ini (log, shell, port-forward), di atas tab-tabnya.
   final List<Widget> actions;
 
-  /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML; null = tanpa.
+  /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML dan aksi workload
+  /// (restart, scale, rollback); null = tanpa.
   final ActionRunner? runner;
 
   @override
@@ -126,6 +131,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
     final secret = isSecret(apiVersion: type.apiVersion, kind: type.kind);
     final rawData = widget.object['data'];
     final client = widget.session.client;
+    final actions = [...widget.actions, ..._workloadActions()];
     return ResourceDetailFrame(
       type: type,
       namespace: _metaText(_shown, 'namespace'),
@@ -148,13 +154,13 @@ class _ResourceDetailState extends State<ResourceDetail> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (widget.deleted || widget.replaced) _band(),
-                    if (widget.actions.isNotEmpty)
+                    if (actions.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
                         child: Wrap(
                           spacing: 6,
                           runSpacing: 6,
-                          children: widget.actions,
+                          children: actions,
                         ),
                       ),
                   ],
@@ -215,6 +221,120 @@ class _ResourceDetailState extends State<ResourceDetail> {
         ),
       ),
     );
+  }
+
+  /// Restart, scale, dan rollback untuk workload, lewat [runner]. Yang
+  /// tidak bisa tetap terlihat, nonaktif dengan alasan.
+  List<Widget> _workloadActions() {
+    final runner = widget.runner;
+    if (runner == null) return const [];
+    final type = widget.type;
+    final object = widget.object;
+    const gone =
+        'Objek ini sudah dihapus dari cluster, jadi tidak bisa diubah.';
+    final out = <Widget>[];
+
+    if (restartOffered(type)) {
+      const key = Key('kube.workload.restart');
+      const label = 'Restart';
+      const tooltip = 'Ganti pod bertahap (rollout restart)';
+      final refusal = widget.deleted ? gone : restartRefusal(type, object);
+      out.add(
+        refusal != null
+            ? KubeActionButton(
+                key: key,
+                icon: Icons.restart_alt_rounded,
+                label: label,
+                tooltip: tooltip,
+                deniedReason: refusal,
+                onTap: () {},
+              )
+            : KubeRunnerButton(
+                key: key,
+                runner: runner,
+                spec: restartSpec(type, object, DateTime.now()),
+                icon: Icons.restart_alt_rounded,
+                label: label,
+                tooltip: tooltip,
+                // Waktunya saat diklik, bukan saat panel dibangun.
+                onPressed: () => unawaited(
+                  runner.run(context, restartSpec(type, object, DateTime.now())),
+                ),
+              ),
+      );
+    }
+
+    if (scalable(type)) {
+      const key = Key('kube.workload.scale');
+      const label = 'Scale';
+      const tooltip = 'Ubah jumlah replika';
+      final current = currentReplicas(object);
+      out.add(
+        widget.deleted
+            ? KubeActionButton(
+                key: key,
+                icon: Icons.unfold_more_rounded,
+                label: label,
+                tooltip: tooltip,
+                deniedReason: gone,
+                onTap: () {},
+              )
+            : KubeRunnerButton(
+                key: key,
+                runner: runner,
+                // Hanya untuk alasan penolakan (tingkat, mode global, RBAC
+                // patch …/scale); jumlahnya dipilih di dialog.
+                spec: scaleSpec(type, object, current == 0 ? 1 : current),
+                icon: Icons.unfold_more_rounded,
+                label: label,
+                tooltip: tooltip,
+                onPressed: () => unawaited(
+                  openScaleDialog(
+                    context,
+                    runner: runner,
+                    session: widget.session,
+                    type: type,
+                    object: object,
+                  ),
+                ),
+              ),
+      );
+    }
+
+    if (type.group == 'apps' && type.kind == 'Deployment') {
+      const key = Key('kube.workload.rollback');
+      const label = 'Rollback';
+      const tooltip = 'Kembali ke revisi sebelumnya';
+      out.add(
+        widget.deleted
+            ? KubeActionButton(
+                key: key,
+                icon: Icons.history_rounded,
+                label: label,
+                tooltip: tooltip,
+                deniedReason: gone,
+                onTap: () {},
+              )
+            : KubeRunnerButton(
+                key: key,
+                runner: runner,
+                spec: rollbackProbeSpec(type, object),
+                icon: Icons.history_rounded,
+                label: label,
+                tooltip: tooltip,
+                onPressed: () => unawaited(
+                  openRollbackDialog(
+                    context,
+                    runner: runner,
+                    session: widget.session,
+                    type: type,
+                    object: object,
+                  ),
+                ),
+              ),
+      );
+    }
+    return out;
   }
 
   Widget _band() => Container(
