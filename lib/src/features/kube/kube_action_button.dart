@@ -145,8 +145,10 @@ class KubeRunnerButton extends StatefulWidget {
 
   /// Pengganti menjalankan [spec] saat diklik, mis. membuka editor YAML yang
   /// nanti menjalankan aksinya sendiri lewat [runner]. [spec] tetap dipakai
-  /// untuk alasan penolakan.
-  final VoidCallback? onPressed;
+  /// untuk alasan penolakan. Selama Future-nya belum selesai klik berikutnya
+  /// diabaikan, jadi alurnya tidak terbuka dua kali; tombolnya tampak sibuk
+  /// hanya selama alurnya bersiap ([ActionRunner.preparing]).
+  final Future<void> Function()? onPressed;
 
   @override
   State<KubeRunnerButton> createState() => _KubeRunnerButtonState();
@@ -231,9 +233,17 @@ class _KubeRunnerButtonState extends State<KubeRunnerButton> {
     });
   }
 
+  bool _pressing = false;
+
   Future<void> _run() async {
+    if (_pressing) return;
     if (widget.onPressed case final open?) {
-      open();
+      _pressing = true;
+      try {
+        await open();
+      } finally {
+        _pressing = false;
+      }
       return;
     }
     final r = await widget.runner.run(context, widget.spec);
@@ -248,7 +258,7 @@ class _KubeRunnerButtonState extends State<KubeRunnerButton> {
     tooltip: widget.tooltip,
     deniedReason: _denied,
     canRecheck: !_blocked,
-    busy: widget.runner.busy,
+    busy: widget.runner.busy || widget.runner.preparing,
     onTap: () => unawaited(_run()),
   );
 }

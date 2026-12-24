@@ -263,6 +263,29 @@ class ActionRunner extends ChangeNotifier {
   bool get scopedBusy => _scopedOpen;
   bool _scopedOpen = false;
 
+  /// Ada alur yang sedang menyiapkan aksinya ([prepare]): membaca pod,
+  /// PV, atau izin sebelum dialognya muncul.
+  bool get preparing => _preparing;
+  bool _preparing = false;
+
+  /// Ambil giliran bersiap untuk alur yang bekerja async sebelum dialog
+  /// pertamanya (mis. membaca pod di node sebelum rencana drain tampil):
+  /// paling banyak satu per tab, jadi klik kedua tidak membuka dialog kedua.
+  /// Hasilnya melepas giliran itu (boleh dipanggil berkali-kali); null =
+  /// alur lain sedang bersiap.
+  VoidCallback? beginPrepare() {
+    if (_preparing) return null;
+    _preparing = true;
+    _notify();
+    var done = false;
+    return () {
+      if (done) return;
+      done = true;
+      _preparing = false;
+      _notify();
+    };
+  }
+
   /// Cluster tab ini sedang bertingkat Produksi: tampilan aksi ditandai
   /// merah.
   bool get production => _access.production;

@@ -109,14 +109,12 @@ class YamlEditButton extends StatelessWidget {
       icon: Icons.edit_outlined,
       label: _label,
       tooltip: _tooltip,
-      onPressed: () => unawaited(
-        openYamlEditor(
-          context,
-          runner: runner,
-          session: session,
-          type: type,
-          object: object,
-        ),
+      onPressed: () => openYamlEditor(
+        context,
+        runner: runner,
+        session: session,
+        type: type,
+        object: object,
       ),
     );
   }
@@ -125,6 +123,34 @@ class YamlEditButton extends StatelessWidget {
 /// Buka editor bila boleh; bila tidak, alasannya tampil singkat. Untuk
 /// pintasan `e` di tabel (tombol "Edit" sudah menampilkan alasannya).
 Future<void> openYamlEditorChecked(
+  BuildContext context, {
+  required ActionRunner runner,
+  required ClusterSession session,
+  required KubeResourceType type,
+  required Map<String, dynamic> object,
+}) async {
+  // Klik kedua selagi alur yang sama (atau lain) bersiap: tombolnya sudah
+  // sibuk, jadi diabaikan tanpa pesan.
+  final ready = runner.beginPrepare();
+  if (ready == null) return;
+  try {
+    await _openYamlEditorChecked(
+      ready,
+      context,
+      runner: runner,
+      session: session,
+      type: type,
+      object: object,
+    );
+  } finally {
+    ready();
+  }
+}
+
+/// Isi [openYamlEditorChecked]. [ready] dipanggil begitu bacaan awalnya selesai, sebelum
+/// dialog pertama.
+Future<void> _openYamlEditorChecked(
+  VoidCallback ready,
   BuildContext context, {
   required ActionRunner runner,
   required ClusterSession session,
@@ -156,6 +182,7 @@ Future<void> openYamlEditorChecked(
     );
     return;
   }
+  ready();
   await openYamlEditor(
     context,
     runner: runner,

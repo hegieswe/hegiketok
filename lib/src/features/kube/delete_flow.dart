@@ -71,15 +71,13 @@ class DeleteButton extends StatelessWidget {
       icon: Icons.delete_outline_rounded,
       label: _label,
       tooltip: _tooltip,
-      onPressed: () => unawaited(
-        runDelete(
-          context,
-          runner: runner,
-          session: session,
-          type: type,
-          object: object,
-          onRefreshed: onRefreshed,
-        ),
+      onPressed: () => runDelete(
+        context,
+        runner: runner,
+        session: session,
+        type: type,
+        object: object,
+        onRefreshed: onRefreshed,
       ),
     );
   }
@@ -104,14 +102,52 @@ Future<void> runDelete(
   ValueChanged<Map<String, dynamic>?>? onRefreshed,
   bool checkFirst = false,
 }) async {
+  // Klik kedua selagi alur yang sama (atau lain) bersiap: tombolnya sudah
+  // sibuk, jadi diabaikan tanpa pesan.
+  final ready = runner.beginPrepare();
+  if (ready == null) return;
+  try {
+    await _runDelete(
+      ready,
+      context,
+      runner: runner,
+      session: session,
+      type: type,
+      object: object,
+      onRefreshed: onRefreshed,
+      checkFirst: checkFirst,
+    );
+  } finally {
+    ready();
+  }
+}
+
+/// Isi [runDelete]. [ready] dipanggil begitu bacaan awalnya selesai, sebelum
+/// dialog pertama.
+Future<void> _runDelete(
+  VoidCallback ready,
+  BuildContext context, {
+  required ActionRunner runner,
+  required ClusterSession session,
+  required KubeResourceType type,
+  required Map<String, dynamic> object,
+  ValueChanged<Map<String, dynamic>?>? onRefreshed,
+  bool checkFirst = false,
+}) async {
   if (runner.busy) {
-    kubeToast(context, 'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
-        'selesai.');
+    kubeToast(
+      context,
+      'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
+      'selesai.',
+    );
     return;
   }
   if (deleteRefusal(object) case final refusal?) {
-    kubeToast(context, 'Tidak bisa menghapus: $refusal',
-        duration: const Duration(seconds: 4));
+    kubeToast(
+      context,
+      'Tidak bisa menghapus: $refusal',
+      duration: const Duration(seconds: 4),
+    );
     return;
   }
   if (checkFirst) {
@@ -120,8 +156,11 @@ Future<void> runDelete(
         runner.blockedReason(probe) ?? await runner.deniedReason(probe);
     if (!context.mounted) return;
     if (reason != null) {
-      kubeToast(context, 'Tidak bisa menghapus: $reason',
-          duration: const Duration(seconds: 4));
+      kubeToast(
+        context,
+        'Tidak bisa menghapus: $reason',
+        duration: const Duration(seconds: 4),
+      );
       return;
     }
   }
@@ -129,14 +168,15 @@ Future<void> runDelete(
   // PVC: reclaimPolicy PV yang terikat menentukan nasib datanya.
   Map<String, dynamic>? volume;
   final volumeName = switch (object['spec']) {
-    final Map s when type.group.isEmpty &&
-        type.kind == 'PersistentVolumeClaim' =>
+    final Map s
+        when type.group.isEmpty && type.kind == 'PersistentVolumeClaim' =>
       s['volumeName'],
     _ => null,
   };
   final client = session.client;
   if (volumeName is String && volumeName.isNotEmpty && client != null) {
-    final pvType = session.discovery?.byPlural('', 'persistentvolumes') ??
+    final pvType =
+        session.discovery?.byPlural('', 'persistentvolumes') ??
         const KubeResourceType(
           group: '',
           version: 'v1',
@@ -154,14 +194,15 @@ Future<void> runDelete(
     if (!context.mounted) return;
   }
 
+  ready();
   final spec = deleteSpec(
     type,
     object,
     consequences: deleteConsequences(type, object, boundVolume: volume),
   );
   final result = await runner.run(context, spec);
-  final stale = result is ActionFailed &&
-      result.failure.kind == KubeFailureKind.conflict;
+  final stale =
+      result is ActionFailed && result.failure.kind == KubeFailureKind.conflict;
   if (result is! ActionDone && !stale) return;
   if (!context.mounted) return;
 

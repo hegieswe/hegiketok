@@ -303,9 +303,8 @@ class _ResourceDetailState extends State<ResourceDetail> {
                 label: label,
                 tooltip: tooltip,
                 // Waktunya saat diklik, bukan saat panel dibangun.
-                onPressed: () => unawaited(
-                  runner.run(context, restartSpec(type, object, DateTime.now())),
-                ),
+                onPressed: () =>
+                    runner.run(context, restartSpec(type, object, DateTime.now())),
               ),
       );
     }
@@ -334,14 +333,12 @@ class _ResourceDetailState extends State<ResourceDetail> {
                 icon: Icons.unfold_more_rounded,
                 label: label,
                 tooltip: tooltip,
-                onPressed: () => unawaited(
-                  openScaleDialog(
-                    context,
-                    runner: runner,
-                    session: widget.session,
-                    type: type,
-                    object: object,
-                  ),
+                onPressed: () => openScaleDialog(
+                  context,
+                  runner: runner,
+                  session: widget.session,
+                  type: type,
+                  object: object,
                 ),
               ),
       );
@@ -368,14 +365,12 @@ class _ResourceDetailState extends State<ResourceDetail> {
                 icon: Icons.history_rounded,
                 label: label,
                 tooltip: tooltip,
-                onPressed: () => unawaited(
-                  openRollbackDialog(
-                    context,
-                    runner: runner,
-                    session: widget.session,
-                    type: type,
-                    object: object,
-                  ),
+                onPressed: () => openRollbackDialog(
+                  context,
+                  runner: runner,
+                  session: widget.session,
+                  type: type,
+                  object: object,
                 ),
               ),
       );
@@ -404,7 +399,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
       required String label,
       required String tooltip,
       required KubeActionSpec probe,
-      required VoidCallback onPressed,
+      required Future<void> Function() onPressed,
     }) => widget.deleted
         ? KubeActionButton(
             key: key,
@@ -434,11 +429,9 @@ class _ResourceDetailState extends State<ResourceDetail> {
             : 'Hentikan sementara pembuatan Job terjadwal.\n$next',
         probe: suspendSpec(object, suspend: !suspended, type: type, now: now),
         // Jadwal berikutnya dihitung saat diklik, bukan saat panel dibangun.
-        onPressed: () => unawaited(
-          runner.run(
-            context,
-            suspendSpec(object, suspend: !suspended, type: type),
-          ),
+        onPressed: () => runner.run(
+          context,
+          suspendSpec(object, suspend: !suspended, type: type),
         ),
       ),
       button(
@@ -449,7 +442,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
         // Hanya untuk alasan penolakan (tingkat, mode global, RBAC create
         // jobs); nama Job yang sebenarnya dibuat baru tiap klik.
         probe: runNowSpec(object, 'xxxxx', cronJobType: type),
-        onPressed: () => unawaited(_runNow(runner, object)),
+        onPressed: () => _runNow(runner, object),
       ),
     ];
   }

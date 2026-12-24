@@ -359,6 +359,26 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('klik ganda Drain selagi pod dibaca: satu dialog rencana',
+        (tester) async {
+      await start(tester);
+      await pumpDetail(tester);
+      await tester.tap(find.byKey(drainKey));
+      await tester.tap(find.byKey(drainKey));
+      await waitFor(
+        tester,
+        find.byKey(const Key('kube.drain.plan')),
+        'rencana',
+      );
+      await pumpReal(tester);
+      expect(find.byKey(const Key('kube.drain.plan')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('kube.drain.cancelPlan')));
+      await pumpReal(tester);
+      expect(find.byKey(const Key('kube.drain.plan')), findsNothing);
+      expect(runner.preparing, isFalse);
+      await stop(tester);
+    });
+
     testWidgets('tingkat dinaikkan ke Hanya-baca selagi rencana terbuka: '
         'Lanjut nonaktif dengan alasan', (tester) async {
       await start(tester);

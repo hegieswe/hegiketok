@@ -101,14 +101,12 @@ List<Widget> nodeActions(
         icon: Icons.move_down_rounded,
         label: 'Drain',
         tooltip: drainTip,
-        onPressed: () => unawaited(
-          openDrain(
-            context,
-            runner: runner,
-            session: session,
-            dock: dock,
-            node: node,
-          ),
+        onPressed: () => openDrain(
+          context,
+          runner: runner,
+          session: session,
+          dock: dock,
+          node: node,
         ),
       ),
   ];
@@ -132,6 +130,34 @@ KubeActionSpec drainProbeSpec(Map<String, dynamic> node) => drainSpec(
 /// di [dock]. Tidak ada yang dikirim sebelum pengguna menyetujui rencana
 /// dan hasil dry-run-nya.
 Future<void> openDrain(
+  BuildContext context, {
+  required ActionRunner runner,
+  required ClusterSession session,
+  required DockController dock,
+  required Map<String, dynamic> node,
+}) async {
+  // Klik kedua selagi alur yang sama (atau lain) bersiap: tombolnya sudah
+  // sibuk, jadi diabaikan tanpa pesan.
+  final ready = runner.beginPrepare();
+  if (ready == null) return;
+  try {
+    await _openDrain(
+      ready,
+      context,
+      runner: runner,
+      session: session,
+      dock: dock,
+      node: node,
+    );
+  } finally {
+    ready();
+  }
+}
+
+/// Isi [openDrain]. [ready] dipanggil begitu bacaan awalnya selesai, sebelum
+/// dialog pertama.
+Future<void> _openDrain(
+  VoidCallback ready,
   BuildContext context, {
   required ActionRunner runner,
   required ClusterSession session,
@@ -183,6 +209,7 @@ Future<void> openDrain(
     return;
   }
   if (!context.mounted) return;
+  ready();
   final plan = planDrain(name, pods);
   final choice = await showDialog<({bool unmanaged, bool emptyDir})>(
     context: context,
@@ -587,8 +614,7 @@ class DrainDockItem extends ChangeNotifier implements DockItem {
 
   @override
   String get title => switch (run.phase) {
-    DrainPhase.done when run.clean =>
-      'Drain ${run.nodeName}: selesai',
+    DrainPhase.done when run.clean => 'Drain ${run.nodeName}: selesai',
     DrainPhase.done ||
     DrainPhase.timedOut ||
     DrainPhase.denied ||

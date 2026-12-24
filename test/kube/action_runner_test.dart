@@ -851,6 +851,22 @@ void main() {
     expect(api.mutations, isEmpty);
   });
 
+  test('beginPrepare: satu alur bersiap per tab; melepas boleh berulang',
+      () async {
+    final ready = runner.beginPrepare();
+    expect(ready, isNotNull);
+    expect(runner.preparing, isTrue);
+    expect(runner.beginPrepare(), isNull);
+    ready!();
+    expect(runner.preparing, isFalse);
+    final again = runner.beginPrepare();
+    expect(again, isNotNull);
+    ready();
+    expect(runner.preparing, isTrue, reason: 'pelepas lama tidak berlaku');
+    again!();
+    expect(runner.preparing, isFalse);
+  });
+
   test('build yang tidak cocok dengan spec ditolak sebelum apa pun', () async {
     final s = scale(3);
     final wrong = KubeActionSpec(

@@ -732,7 +732,8 @@ class _DebugButtonState extends State<DebugButton> {
         icon: icon,
         label: label,
         tooltip: tooltip,
-        onPressed: _open,
+        // ShellLauncher.debug sudah menjaga satu debug per pod.
+        onPressed: () async => _open(),
       );
     },
   );
