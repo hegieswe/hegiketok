@@ -21,6 +21,7 @@ import 'package:nexus_term/src/kube/shell_env.dart' show runKilling;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/ssh/known_hosts.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
+import 'package:yaml/yaml.dart';
 
 const labAdminConfig = 'testlab/kube/config';
 const labLimitedConfig = 'testlab/kube/limited.config';
@@ -512,6 +513,9 @@ Future<String> labKubectl(
       environment: {
         'PATH': Platform.environment['PATH'] ?? '',
         'HOME': home.path,
+        // Cache kubectl juga di folder sementara, tidak bergantung pada
+        // bawaan di bawah HOME.
+        'KUBECACHEDIR': '${home.path}/cache',
       },
       timeout: timeout,
     );
@@ -619,6 +623,20 @@ Future<void> deleteActionNamespace() async {
 /// di-uncordon, lalu namespace dibuat dengan label milik tes ini.
 Future<void> freshActionNamespace() async {
   await uncordonActionNode();
+  // Namespace bernama sama yang bukan buatan tes ini tidak dihapus.
+  final label = (await labKubectl([
+    'get', 'namespace', labActionNamespace, '--ignore-not-found', //
+    '-o', 'jsonpath={.metadata.labels.hegiketok-test}',
+  ])).trim();
+  final exists = (await labKubectl([
+    'get', 'namespace', labActionNamespace, '--ignore-not-found', '-o', 'name',
+  ])).trim().isNotEmpty;
+  if (exists && label != _actionLabel.split('=').last) {
+    fail(
+      'Namespace $labActionNamespace sudah ada tanpa label $_actionLabel: '
+      'bukan sisa tes ini, jadi tidak dihapus. Periksa lalu hapus sendiri.',
+    );
+  }
   await deleteActionNamespace();
   await labKubectl(['create', 'namespace', labActionNamespace]);
   await labKubectl([
@@ -653,6 +671,19 @@ Future<void> uncordonActionNode() async {
 
 /// Terapkan [yaml] (satu atau beberapa objek) ke [labActionNamespace].
 Future<void> labApply(String yaml) async {
+  // Hanya objek yang menyebut namespace uji: `-n` tidak menjaga objek
+  // cluster-scoped.
+  for (final doc in loadYamlStream(yaml)) {
+    if (doc == null) continue;
+    final ns = doc is YamlMap && doc['metadata'] is YamlMap
+        ? (doc['metadata'] as YamlMap)['namespace']
+        : null;
+    if (ns != labActionNamespace) {
+      throw StateError(
+        'labApply hanya untuk objek di namespace $labActionNamespace.',
+      );
+    }
+  }
   final dir = Directory.systemTemp.createTempSync('hegi-lab-apply');
   try {
     final f = File('${dir.path}/obj.yaml')..writeAsStringSync(yaml);

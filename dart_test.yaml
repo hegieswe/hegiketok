@@ -1,0 +1,4 @@
+# Tag tes. lab-aksi: tes lab yang mengubah lab (cordon node uji, namespace
+# hegi-uji-aksi); jalankan sendiri, tidak bersamaan dengan tes lab lain.
+tags:
+  lab-aksi:

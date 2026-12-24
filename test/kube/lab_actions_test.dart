@@ -17,6 +17,9 @@
 // Lab mati → semua grup dilewati dengan alasan dari kubeLabSkipReason.
 // Pemilihan server dijaga ../support/kube_lab.dart.
 @Timeout(Duration(minutes: 8))
+// Mengubah lab (cordon node uji): jalankan sendiri, tidak bersamaan dengan
+// tes lab lain (lihat testlab/README.md).
+@Tags(['lab-aksi'])
 library;
 
 import 'dart:async';
@@ -969,10 +972,23 @@ spec:
               ...p.items,
           ];
           final all = await onNode();
+          // Pod namespace lain yang masih berjalan dan bukan milik Job:
+          // pod Job selesai (mis. CronJob batch/tick tiap menit) bisa dibuang
+          // controller-nya kapan saja, jadi bukan bukti apa-apa.
+          bool lives(Map<String, dynamic> p) {
+            final owners = _meta(p)['ownerReferences'];
+            final byJob =
+                owners is List &&
+                owners.any((o) => o is Map && o['kind'] == 'Job');
+            final phase = (p['status'] as Map?)?['phase'];
+            return !byJob && phase != 'Succeeded' && phase != 'Failed';
+          }
+
           final others = {
             for (final p in all)
-              if (_meta(p)['namespace'] != _ns) _uid(p),
+              if (_meta(p)['namespace'] != _ns && lives(p)) _uid(p),
           };
+          final logBefore = (await log.watch().first).length;
           // Rencana untuk SELURUH node akan menyentuh namespace lain; yang
           // dijalankan hanya rencana dari pod namespace uji.
           final wide = planDrain(_node, all);
@@ -1069,14 +1085,38 @@ spec:
               reason: '${p.name} dievakuasi',
             );
           }
-          // Tidak ada pod namespace lain yang dievakuasi.
-          final after = {
-            for (final p in await onNode())
-              if (_meta(p)['namespace'] != _ns &&
-                  _meta(p)['deletionTimestamp'] == null)
-                _uid(p),
-          };
-          expect(others.difference(after), isEmpty);
+          // Tidak ada pod namespace lain yang dievakuasi. Dibuktikan dari
+          // yang dikirim app: semua eviction yang tercatat selama drain ini
+          // untuk pod namespace uji, dan hanya pod di rencana yang diurus.
+          final evictions = [
+            for (final r in (await log.watch().first).skip(logBefore))
+              if (r.kind == 'Pod' && r.verb == 'create') r,
+          ];
+          expect(evictions, isNotEmpty);
+          for (final r in evictions) {
+            expect(r.namespace, _ns, reason: 'eviction ${r.name}');
+            expect(
+              plan.evict.map((p) => p.name),
+              contains(r.name),
+              reason: 'eviction ${r.name} di luar rencana',
+            );
+          }
+          expect(
+            plan.evict.toSet().containsAll(run.states.keys),
+            isTrue,
+            reason: 'pod di luar rencana',
+          );
+          // Pod namespace lain yang masih ada tidak sedang dihapus (pod
+          // yang sudah hilang karena churn lab tidak dihitung).
+          for (final p in await onNode()) {
+            if (others.contains(_uid(p))) {
+              expect(
+                _meta(p)['deletionTimestamp'],
+                isNull,
+                reason: '${_meta(p)['namespace']}/${_meta(p)['name']}',
+              );
+            }
+          }
 
           // Uncordon lewat app.
           final cordonedNode = await rig.get(kNodeType, _node, namespace: null);
@@ -1291,7 +1331,19 @@ spec:
         );
 
         // Dipaksa: izin akses dari gerbang, langsung ke KubeClient.mutate.
-        for (final s in [specs[0], specs[3], specs[6], specs[7], specs[9]]) {
+        // Hanya sasaran di namespace uji (dan node uji): akun ini tidak
+        // boleh menyentuhnya, jadi tetap 403, tanpa mengarah ke team-a.
+        final terbatasEviction = evictionSpec(
+          PodRef(namespace: _ns, name: 'terbatas-pod', uid: _uid(pod)),
+          node: _node,
+        );
+        for (final s in [
+          specs[0],
+          specs[3],
+          specs[5],
+          specs[7],
+          terbatasEviction,
+        ]) {
           final req = s.build();
           final grant = await rig.access.request(
             s.action,
@@ -1323,7 +1375,58 @@ spec:
           _uid(await _kget('pod', 'sample', namespace: 'team-a')),
           _uid(sample),
         );
+        final terbatas = await _kget('pod', 'terbatas-pod');
+        expect(_uid(terbatas), _uid(pod));
+        expect(_meta(terbatas)['deletionTimestamp'], isNull);
         expect(await actionNodeCordoned(), isFalse);
+      });
+    });
+
+    // Paling akhir: menghapus namespace uji itu sendiri. Registry namespace
+    // menangani dryRun di jalurnya sendiri (bukan store umum), jadi dibuktikan
+    // di server sungguhan bahwa dry-run DELETE tidak memulai penghapusan.
+    group('hapus namespace', () {
+      late _Rig rig;
+      setUp(() async {
+        ran++;
+        rig = _Rig(await _connected(labSession()), log);
+      });
+      tearDown(() => rig.dispose());
+
+      actionTest('hapus Namespace $_ns lewat app: dry-run tidak memulai '
+          'penghapusan, yang nyata membuatnya Terminating', () async {
+        final t = rig.type('', 'namespaces');
+        rig.level = ProtectionLevel.production;
+        final ns = await rig.get(t, _ns, namespace: null);
+        Future<Object?> probe() async {
+          final o = await _kget('namespace', _ns, namespace: null);
+          return {
+            'uid': _meta(o)['uid'],
+            'deletionTimestamp': _meta(o)['deletionTimestamp'],
+            'phase': (o?['status'] as Map?)?['phase'],
+          };
+        }
+
+        // Selagi dialog langkah 2 terbuka: masih Active, belum dihapus.
+        expect(await probe(), {
+          'uid': _uid(ns),
+          'deletionTimestamp': null,
+          'phase': 'Active',
+        });
+        final asked = rig.ui.decisions.length;
+        final r = await rig.run(deleteSpec(t, ns), probe: probe);
+        expect(r, isA<ActionDone>(), reason: _why(r));
+        final d = rig.ui.decisions[asked];
+        expect(d, isA<NeedsTypedName>());
+        expect((d as NeedsTypedName).expected, _ns);
+        final after = await _kget('namespace', _ns, namespace: null);
+        expect(
+          after == null ||
+              (_meta(after)['deletionTimestamp'] != null &&
+                  (after['status'] as Map?)?['phase'] == 'Terminating'),
+          isTrue,
+          reason: 'namespace sedang dihapus',
+        );
       });
     });
 
@@ -1358,7 +1461,8 @@ spec:
               r.verb == verb &&
               r.dryRun == dry &&
               r.outcome == ActionOutcome.succeeded &&
-              r.namespace == (kind == 'Node' ? null : _ns);
+              r.namespace ==
+                  (kind == 'Node' || kind == 'Namespace' ? null : _ns);
           return records.any((r) => hit(r, true)) &&
               records.any((r) => hit(r, false));
         }
@@ -1376,6 +1480,7 @@ spec:
           ('CronJob', 'uji-cron', 'patch', false),
           ('Job', 'uji-cron-manual-', 'create', true),
           ('Pod', 'debug-pause', 'patch', false),
+          ('Namespace', _ns, 'delete', false),
         ]) {
           expect(
             has(kind, name, verb, prefix: prefix),
