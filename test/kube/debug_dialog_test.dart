@@ -21,6 +21,7 @@ import 'package:nexus_term/src/features/kube/workload_dialog_parts.dart'
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/action_log.dart';
 import 'package:nexus_term/src/kube/kube_providers.dart';
+import 'package:nexus_term/src/kube/protection.dart';
 import 'package:nexus_term/src/theme/app_theme.dart';
 
 import '../support/app_harness.dart';
@@ -749,6 +750,82 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
       await finish(tester);
     });
+
+    // T10: keputusan berubah selagi menunggu container berjalan. Patch-nya
+    // sudah diterapkan, jadi pesannya harus menyebut container tetap ada.
+    for (final (what, change, reason) in [
+      (
+        'mode hanya-baca global',
+        (WidgetTester tester) => tester.runAsync(
+          () => ProviderScope.containerOf(
+            tester.element(find.byType(WorkspaceScreen)),
+          ).read(globalReadOnlyProvider.notifier).set(true),
+        ),
+        'hanya-baca',
+      ),
+      (
+        'tingkat dinaikkan ke Hanya-baca',
+        (WidgetTester tester) async {
+          final n = ProviderScope.containerOf(
+            tester.element(find.byType(WorkspaceScreen)),
+          ).read(clusterSettingsProvider.notifier);
+          final s = n
+              .forContext(tab.session.context)
+              .copyWith(protection: ProtectionLevel.readOnly);
+          await tester.runAsync(() => n.save(s));
+        },
+        'Hanya-baca',
+      ),
+    ]) {
+      for (final closeView in [false, true]) {
+        testWidgets('$what selagi menunggu'
+            '${closeView ? ', tampilan pemicu ditutup' : ''}: shell tidak '
+            'dibuka, pesan menyebut container tetap ada', (tester) async {
+          await start(tester);
+          api.ephemeralState = (_) => {
+            'waiting': {'reason': 'ContainerCreating'},
+          };
+          await pumpTab(tester);
+          await noShell(tester);
+          await tester.tap(find.byKey(const Key('kube.shell.debug')));
+          await until(
+            tester,
+            find.byKey(const Key('kube.debug.dialog')),
+            'dialog',
+          );
+          await throughRunner(tester);
+          await pumpUntil(
+            tester,
+            () => tab.shells.isWaitingForDebug(_pod()),
+            reason: 'menunggu',
+          );
+          if (closeView) {
+            final dead = tab.dock.items.whereType<ShellDockItem>().single;
+            tab.dock.close(dead);
+            await tester.pump(const Duration(milliseconds: 300));
+          }
+          await change(tester);
+          await tester.pump();
+          runDebug('web-1-a');
+          await until(
+            tester,
+            find.textContaining('tetap ada di pod'),
+            'pesan container tetap ada',
+          );
+          expect(find.textContaining(reason), findsWidgets);
+          expect(
+            tab.dock.items.whereType<ShellDockItem>().where((i) => i.debug),
+            isEmpty,
+          );
+          expect(
+            api.channels.where((c) => c.uri.path.endsWith('/attach')),
+            isEmpty,
+          );
+          await tester.pump(const Duration(seconds: 10));
+          await finish(tester);
+        });
+      }
+    }
 
     testWidgets('Produksi, shell "tanpa shell" ditutup selagi menunggu: tidak '
         'ada tempat bertanya, jadi tidak di-attach, dan dikatakan bahwa '
