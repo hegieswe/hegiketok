@@ -188,18 +188,49 @@ void main() {
       expect(find.textContaining('dihapus'), findsWidgets);
     });
 
-    testWidgets('destructive: Enter tidak mengonfirmasi', (tester) async {
+    testWidgets('destructive: fokus awal di Batal; Enter, Enter numpad, '
+        'Spasi, dan Enter yang ditahan tidak mengonfirmasi', (tester) async {
       await _host(tester);
-      final out = await _open(tester, _strict);
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
-      await tester.pumpAndSettle();
-      if (out.isCompleted) {
-        expect(await out.future, isNull);
-      } else {
-        expect(find.byKey(const Key('kube.action.dialog')), findsOneWidget);
+      var out = await _open(tester, _strict);
+      // Fokus awal di Batal, bukan di tombol merah.
+      final focused = FocusManager.instance.primaryFocus?.context;
+      expect(focused, isNotNull);
+      expect(
+        find
+                .ancestor(
+                  of: find.byElementPredicate((e) => e == focused),
+                  matching: find.byKey(const Key('kube.action.cancel')),
+                )
+                .evaluate()
+                .isNotEmpty ||
+            focused!.widget.key == const Key('kube.action.cancel'),
+        isTrue,
+        reason: 'fokus awal harus di Batal',
+      );
+      for (final key in [
+        LogicalKeyboardKey.enter,
+        LogicalKeyboardKey.numpadEnter,
+        LogicalKeyboardKey.space,
+      ]) {
+        await tester.sendKeyEvent(key);
+        await tester.pumpAndSettle();
+        // Batal yang berfokus boleh menutup dialog; mengonfirmasi tidak.
+        if (out.isCompleted) {
+          expect(await out.future, isNull, reason: '$key');
+          out = await _open(tester, _strict);
+        } else {
+          expect(find.byKey(const Key('kube.action.dialog')), findsOneWidget);
+        }
       }
+      // Enter ditahan (berulang) tetap tidak mengonfirmasi.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      for (var i = 0; i < 5; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      if (out.isCompleted) expect(await out.future, isNull);
     });
 
     testWidgets('destructive: Esc membatalkan', (tester) async {
