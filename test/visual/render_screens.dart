@@ -345,7 +345,9 @@ void main() {
     await shoot(tester, 'settings-shortcuts-$theme');
   });
 
-  scene('catatan aksi', (tester, theme) async {
+  for (final (size, w, h) in [('', 1280.0, 760.0), (' 800x520', 800.0, 520.0)]) {
+  scene('catatan aksi$size', (tester, theme) async {
+    final tag = size.isEmpty ? '' : '-min';
     late Directory dir;
     late ActionLog log;
     await tester.runAsync(() async {
@@ -387,7 +389,7 @@ void main() {
       await begin('acme-prod', prod, 'payments', 'Deployment', 'checkout', 'restart');
     });
     addTearDown(() => deleteTemp(dir, quiet: true));
-    await pumpApp(tester, theme: theme, height: 760, overrides: [
+    await pumpApp(tester, theme: theme, width: w, height: h, overrides: [
       actionLogProvider.overrideWith((ref) async => log),
     ]);
     await pressChord(tester, LogicalKeyboardKey.comma);
@@ -398,7 +400,7 @@ void main() {
             .descendant(of: find.byType(Drawer), matching: find.byType(Scrollable))
             .first);
     await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-entry-$theme');
+    await shoot(tester, 'action-log-entry$tag-$theme');
     await tester.tap(entry);
     for (var i = 0; i < 100 && find.text('berhasil').evaluate().isEmpty; i++) {
       await tester.runAsync(
@@ -406,19 +408,20 @@ void main() {
       await tester.pump();
     }
     await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-$theme');
+    await shoot(tester, 'action-log$tag-$theme');
     await tester.tap(find.byKey(const Key('actionLog.cluster')));
     await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-clusters-$theme');
+    await shoot(tester, 'action-log-clusters$tag-$theme');
     await tester.tap(find.text('acme-prod').last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('actionLog.outcome.failed')));
     await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-filtered-$theme');
+    await shoot(tester, 'action-log-filtered$tag-$theme');
     await tester.tap(find.byKey(const Key('actionLog.outcome.succeeded')));
     await tester.pumpAndSettle();
-    await shoot(tester, 'action-log-nomatch-$theme');
+    await shoot(tester, 'action-log-nomatch$tag-$theme');
   });
+  }
 
   scene('command palette', (tester, theme) async {
     await pumpApp(tester, theme: theme);
@@ -1384,6 +1387,163 @@ void main() {
       await until(const Key('kube.cronjob.openLogs'), 'pemberitahuan');
       await pumpReal(tester, 10);
       await shoot(tester, 'kube-cronjob-run-done$tag-$theme');
+
+      await tester.pump(const Duration(seconds: 10));
+      await closeCluster(tester, api);
+      await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+    });
+  }
+
+  // Drain node: rencana (dievakuasi, dilewati, yang perlu dicentang), dialog
+  // izin, hasil dry-run (satu pod ditahan PDB: 429 juga saat dry-run, seperti
+  // di lab), kemajuan di dock, dan hasil setelah dibatalkan.
+  for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube drain$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      final api = await labApi(tester);
+      const node = 'worker-3';
+      Map<String, dynamic> onNode(String name, String ns,
+              {(String, String)? owner, bool emptyDir = false}) =>
+          {
+            'metadata': {
+              'name': name,
+              'namespace': ns,
+              'uid': 'uid-$ns-$name',
+              if (owner != null)
+                'ownerReferences': [
+                  {
+                    'apiVersion': 'apps/v1',
+                    'kind': owner.$1,
+                    'name': owner.$2,
+                    'uid': 'o-${owner.$2}',
+                    'controller': true,
+                  },
+                ],
+            },
+            'spec': {
+              'nodeName': node,
+              'containers': [
+                {'name': 'app', 'image': 'nginx:1.27'},
+              ],
+              if (emptyDir)
+                'volumes': [
+                  {'name': 'cache', 'emptyDir': <String, dynamic>{}},
+                ],
+            },
+            'status': {'phase': 'Running'},
+          };
+      api.addObjects(FakeKubeApi.nodes, [
+        {
+          'metadata': {
+            'name': node,
+            'uid': 'node-worker-3',
+            'labels': {'kubernetes.io/hostname': node},
+          },
+          'spec': <String, dynamic>{},
+          'status': {
+            'conditions': [
+              {'type': 'Ready', 'status': 'True'},
+            ],
+          },
+        },
+      ]);
+      api.addObjects(FakeKubeApi.pods, [
+        onNode('checkout-7f2a1-x9k2p', 'shop',
+            owner: ('ReplicaSet', 'checkout-7f2a1')),
+        onNode('checkout-7f2a1-m4q8z', 'shop',
+            owner: ('ReplicaSet', 'checkout-7f2a1')),
+        onNode('postgres-0', 'shop', owner: ('StatefulSet', 'postgres')),
+        onNode('cache-warmer', 'shop', emptyDir: true),
+        onNode('node-agent-k2x9', 'kube-system',
+            owner: ('DaemonSet', 'node-agent')),
+      ]);
+      api.replyTo = (m) =>
+          m.uri.path.endsWith('/checkout-7f2a1-x9k2p/eviction')
+              ? (
+                  code: 429,
+                  reason: 'TooManyRequests',
+                  message: "Cannot evict pod as it would violate the pod's "
+                      'disruption budget.',
+                  details: {
+                    'causes': [
+                      {
+                        'reason': 'DisruptionBudget',
+                        'message': 'The disruption budget checkout-pdb needs '
+                            '2 healthy pods and has 2 currently',
+                      },
+                    ],
+                  },
+                )
+              : null;
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-drain-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+      });
+      await pumpCluster(tester, theme, api,
+          width: w,
+          height: h,
+          waitRows: false,
+          extraOverrides: [actionLogProvider.overrideWith((ref) async => log)]);
+      Future<void> until(Finder f, String reason) =>
+          pumpUntil(tester, () => f.evaluate().isNotEmpty, reason: reason);
+      final nodes = find.byKey(const Key('kube.nav./nodes'));
+      final anyNav = find.byWidgetPredicate((w) =>
+          w.key is ValueKey<String> &&
+          (w.key! as ValueKey<String>).value.startsWith('kube.nav.'));
+      await until(anyNav, 'navigasi');
+      // Daftar navigasi dibangun malas: Nodes baru ada setelah digulir.
+      await tester.scrollUntilVisible(nodes, 120,
+          scrollable: find
+              .ancestor(of: anyNav.first, matching: find.byType(Scrollable))
+              .first);
+      await tester.tap(nodes);
+      await until(find.text(node), 'baris node');
+      await tester.tap(find.text(node));
+      await pumpReal(tester, 15);
+      await tester.ensureVisible(find.byKey(const Key('kube.node.drain')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.node.drain')));
+      await until(find.byKey(const Key('kube.drain.plan')), 'rencana');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-drain-plan$tag-$theme');
+      for (final k in ['kube.drain.unmanaged', 'kube.drain.emptyDir']) {
+        await tester.ensureVisible(find.byKey(Key(k)));
+        await tester.pump();
+        await tester.tap(find.byKey(Key(k)));
+        await tester.pump();
+      }
+      await pumpReal(tester, 5);
+      await shoot(tester, 'kube-drain-plan-checked$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.drain.next')));
+      await until(find.byKey(const Key('kube.action.dialog')), 'izin');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-drain-approve$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(find.byKey(const Key('kube.action.dryRunOk')), 'dry-run');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-drain-dryrun$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(
+          find.textContaining('Ditahan PodDisruptionBudget checkout-pdb'),
+          'ditahan PDB');
+      await pumpUntil(
+          tester,
+          () => find
+              .byKey(const Key('kube.drain.pod.shop/postgres-0'))
+              .evaluate()
+              .isNotEmpty,
+          reason: 'baris pod');
+      // Pod lain sudah dievakuasi, yang ditahan PDB menunggu.
+      await until(find.textContaining('Dievakuasi; pod sedang berhenti'),
+          'pod dievakuasi');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-drain-progress$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.drain.cancel')));
+      await until(find.byKey(const Key('kube.drain.result')), 'hasil');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-drain-result$tag-$theme');
 
       await tester.pump(const Duration(seconds: 10));
       await closeCluster(tester, api);

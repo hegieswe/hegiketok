@@ -573,3 +573,91 @@ Future<void> deleteLabProbes(String own) async {
     '--ignore-not-found', '--grace-period=1',
   ]);
 }
+
+// ───────────────────────── Tes aksi (tahap 3) ─────────────────────────
+
+/// Satu-satunya namespace yang boleh diubah tes aksi; dibuat dan dihapus
+/// oleh tesnya sendiri.
+const labActionNamespace = 'hegi-uji-aksi';
+
+/// Satu-satunya node yang boleh di-cordon atau di-drain tes aksi. Selalu
+/// di-uncordon lagi di akhir tes, juga bila tesnya gagal.
+const labActionNode = 'k3d-hegilab-agent-1';
+
+const _actionLabel = 'hegiketok-test=aksi';
+
+/// Tunggu sampai [labActionNamespace] benar-benar tidak ada (penghapusan
+/// namespace menunggu isinya habis).
+Future<void> awaitActionNamespaceGone({
+  Duration timeout = const Duration(minutes: 3),
+}) async {
+  final sw = Stopwatch()..start();
+  while (true) {
+    final out = await labKubectl([
+      'get', 'namespace', labActionNamespace, '--ignore-not-found', //
+      '-o', 'name',
+    ]);
+    if (out.trim().isEmpty) return;
+    if (sw.elapsed > timeout) {
+      fail('Namespace $labActionNamespace tidak kunjung terhapus.');
+    }
+    await Future<void>.delayed(const Duration(seconds: 1));
+  }
+}
+
+/// Hapus [labActionNamespace] (sisa tes yang terhenti, atau di akhir tes)
+/// dan tunggu sampai tidak ada.
+Future<void> deleteActionNamespace() async {
+  await labKubectl([
+    'delete', 'namespace', labActionNamespace, '--ignore-not-found', //
+    '--wait=false',
+  ]);
+  await awaitActionNamespaceGone();
+}
+
+/// Mulai dari namespace kosong: sisa tes lama dihapus dulu, node uji
+/// di-uncordon, lalu namespace dibuat dengan label milik tes ini.
+Future<void> freshActionNamespace() async {
+  await uncordonActionNode();
+  await deleteActionNamespace();
+  await labKubectl(['create', 'namespace', labActionNamespace]);
+  await labKubectl([
+    'label', 'namespace', labActionNamespace, _actionLabel, '--overwrite',
+  ]);
+  // Akun default namespace baru dibuat controller sesaat kemudian; pod
+  // ditolak sebelum itu.
+  final sw = Stopwatch()..start();
+  while ((await labKubectl([
+    'get', 'serviceaccount', 'default', '-n', labActionNamespace, //
+    '--ignore-not-found', '-o', 'name',
+  ])).trim().isEmpty) {
+    if (sw.elapsed > const Duration(seconds: 30)) {
+      fail('Akun default di $labActionNamespace tidak kunjung dibuat.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+  }
+}
+
+/// Node uji sedang di-cordon.
+Future<bool> actionNodeCordoned() async =>
+    (await labKubectl([
+      'get', 'node', labActionNode, //
+      '-o', 'jsonpath={.spec.unschedulable}',
+    ])).trim() ==
+    'true';
+
+/// Uncordon [labActionNode] (lewat kubectl, bukan app): pembersihan.
+Future<void> uncordonActionNode() async {
+  await labKubectl(['uncordon', labActionNode]);
+}
+
+/// Terapkan [yaml] (satu atau beberapa objek) ke [labActionNamespace].
+Future<void> labApply(String yaml) async {
+  final dir = Directory.systemTemp.createTempSync('hegi-lab-apply');
+  try {
+    final f = File('${dir.path}/obj.yaml')..writeAsStringSync(yaml);
+    await labKubectl(['apply', '-n', labActionNamespace, '-f', f.path]);
+  } finally {
+    dir.deleteSync(recursive: true);
+  }
+}

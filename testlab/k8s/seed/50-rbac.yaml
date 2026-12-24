@@ -1,3 +1,7 @@
+# viewer-team-a (kubeconfig testlab/kube/limited.config) sengaja hanya-baca:
+# ClusterRole view di team-a saja. test/kube/lab_actions_test.dart memastikan
+# setiap aksi pengubah ditolak untuknya (RBAC dan server, 403); jangan beri
+# izin aksi di sini.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: viewer-team-a, namespace: team-a}
