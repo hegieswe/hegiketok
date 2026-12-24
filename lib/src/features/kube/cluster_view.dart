@@ -1323,9 +1323,48 @@ class _ClusterViewState extends State<ClusterView> {
     _ => null,
   };
 
+  /// Lebar tombol segarkan di judul toolbar (ikon 16 + bantalan).
+  static const _refreshWidth = 32.0;
+
+  /// Lebar tombol Terminal di toolbar, dibulatkan ke atas.
+  static const _terminalWidth = 120.0;
+
+  /// Ruang paling sempit untuk nama jenis di judul toolbar.
+  static const _minTitleWidth = 90.0;
+
   Widget _toolbar(NavEntry entry, ResourceStore store) {
     final type = entry.type;
-    final heading = Row(
+    final count = '${store.items.length} ${type.plural}';
+    const countStyle = TextStyle(fontSize: 12);
+    final live = _LiveChip.describe(store);
+    // Lebar alami bagian kanan judul (jumlah, status pantauan, tombol
+    // segarkan), diukur dengan gaya yang sama dengan yang digambar: dipakai
+    // untuk memilih susunan yang muat tanpa luber.
+    double textWidth(String text, TextStyle style) {
+      final p = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: DefaultTextStyle.of(context).style.merge(style),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      final w = p.width;
+      p.dispose();
+      return w;
+    }
+
+    final tail =
+        10 +
+        textWidth(count, countStyle) +
+        12 +
+        _LiveChip.leadWidth +
+        textWidth(live.label, _LiveChip.labelStyle) +
+        (store.polled ? _refreshWidth : 0);
+    // [compact]: ruangnya kurang untuk semuanya; jumlah dipotong dan status
+    // pantauan tinggal titiknya (labelnya tetap di tooltip).
+    Widget heading({required bool compact}) => Row(
       children: [
         Flexible(
           child: Text(
@@ -1341,13 +1380,24 @@ class _ClusterViewState extends State<ClusterView> {
           ),
         ),
         const SizedBox(width: 10),
-        Text(
-          '${store.items.length} ${type.plural}',
-          maxLines: 1,
-          style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
-        ),
+        if (compact)
+          Flexible(
+            child: Text(
+              count,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: countStyle.copyWith(color: AppTheme.textMuted),
+            ),
+          )
+        else
+          Text(
+            count,
+            maxLines: 1,
+            style: countStyle.copyWith(color: AppTheme.textMuted),
+          ),
         const SizedBox(width: 12),
-        _LiveChip(store: store),
+        _LiveChip(store: store, compact: compact),
         if (store.polled)
           GhostIconButton(
             key: const Key('kube.refresh'),
@@ -1384,12 +1434,30 @@ class _ClusterViewState extends State<ClusterView> {
       ),
       child: LayoutBuilder(
         builder: (context, c) {
-          // Sempit: dua baris (judul, lalu namespace + saringan).
-          if (c.maxWidth < (terminal == null ? 640 : 740)) {
+          final filterWidth = terminal == null || c.maxWidth >= 900
+              ? 240.0
+              : 170.0;
+          // Bagian kanan satu baris, dengan lebar terbesarnya (pemilih
+          // namespace paling lebar 220).
+          final right =
+              10 +
+              220 +
+              10 +
+              (terminal == null ? 0 : _terminalWidth + 10) +
+              filterWidth;
+          // Sempit, atau judul tidak muat di samping pemilih dan saringan:
+          // dua baris (judul, lalu namespace + saringan).
+          if (c.maxWidth < (terminal == null ? 640 : 740) ||
+              c.maxWidth - right < tail + _minTitleWidth) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(height: 32, child: heading),
+                SizedBox(
+                  height: 32,
+                  child: heading(
+                    compact: c.maxWidth < tail + _minTitleWidth,
+                  ),
+                ),
                 const SizedBox(height: 8),
                 Row(
                   children: [
@@ -1413,7 +1481,7 @@ class _ClusterViewState extends State<ClusterView> {
             height: 36,
             child: Row(
               children: [
-                Expanded(child: heading),
+                Expanded(child: heading(compact: false)),
                 const SizedBox(width: 10),
                 // Lebar pemilih sudah dibatasi sendiri (maks 220).
                 scope,
@@ -1423,7 +1491,7 @@ class _ClusterViewState extends State<ClusterView> {
                   const SizedBox(width: 10),
                 ],
                 SizedBox(
-                  width: terminal == null || c.maxWidth >= 900 ? 240 : 170,
+                  width: filterWidth,
                   child: filter('Saring…   ( / )'),
                 ),
               ],
@@ -1601,24 +1669,30 @@ class _ClusterViewState extends State<ClusterView> {
 
 /// Indikator kecil keadaan data: langsung / memuat / usang.
 class _LiveChip extends StatelessWidget {
-  const _LiveChip({required this.store});
+  const _LiveChip({required this.store, this.compact = false});
   final ResourceStore store;
 
-  @override
-  Widget build(BuildContext context) {
+  /// Hanya titik status; labelnya di tooltip.
+  final bool compact;
+
+  static const labelStyle = TextStyle(
+    fontSize: 11.5,
+    fontWeight: FontWeight.w600,
+  );
+
+  /// Lebar titik (atau putaran) dan jaraknya ke label.
+  static const leadWidth = 10.0 + 6;
+
+  static ({Color color, String label, String tip, bool loading}) describe(
+    ResourceStore store,
+  ) {
     final Color color;
     final String label;
     final String tip;
-    Widget? lead;
     if (store.loading) {
       color = AppTheme.textMuted;
       label = 'Memuat…';
       tip = 'Daftar sedang diambil bertahap';
-      lead = SizedBox(
-        width: 10,
-        height: 10,
-        child: CircularProgressIndicator(strokeWidth: 1.5, color: color),
-      );
     } else if (store.polled && store.failures.isEmpty) {
       final at = store.listedAt;
       color = AppTheme.textMuted;
@@ -1644,21 +1718,29 @@ class _LiveChip extends StatelessWidget {
       label = 'Menunggu';
       tip = 'Belum dipantau';
     }
+    return (color: color, label: label, tip: tip, loading: store.loading);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (:color, :label, :tip, :loading) = describe(store);
     return Tooltip(
-      message: tip,
+      message: compact ? '$label: $tip' : tip,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          lead ?? StatusDot(color, size: 7),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          if (loading)
+            SizedBox(
+              width: 10,
+              height: 10,
+              child: CircularProgressIndicator(strokeWidth: 1.5, color: color),
+            )
+          else
+            StatusDot(color, size: 7),
+          if (!compact) ...[
+            const SizedBox(width: 6),
+            Text(label, style: labelStyle.copyWith(color: color)),
+          ],
         ],
       ),
     );

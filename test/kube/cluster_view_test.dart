@@ -17,6 +17,7 @@ import 'package:nexus_term/src/features/kube/resource_table.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
+import 'package:nexus_term/src/kube/kube_client.dart' show KubeResourceType;
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/protection.dart';
@@ -920,6 +921,60 @@ void main() {
     }
     expect(find.text('20000 pods'), findsOneWidget);
     expect(tester.takeException(), isNull);
+    await finish(tester);
+  });
+
+  testWidgets('judul toolbar tidak pernah luber: jenis berjamak panjang yang '
+      'tidak dipantau langsung, dengan panel detail terbuka, di banyak lebar', (
+    tester,
+  ) async {
+    const hpa = KubeResourceType(
+      group: 'autoscaling',
+      version: 'v2',
+      kind: 'HorizontalPodAutoscaler',
+      plural: 'horizontalpodautoscalers',
+      namespaced: true,
+      verbs: ['get', 'list'], // tanpa watch: "Tidak dipantau langsung"
+    );
+    await startApi(tester);
+    seedLab(api);
+    api.addObjects(hpa, [
+      for (var i = 0; i < 12; i++)
+        {
+          'metadata': {'name': 'hpa-$i', 'namespace': 'default'},
+          'spec': <String, dynamic>{},
+        },
+    ]);
+    final s = session();
+    await pumpView(tester, s, width: 1400, height: 800);
+    await pumpUntil(
+      tester,
+      () => navItem('autoscaling', 'horizontalpodautoscalers')
+          .evaluate()
+          .isNotEmpty,
+      reason: 'navigasi',
+    );
+    final nav = navItem('autoscaling', 'horizontalpodautoscalers');
+    await tester.ensureVisible(nav);
+    await tester.pump();
+    await tester.tap(nav);
+    await pumpUntil(
+      tester,
+      () => find.text('hpa-3').evaluate().isNotEmpty,
+      reason: 'daftar HPA',
+    );
+    await tester.tap(find.text('hpa-3'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpReal(tester);
+    // Lebar yang dulu meluberkan judul (pemilih namespace + saringan di satu
+    // baris menyisakan ruang terlalu sempit untuk jumlah dan status).
+    for (var w = 700.0; w <= 1700; w += 40) {
+      tester.view.physicalSize = Size(w, 800);
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: 'lebar $w');
+    }
+    expect(find.byKey(const Key('kube.title')), findsOneWidget);
     await finish(tester);
   });
 }
