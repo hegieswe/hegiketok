@@ -1088,8 +1088,10 @@ spec:
           // Tidak ada pod namespace lain yang dievakuasi. Dibuktikan dari
           // yang dikirim app: semua eviction yang tercatat selama drain ini
           // untuk pod namespace uji, dan hanya pod di rencana yang diurus.
+          // Catatan terbaru ada di depan.
+          final records = await log.watch().first;
           final evictions = [
-            for (final r in (await log.watch().first).skip(logBefore))
+            for (final r in records.take(records.length - logBefore))
               if (r.kind == 'Pod' && r.verb == 'create') r,
           ];
           expect(evictions, isNotEmpty);
