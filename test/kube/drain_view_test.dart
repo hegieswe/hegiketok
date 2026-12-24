@@ -359,6 +359,37 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('tingkat dinaikkan ke Hanya-baca selagi rencana terbuka: '
+        'Lanjut nonaktif dengan alasan', (tester) async {
+      await start(tester);
+      await pumpDetail(tester);
+      await tester.tap(find.byKey(drainKey));
+      await waitFor(
+        tester,
+        find.byKey(const Key('kube.drain.plan')),
+        'rencana',
+      );
+      FilledButton next() =>
+          tester.widget<FilledButton>(find.byKey(const Key('kube.drain.next')));
+      await tester.tap(find.byKey(const Key('kube.drain.emptyDir')));
+      await tester.pump();
+      expect(next().onPressed, isNotNull);
+      level = ProtectionLevel.readOnly;
+      access.refresh();
+      await tester.pump();
+      expect(next().onPressed, isNull);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('kube.drain.next.status')))
+            .data,
+        startsWith('Tidak bisa dijalankan: '),
+      );
+      await tester.tap(find.byKey(const Key('kube.drain.cancelPlan')));
+      await pumpReal(tester);
+      expect(api.mutations, isEmpty);
+      await stop(tester);
+    });
+
     testWidgets('jalan sampai selesai: kemajuan di dock, node tetap cordon '
         'dengan tombol Uncordon', (tester) async {
       await start(tester);

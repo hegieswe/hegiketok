@@ -4,6 +4,7 @@
 // dry-run, dan catatan aksi menyusul lewat ActionRunner.
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/action_runner.dart';
 import '../../kube/debug_container.dart';
 import '../../theme/app_theme.dart';
 import 'scale_dialog.dart' show DialogFooter, DialogHeader, WorkloadNote;
@@ -28,6 +29,8 @@ Future<DebugChoice?> showDebugDialog(
   String? target,
   required String image,
   bool production = false,
+  ActionRunner? runner,
+  KubeActionSpec Function()? probe,
 }) => showDialog<DebugChoice>(
   context: context,
   builder: (_) => DebugDialog(
@@ -38,6 +41,8 @@ Future<DebugChoice?> showDebugDialog(
     target: target,
     image: image,
     production: production,
+    runner: runner,
+    probe: probe,
   ),
 );
 
@@ -51,6 +56,8 @@ class DebugDialog extends StatefulWidget {
     this.target,
     required this.image,
     this.production = false,
+    this.runner,
+    this.probe,
   });
 
   final String cluster;
@@ -60,6 +67,11 @@ class DebugDialog extends StatefulWidget {
   final String? target;
   final String image;
   final bool production;
+
+  /// Bila keduanya ada: Lanjut nonaktif dengan alasannya selama aksinya
+  /// ditolak (tingkat dinaikkan, mode hanya-baca global, sambungan putus).
+  final ActionRunner? runner;
+  final KubeActionSpec Function()? probe;
 
   @override
   State<DebugDialog> createState() => _DebugDialogState();
@@ -172,6 +184,8 @@ class _DebugDialogState extends State<DebugDialog> {
               submitKey: const Key('kube.debug.submit'),
               submitLabel: 'Lanjut…',
               onSubmit: checkDebugImage(_text) == null ? _submit : null,
+              runner: widget.runner,
+              probe: widget.probe,
             ),
           ],
         ),

@@ -472,6 +472,12 @@ class _ScaleDialogState extends State<ScaleDialog> {
               onSubmit: busy || check is! ReplicasOk || _hpa is _HpaLoading
                   ? null
                   : () => unawaited(_submit()),
+              runner: widget.runner,
+              probe: () => scaleSpec(
+                widget.type,
+                _obj,
+                check is ReplicasOk ? check.value : current,
+              ),
             ),
           ],
         ),
@@ -615,6 +621,8 @@ class DialogFooter extends StatelessWidget {
     required this.submitLabel,
     required this.onSubmit,
     this.danger = false,
+    this.runner,
+    this.probe,
   });
 
   final String? status;
@@ -627,8 +635,24 @@ class DialogFooter extends StatelessWidget {
   /// Aksi destruktif: tombol merah.
   final bool danger;
 
+  /// Bila keduanya ada: tombol aksi nonaktif dengan alasannya selama
+  /// [ActionRunner.blockedReason] untuk [probe] tidak null (tingkat
+  /// perlindungan dinaikkan, mode hanya-baca global, sambungan putus) selagi
+  /// dialog terbuka.
+  final ActionRunner? runner;
+  final KubeActionSpec Function()? probe;
+
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) {
+    final r = runner, p = probe;
+    if (r == null || p == null) return _bar(null);
+    return ListenableBuilder(
+      listenable: r.decisionChanges,
+      builder: (_, _) => _bar(status == null ? r.blockedReason(p()) : null),
+    );
+  }
+
+  Widget _bar(String? blocked) => Container(
     padding: const EdgeInsets.fromLTRB(20, 10, 16, 12),
     decoration: BoxDecoration(
       border: Border(top: BorderSide(color: AppTheme.border)),
@@ -637,10 +661,20 @@ class DialogFooter extends StatelessWidget {
       children: [
         Expanded(
           child: Text(
-            status ?? 'Esc untuk menutup',
-            maxLines: 1,
+            status ??
+                (blocked == null
+                    ? 'Esc untuk menutup'
+                    : 'Tidak bisa dijalankan: $blocked'),
+            key: switch (submitKey) {
+              ValueKey<String>(:final value) => Key('$value.status'),
+              _ => null,
+            },
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: AppTheme.textFaint, fontSize: 11.5),
+            style: TextStyle(
+              color: blocked == null ? AppTheme.textFaint : AppTheme.warning,
+              fontSize: 11.5,
+            ),
           ),
         ),
         TextButton(
@@ -652,7 +686,7 @@ class DialogFooter extends StatelessWidget {
         const SizedBox(width: 8),
         FilledButton(
           key: submitKey,
-          onPressed: onSubmit,
+          onPressed: blocked == null ? onSubmit : null,
           style: withFocusRing(
             danger
                 ? FilledButton.styleFrom(

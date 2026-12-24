@@ -423,6 +423,11 @@ class _RollbackDialogState extends State<RollbackDialog> {
                     busy || !ok || rollbackDeploymentRefusal(_deployment) != null
                     ? null
                     : () => unawaited(_submit()),
+                runner: widget.runner,
+                // Paused punya pitanya sendiri.
+                probe: rollbackDeploymentRefusal(_deployment) == null
+                    ? () => rollbackProbeSpec(widget.type, _deployment)
+                    : null,
               ),
             ],
           ),

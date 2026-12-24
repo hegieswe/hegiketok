@@ -451,6 +451,32 @@ void main() {
       await tester.pump();
     }
 
+    testWidgets('tingkat dinaikkan ke Hanya-baca selagi dialog terbuka: '
+        'Scale nonaktif dengan alasan, kembali aktif saat diturunkan',
+        (tester) async {
+      await start(tester);
+      await open(tester);
+      await enter(tester, '3');
+      expect(submit(tester).onPressed, isNotNull);
+      level = ProtectionLevel.readOnly;
+      access.refresh();
+      await tester.pump();
+      expect(submit(tester).onPressed, isNull);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('kube.scale.submit.status')))
+            .data,
+        startsWith('Tidak bisa dijalankan: '),
+      );
+      level = ProtectionLevel.careful;
+      access.refresh();
+      await tester.pump();
+      expect(submit(tester).onPressed, isNotNull);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
     testWidgets('isi awal jumlah sekarang; sama → tombol nonaktif; tidak sah '
         '→ ditolak dengan pesan', (tester) async {
       await start(tester);
@@ -727,6 +753,28 @@ void main() {
     FilledButton submit(WidgetTester tester) => tester.widget<FilledButton>(
       find.byKey(const Key('kube.rollback.submit')),
     );
+
+    testWidgets('tingkat dinaikkan ke Hanya-baca selagi dialog terbuka: '
+        'Rollback nonaktif dengan alasan', (tester) async {
+      await start(tester);
+      await open(tester);
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.1')));
+      await tester.pump();
+      expect(submit(tester).onPressed, isNotNull);
+      level = ProtectionLevel.readOnly;
+      access.refresh();
+      await tester.pump();
+      expect(submit(tester).onPressed, isNull);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('kube.rollback.submit.status')))
+            .data,
+        startsWith('Tidak bisa dijalankan: '),
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
 
     testWidgets('revisi dari ReplicaSet milik Deployment, terbaru dulu, '
         'aktif ditandai dan tidak bisa dipilih', (tester) async {

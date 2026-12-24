@@ -462,6 +462,10 @@ class ShellLauncher extends ChangeNotifier {
           : defaultContainer(pod, podContainers(pod))?.name,
       image: repo?.debugImage(key) ?? kDebugDefaultImage,
       production: access.production,
+      runner: runner,
+      // Hanya untuk alasan penolakan; nama container dibuat sesudahnya.
+      probe: () =>
+          debugSpec(pod, image: kDebugDefaultImage, name: 'debugger-0'),
     );
     if (choice == null || !current()) return;
     if (repo != null && repo.debugImage(key) != choice.image) {

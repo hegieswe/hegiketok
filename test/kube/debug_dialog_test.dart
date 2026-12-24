@@ -462,6 +462,36 @@ void main() {
       await finish(tester);
     });
 
+    testWidgets('mode hanya-baca global dinyalakan selagi dialog terbuka: '
+        'Lanjut nonaktif dengan alasan', (tester) async {
+      await start(tester);
+      await pumpTab(tester);
+      await openDetail(tester);
+      await tester.tap(find.byKey(const Key('kube.detail.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      FilledButton next() => tester.widget<FilledButton>(
+        find.byKey(const Key('kube.debug.submit')),
+      );
+      expect(next().onPressed, isNotNull);
+      await tester.runAsync(
+        () => ProviderScope.containerOf(
+          tester.element(find.byType(WorkspaceScreen)),
+        ).read(globalReadOnlyProvider.notifier).set(true),
+      );
+      await tester.pump();
+      expect(next().onPressed, isNull);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('kube.debug.submit.status')))
+            .data,
+        allOf(startsWith('Tidak bisa dijalankan: '), contains('hanya-baca')),
+      );
+      await tester.tap(find.byKey(const Key('kube.debug.cancel')));
+      await settle(tester);
+      expect(patches(), isEmpty);
+      await finish(tester);
+    });
+
     testWidgets('image gagal ditarik: pesan status tampil, shell tidak '
         'dibuka', (tester) async {
       await start(tester);

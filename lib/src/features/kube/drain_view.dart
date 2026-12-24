@@ -186,7 +186,12 @@ Future<void> openDrain(
   final plan = planDrain(name, pods);
   final choice = await showDialog<({bool unmanaged, bool emptyDir})>(
     context: context,
-    builder: (_) => DrainPlanDialog(plan: plan, cluster: session.context.name),
+    builder: (_) => DrainPlanDialog(
+      plan: plan,
+      cluster: session.context.name,
+      runner: runner,
+      node: node,
+    ),
   );
   if (choice == null || !context.mounted) return;
   final run = DrainRun(
@@ -225,10 +230,21 @@ Future<void> openDrain(
 /// Dialog rencana drain: siapa yang dievakuasi, dilewati, dan apa yang
 /// perlu dicentang. Hasilnya pilihan centang; null = batal.
 class DrainPlanDialog extends StatefulWidget {
-  const DrainPlanDialog({super.key, required this.plan, required this.cluster});
+  const DrainPlanDialog({
+    super.key,
+    required this.plan,
+    required this.cluster,
+    this.runner,
+    this.node,
+  });
 
   final DrainPlan plan;
   final String cluster;
+
+  /// Bila ada: Lanjut nonaktif dengan alasannya selama drain atas [node]
+  /// ditolak (tingkat dinaikkan, mode hanya-baca global, sambungan putus).
+  final ActionRunner? runner;
+  final Map<String, dynamic>? node;
 
   @override
   State<DrainPlanDialog> createState() => _DrainPlanDialogState();
@@ -378,6 +394,11 @@ class _DrainPlanDialogState extends State<DrainPlanDialog> {
                   : () =>
                         Navigator.of(context)
                             .pop((unmanaged: _unmanaged, emptyDir: _emptyDir)),
+              runner: widget.runner,
+              probe: switch (widget.node) {
+                final n? => () => drainProbeSpec(n),
+                null => null,
+              },
             ),
           ],
         ),
