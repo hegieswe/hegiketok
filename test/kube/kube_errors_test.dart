@@ -466,6 +466,42 @@ void main() {
       expect(other.kind, KubeFailureKind.other);
     });
 
+    test('lab: DELETE dengan prasyarat uid lama → 409 → conflict (diganti); '
+        'resourceVersion lama → conflict (berubah)', () {
+      final uid = describeKubeError(
+        KubeApiException(
+          409,
+          status: jsonDecode(
+            '{"kind":"Status","apiVersion":"v1","metadata":{},"status":'
+            '"Failure","message":"Operation cannot be fulfilled on ConfigMap '
+            '\\"c1\\": the UID in the precondition '
+            '(fcf24c0c-f232-41a2-9a19-851cfa4577b3) does not match the UID in '
+            'record (31e35614-64bd-4690-8d6b-1fb2f16fb0cf). The object might '
+            'have been deleted and then recreated","reason":"Conflict",'
+            '"details":{"name":"c1","kind":"ConfigMap"},"code":409}',
+          ) as Map<String, dynamic>,
+        ),
+      );
+      expect(uid.kind, KubeFailureKind.conflict);
+      expect(uid.status, 409);
+      expect(uid.message, contains('diganti'));
+      final rv = describeKubeError(
+        KubeApiException(
+          409,
+          status: jsonDecode(
+            '{"kind":"Status","apiVersion":"v1","metadata":{},"status":'
+            '"Failure","message":"Operation cannot be fulfilled on ConfigMap '
+            '\\"c1\\": the ResourceVersion in the precondition (241409) '
+            'does not match the ResourceVersion in record (241422). The '
+            'object might have been modified","reason":"Conflict",'
+            '"details":{"name":"c1","kind":"ConfigMap"},"code":409}',
+          ) as Map<String, dynamic>,
+        ),
+      );
+      expect(rv.kind, KubeFailureKind.conflict);
+      expect(rv.message, contains('sudah berubah'));
+    });
+
     test('HttpException (koneksi putus) → unreachable', () {
       final f = describeKubeError(
         const HttpException('Connection closed while receiving data'),

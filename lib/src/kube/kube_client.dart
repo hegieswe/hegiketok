@@ -326,7 +326,15 @@ class MutationRequest {
        // Dibekukan saat dibuat, di panggilan yang sama dengan pemeriksaan
        // konstruktornya: mengubah map asal sesudahnya tidak mengubah yang
        // dikirim.
-       bodyText = body == null ? null : jsonEncode(body);
+       bodyText = body == null ? null : jsonEncode(body),
+       // API server mengabaikan `?dryRun=All` pada DELETE yang membawa body
+       // `DeleteOptions` dan benar-benar menghapus (dicek di lab k3s
+       // v1.31): dry-run-nya ditulis juga di body, seperti kubectl.
+       _dryRunBodyText = method == 'DELETE' && body is Map
+           ? jsonEncode({...body, 'dryRun': const ['All']})
+           : body == null
+           ? null
+           : jsonEncode(body);
 
   /// PATCH [body] ke objek (atau [subresource]-nya, mis. `scale`). Body
   /// [PatchKind.json] berupa daftar operasi, selain itu objek.
@@ -494,6 +502,10 @@ class MutationRequest {
   /// Body persis seperti yang akan dikirim (JSON), dibekukan saat
   /// permintaan dibuat; null = tanpa body.
   final String? bodyText;
+
+  /// Body untuk dry-run: [bodyText], kecuali DELETE yang membawa
+  /// `dryRun: ["All"]` di `DeleteOptions`-nya.
+  final String? _dryRunBodyText;
 
   /// Salinan baru [bodyText] yang sudah di-decode: mengubahnya tidak
   /// mengubah permintaan.
@@ -964,9 +976,10 @@ class KubeClient {
   /// sebelum ada byte yang terkirim.
   ///
   /// Satu izin untuk satu perubahan, dalam dua langkah:
-  /// 1. `dryRun: true` (`?dryRun=All`): yang pertama memakai izinnya
-  ///    ([AccessGrant.consume], jadi harus dalam 30 detik sejak izin keluar);
-  ///    berikutnya hanya memeriksa ulang ([AccessGrant.recheck]).
+  /// 1. `dryRun: true` (`?dryRun=All`, pada DELETE juga di body): yang
+  ///    pertama memakai izinnya ([AccessGrant.consume], jadi harus dalam
+  ///    30 detik sejak izin keluar); berikutnya hanya memeriksa ulang
+  ///    ([AccessGrant.recheck]).
   /// 2. `dryRun: false`: hanya setelah dry-run yang berhasil untuk
   ///    permintaan yang persis sama (metode, path, query, body) dengan izin
   ///    ini. Sekali saja, apa pun hasilnya: sesudahnya izin ini tidak bisa
@@ -1039,7 +1052,10 @@ class KubeClient {
         r.method,
         path,
         query: {...r.query, if (dryRun) 'dryRun': 'All'},
-        body: text == null ? null : utf8.encode(text),
+        body: switch (dryRun ? r._dryRunBodyText : text) {
+          final t? => utf8.encode(t),
+          null => null,
+        },
         contentType: contentType,
         timeout: requestTimeout,
         // Tiap percobaan (juga setelah 401) mulai dari "belum terkirim".

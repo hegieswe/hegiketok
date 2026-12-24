@@ -513,6 +513,18 @@ KubeFailure _describeApi(KubeApiException e, KubeContext? context) {
               hint: 'Pakai nama lain atau ubah objek yang ada.',
               status: code,
             )
+          // Prasyarat uid (hapus, eviction) gagal: nama sama, objek lain.
+          // Jenisnya dari kode 409; teks hanya memilih kalimat, dan
+          // pemanggil memastikan lewat GET.
+          : serverMsg != null && serverMsg.contains('UID in the precondition')
+          ? KubeFailure(
+              KubeFailureKind.conflict,
+              'Objek sudah diganti di server dengan objek baru bernama sama '
+              'sejak dilihat, jadi perubahan ini tidak diterapkan.',
+              hint: 'Muat ulang, lalu ulangi pada objek yang baru bila '
+                  'memang itu yang dimaksud.',
+              status: code,
+            )
           : KubeFailure(
               KubeFailureKind.conflict,
               'Objek sudah berubah di server sejak terakhir dimuat, jadi '

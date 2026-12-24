@@ -17,7 +17,9 @@
 //   WebSocket (`channels`, `onChannel`, kontrol bingkai di [FakeChannel]).
 // - Permintaan pengubah (`mutations`): POST (buat objek, eviction), PUT,
 //   PATCH (merge, JSON patch, strategic), DELETE, dengan `dryRun=All`,
-//   prasyarat `resourceVersion`/`uid` (409), subresource `scale`,
+//   prasyarat `resourceVersion`/`uid` (409, pesan seperti di lab),
+//   subresource `scale`, finalizer (DELETE hanya mengisi
+//   `deletionTimestamp`),
 //   `rejectNextMutation` (mis. 422, 429), `mutationWarnings` (header
 //   `Warning`), dan `dropNextMutationAfterBody` (putus setelah body diterima).
 import 'dart:async';
@@ -65,7 +67,17 @@ class FakeMutation {
   /// Body mentah (JSON).
   final String body;
 
-  bool get dryRun => uri.queryParameters['dryRun'] == 'All';
+  /// Seperti API server (dicek di lab k3s v1.31): DELETE yang membawa body
+  /// `DeleteOptions` mengambil `dryRun` dari body saja, `?dryRun=All` di
+  /// query diabaikan dan objeknya benar-benar dihapus.
+  bool get dryRun => method == 'DELETE' && body.isNotEmpty
+      ? _bodyDryRun(json)
+      : uri.queryParameters['dryRun'] == 'All';
+
+  static bool _bodyDryRun(Object? options) =>
+      options is Map &&
+      options['dryRun'] is List &&
+      (options['dryRun'] as List).contains('All');
 
   Object? get json => body.isEmpty ? null : jsonDecode(body);
 }
@@ -992,8 +1004,8 @@ class FakeKubeApi {
     }
     final p = _parseSub(uri.path);
     if (p == null) return _notFoundResource(res);
-    final dry = uri.queryParameters['dryRun'] == 'All';
-    if (uri.queryParameters.containsKey('dryRun') && !dry) {
+    final queryDry = uri.queryParameters['dryRun'] == 'All';
+    if (uri.queryParameters.containsKey('dryRun') && !queryDry) {
       return _status(res, 400, 'BadRequest', 'invalid dryRun value');
     }
     Object? body;
@@ -1002,6 +1014,11 @@ class FakeKubeApi {
     } on FormatException {
       return _status(res, 400, 'BadRequest', 'body is not valid JSON');
     }
+    // DELETE dengan body: `dryRun` hanya dari body (lihat
+    // [FakeMutation.dryRun]).
+    final dry = req.method == 'DELETE' && raw.isNotEmpty
+        ? FakeMutation._bodyDryRun(body)
+        : queryDry;
     if (req.method == 'PATCH' && !_patchTypes.contains(contentType)) {
       return _status(
         res,
@@ -1038,12 +1055,26 @@ class FakeKubeApi {
           'version and try again',
       details: {'name': p.name, 'group': p.type.group, 'kind': p.type.plural},
     );
-    bool preconditionsHold(Object? options) {
+    // Prasyarat yang gagal, dengan pesan persis seperti API server (lab
+    // k3s v1.31.5): uid diperiksa lebih dulu.
+    String? preconditionFailure(Object? options) {
       final pre = options is Map ? options['preconditions'] : null;
-      if (pre is! Map) return true;
-      return (pre['uid'] == null || pre['uid'] == meta['uid']) &&
-          (pre['resourceVersion'] == null ||
-              pre['resourceVersion'] == meta['resourceVersion']);
+      if (pre is! Map) return null;
+      final what = 'Operation cannot be fulfilled on ${p.type.kind} '
+          '"${p.name}"';
+      if (pre['uid'] != null && pre['uid'] != meta['uid']) {
+        return '$what: the UID in the precondition (${pre['uid']}) does not '
+            'match the UID in record (${meta['uid']}). The object might have '
+            'been deleted and then recreated';
+      }
+      if (pre['resourceVersion'] != null &&
+          pre['resourceVersion'] != meta['resourceVersion']) {
+        return '$what: the ResourceVersion in the precondition '
+            '(${pre['resourceVersion']}) does not match the ResourceVersion '
+            'in record (${meta['resourceVersion']}). The object might have '
+            'been modified';
+      }
+      return null;
     }
 
     if (req.method == 'DELETE' ||
@@ -1052,7 +1083,30 @@ class FakeKubeApi {
       final options = req.method == 'DELETE'
           ? body
           : (body is Map ? body['deleteOptions'] : null);
-      if (!preconditionsHold(options)) return conflict();
+      if (preconditionFailure(options) case final message?) {
+        return _status(
+          res,
+          409,
+          'Conflict',
+          message,
+          details: {'name': p.name, 'kind': p.type.kind},
+        );
+      }
+      // Finalizer: objeknya tetap ada, hanya diberi deletionTimestamp,
+      // sampai semua finalizer dilepas.
+      final finalizers = meta['finalizers'];
+      if (req.method == 'DELETE' && finalizers is List && finalizers.isNotEmpty) {
+        final marked = jsonDecode(jsonEncode(current)) as Map<String, dynamic>;
+        final m = marked['metadata'] as Map;
+        m['deletionTimestamp'] ??=
+            '${DateTime.now().toUtc().toIso8601String().split('.').first}Z';
+        m['deletionGracePeriodSeconds'] ??= 0;
+        if (!dry && meta['deletionTimestamp'] == null) {
+          emit(p.type, marked, event: 'MODIFIED');
+          return _json(res, _withKind(p.type, _objects[p.type]![key]!));
+        }
+        return _json(res, _withKind(p.type, marked));
+      }
       if (!dry) emit(p.type, current, event: 'DELETED');
       return req.method == 'DELETE'
           ? _json(res, _withKind(p.type, current))

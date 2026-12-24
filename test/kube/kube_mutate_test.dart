@@ -668,7 +668,13 @@ void main() {
         expect((r.method, r.verb), ('DELETE', 'delete'));
         final g = await grant(r, action: KubeAction.destructive);
         await c.mutate(r, grant: g, dryRun: true);
+        // Lab k3s v1.31: DELETE dengan body DeleteOptions mengabaikan
+        // `?dryRun=All` dan benar-benar menghapus; dry-run-nya harus ada di
+        // body juga.
         expect(api.object(_pods, 'shop', 'api-0'), isNotNull);
+        final dry = api.mutations.last;
+        expect(dry.uri.queryParameters['dryRun'], 'All');
+        expect((dry.json as Map)['dryRun'], ['All']);
         await c.mutate(r, grant: g, dryRun: false);
         expect(api.object(_pods, 'shop', 'api-0'), isNull);
         final sent = api.mutations.last;
