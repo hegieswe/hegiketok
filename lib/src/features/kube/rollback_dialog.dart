@@ -20,6 +20,7 @@ import '../../kube/relations.dart' show labelSelectorOf;
 import '../../kube/resource_columns.dart' show formatAge;
 import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
+import 'action_dialog.dart' show showActionResult;
 import 'scale_dialog.dart'
     show DialogFooter, DialogHeader, WorkloadBand, WorkloadNote;
 import 'yaml_editor.dart' show DiffView;
@@ -74,6 +75,9 @@ class _RollbackDialogState extends State<RollbackDialog> {
   int? _selected;
   String? _problem;
   String? _conflict;
+
+  /// Hasil rollback sebelumnya tidak pasti: periksa dulu, bukan mengulang.
+  String? _uncertain;
   bool _running = false;
   bool _disposed = false;
   int _loads = 0;
@@ -173,7 +177,14 @@ class _RollbackDialogState extends State<RollbackDialog> {
     if (_running || widget.runner.busy) return;
     final to = _chosen;
     if (to == null || rollbackRefusal(to) != null) return;
-    final spec = rollbackSpec(_deployment, to, type: widget.type);
+    if (rollbackDeploymentRefusal(_deployment) != null) return;
+    // Konflik dijelaskan pita dialog ini sesudah dibaca ulang; 422 baru
+    // ditampilkan sesudah dipastikan bukan konflik (lihat _confirmStale).
+    final spec = rollbackSpec(_deployment, to, type: widget.type).shownBy(
+      (r) =>
+          r is ActionFailed &&
+          (staleObject(r.failure) || r.failure.status == 422),
+    );
     final sentRv = _meta('resourceVersion') ?? '';
     setState(() => _running = true);
     final ActionResult r;
@@ -191,12 +202,21 @@ class _RollbackDialogState extends State<RollbackDialog> {
       case ActionFailed(:final failure) when failure.status == 422:
         // `test` resourceVersion yang gagal dijawab 422 berpesan umum:
         // pastikan dengan membaca ulang apakah Deployment-nya berubah.
-        await _confirmStale(failure, sentRv);
+        if (!await _confirmStale(failure, sentRv) && mounted) {
+          await showActionResult(
+            context,
+            spec,
+            r,
+            cluster: widget.session.context.name,
+            production: widget.runner.production,
+          );
+        }
       case ActionUncertain(:final current?):
         _use(
           current,
           'Hasil rollback tidak bisa dipastikan. Deployment dan daftar '
           'revisinya dibaca ulang dari server; periksa sebelum mencoba lagi.',
+          uncertain: true,
         );
       case ActionUncertain(gone: true):
         setState(() => _problem = 'Deployment-nya sudah tidak ada di server.');
@@ -211,23 +231,23 @@ class _RollbackDialogState extends State<RollbackDialog> {
       'dimuat ulang; periksa, lalu rollback lagi.';
 
   /// Galat 422 tanpa keterangan: Deployment yang resourceVersion-nya sudah
-  /// lain dari yang dikirim berarti berubah (dimuat ulang); selain itu galat
-  /// biasa yang sudah ditampilkan, tanpa memuat ulang apa pun.
-  Future<void> _confirmStale(KubeFailure failure, String sentRv) async {
+  /// lain dari yang dikirim berarti berubah (dimuat ulang, true); selain itu
+  /// galat biasa (false) yang ditampilkan pemanggil, tanpa memuat ulang.
+  Future<bool> _confirmStale(KubeFailure failure, String sentRv) async {
     final client = widget.session.client;
-    if (client == null) return;
+    if (client == null) return false;
     final Map<String, dynamic> latest;
     try {
       latest = await client.getJson(
         widget.type.path(namespace: _namespace, name: _name),
       );
     } catch (_) {
-      // Penolakannya sudah tampil; tanpa versi terbaru tidak ada yang bisa
-      // dipastikan.
-      return;
+      // Tanpa versi terbaru tidak ada yang bisa dipastikan.
+      return false;
     }
-    if (!mounted || !rollbackStale(failure, sentRv, latest)) return;
+    if (!mounted || !rollbackStale(failure, sentRv, latest)) return false;
     _use(latest, _staleNote);
+    return true;
   }
 
   Future<void> _reload(String note) async {
@@ -255,10 +275,15 @@ class _RollbackDialogState extends State<RollbackDialog> {
     }
   }
 
-  void _use(Map<String, dynamic> latest, String note) {
+  void _use(
+    Map<String, dynamic> latest,
+    String note, {
+    bool uncertain = false,
+  }) {
     setState(() {
       _deployment = latest;
-      _conflict = note;
+      _conflict = uncertain ? null : note;
+      _uncertain = uncertain ? note : null;
       _problem = null;
       _diff = null;
     });
@@ -311,6 +336,21 @@ class _RollbackDialogState extends State<RollbackDialog> {
                   icon: Icons.sync_problem_rounded,
                   title: 'Objek berubah di server',
                   text: note,
+                ),
+              if (_uncertain case final note?)
+                WorkloadBand(
+                  key: const Key('kube.rollback.uncertain'),
+                  color: AppTheme.warning,
+                  icon: Icons.help_outline_rounded,
+                  title: 'Hasilnya tidak pasti',
+                  text: note,
+                ),
+              if (rollbackDeploymentRefusal(_deployment) case final why?)
+                WorkloadBand(
+                  key: const Key('kube.rollback.paused'),
+                  color: AppTheme.warning,
+                  icon: Icons.pause_circle_outline_rounded,
+                  text: why,
                 ),
               if (_problem case final p?)
                 WorkloadBand(
@@ -379,7 +419,10 @@ class _RollbackDialogState extends State<RollbackDialog> {
                 submitKey: const Key('kube.rollback.submit'),
                 submitLabel: _conflict == null ? 'Rollback…' : 'Rollback lagi…',
                 danger: true,
-                onSubmit: busy || !ok ? null : () => unawaited(_submit()),
+                onSubmit:
+                    busy || !ok || rollbackDeploymentRefusal(_deployment) != null
+                    ? null
+                    : () => unawaited(_submit()),
               ),
             ],
           ),

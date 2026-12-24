@@ -35,6 +35,9 @@ const kRestartedAt = 'kubectl.kubernetes.io/restartedAt';
 const kRevisionAnnotation = 'deployment.kubernetes.io/revision';
 
 const _changeCause = 'kubernetes.io/change-cause';
+
+/// [_changeCause] sebagai bagian jalur JSON patch ("/" ditulis "~1").
+const _changeCauseJsonPath = 'kubernetes.io~1change-cause';
 const _hashLabel = 'pod-template-hash';
 
 // ------------------------------------------------------------------ bantuan
@@ -285,6 +288,8 @@ ReplicasCheck checkReplicas(String text, int current) {
 
 /// Nama HPA di [hpas] yang `scaleTargetRef`-nya menunjuk [t] bernama
 /// [name] (kind + nama; [hpas] dari namespace yang sama).
+/// Grup API juga dibandingkan bila `apiVersion`-nya tertulis, jadi kind
+/// sama dari grup lain (mis. CRD bernama Deployment) tidak ikut.
 List<String> hpasTargeting(
   KubeResourceType t,
   String name,
@@ -292,15 +297,28 @@ List<String> hpasTargeting(
 ) => [
   for (final h in hpas)
     if (_map(_map(h['spec'])['scaleTargetRef']) case final ref
-        when ref['kind'] == t.kind && ref['name'] == name)
+        when ref['kind'] == t.kind &&
+            ref['name'] == name &&
+            _sameGroup(ref['apiVersion'], t.group))
       _name(h),
 ];
 
-/// Peringatan bahwa HPA akan mengubah jumlah replika lagi.
-String hpaWarning(List<String> names) =>
-    '${names.length == 1 ? 'HPA ${names.first} mengatur' : 'HPA ${names.join(', ')} mengatur'} '
-    'jumlah replika workload ini dan akan mengubahnya lagi sesuai batas '
-    'min/max dan bebannya.';
+bool _sameGroup(Object? apiVersion, String group) {
+  if (apiVersion is! String || apiVersion.isEmpty) return true;
+  final i = apiVersion.indexOf('/');
+  return (i < 0 ? '' : apiVersion.substring(0, i)) == group;
+}
+
+/// Peringatan HPA untuk scale ke [replicas]. HPA tidak bekerja selama
+/// replikanya 0, jadi ke 0 artinya workload tetap mati.
+String hpaWarning(List<String> names, {int? replicas}) {
+  final who = 'HPA ${names.join(', ')}';
+  return replicas == 0
+      ? '$who berhenti bekerja selama replika 0; workload tetap mati sampai '
+            'di-scale manual lagi.'
+      : '$who mengatur jumlah replika workload ini dan akan mengubahnya lagi '
+            'sesuai batas min/max dan bebannya.';
+}
 
 /// Scale [obj] ke [replicas] lewat subresource `scale`, dengan
 /// resourceVersion objek yang dilihat. Ke 0 = destruktif. [hpaNote]:
@@ -443,6 +461,15 @@ Map<String, dynamic> templateOf(Map<String, dynamic> replicaSet) {
   return t;
 }
 
+/// Alasan [deployment] tidak bisa di-rollback sama sekali; null = bisa.
+/// Deployment yang di-pause tidak menjalankan rollout, jadi templatenya
+/// berganti diam-diam sampai di-resume (kubectl juga menolaknya).
+String? rollbackDeploymentRefusal(Map<String, dynamic> deployment) =>
+    _map(deployment['spec'])['paused'] == true
+    ? 'Deployment ${_name(deployment)} sedang di-pause, jadi rollback tidak '
+          'dijalankan (kubectl juga menolaknya). Resume dulu, lalu rollback.'
+    : null;
+
 /// Alasan [r] tidak bisa dijadikan tujuan rollback; null = bisa.
 String? rollbackRefusal(Revision r) {
   if (r.current) return 'Revisi ${r.number} sedang aktif.';
@@ -492,7 +519,11 @@ KubeActionSpec rollbackSpec(
     diff: rollbackDiff(deployment, to),
     logNote: 'ke revisi ${to.number} (${to.replicaSet})',
     build: () {
+      if (rollbackDeploymentRefusal(deployment) case final why?) {
+        throw ArgumentError(why);
+      }
       if (rollbackRefusal(to) case final why?) throw ArgumentError(why);
+      final annotations = _map(deployment['metadata'])['annotations'];
       return MutationRequest.patch(
         type!,
         namespace: ns,
@@ -505,6 +536,20 @@ KubeActionSpec rollbackSpec(
             'value': _rv(deployment),
           },
           {'op': 'replace', 'path': '/spec/template', 'value': to.template},
+          // Seperti kubectl rollout undo: catatan perubahan revisi itu ikut,
+          // jadi riwayat rollout menyebut asal templatenya.
+          if (to.changeCause case final c?)
+            annotations is Map
+                ? {
+                    'op': 'add',
+                    'path': '/metadata/annotations/$_changeCauseJsonPath',
+                    'value': c,
+                  }
+                : {
+                    'op': 'add',
+                    'path': '/metadata/annotations',
+                    'value': {_changeCause: c},
+                  },
         ],
       );
     },
@@ -533,7 +578,13 @@ KubeActionSpec rollbackProbeSpec(
       namespace: ns,
       name: name,
       patch: PatchKind.json,
-      body: const <Object>[],
+      body: () {
+        // Tombolnya nonaktif dengan alasan ini.
+        if (rollbackDeploymentRefusal(deployment) case final why?) {
+          throw ArgumentError(why);
+        }
+        return const <Object>[];
+      }(),
       // Tidak pernah dikirim: hanya untuk tingkat dan RBAC.
       unconditional: true,
     ),

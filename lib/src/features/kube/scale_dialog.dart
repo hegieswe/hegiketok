@@ -84,6 +84,9 @@ class _ScaleDialogState extends State<ScaleDialog> {
   final _focus = FocusNode(debugLabel: 'scale-input');
   _Hpa _hpa = const _HpaLoading();
   String? _conflict;
+
+  /// Hasil scale sebelumnya tidak pasti: periksa dulu, bukan mengulang.
+  String? _uncertain;
   String? _problem;
   bool _running = false;
   bool _disposed = false;
@@ -149,20 +152,34 @@ class _ScaleDialogState extends State<ScaleDialog> {
     try {
       final found = <String>[];
       var scanned = 0;
+      var truncated = false;
       await for (final page in client.listPages(hpaType, namespace: ns)) {
         if (_disposed) return;
         found.addAll(hpasTargeting(widget.type, _name, page.items));
         scanned += page.items.length;
-        if (scanned >= _hpaScanLimit) break;
+        if (scanned >= _hpaScanLimit && !page.last) {
+          truncated = true;
+          break;
+        }
+      }
+      if (truncated && found.isEmpty) {
+        _setHpa(
+          _HpaUnknown(
+            'HPA di namespace $ns terlalu banyak untuk diperiksa semua (lebih '
+            'dari $_hpaScanLimit). Bila ada HPA yang mengatur workload ini, ia '
+            'akan mengubah jumlah replikanya lagi.',
+          ),
+        );
+        return;
       }
       _setHpa(_HpaNames(found));
     } catch (e) {
       final f = e is KubeFailure ? e : describeKubeError(e);
       _setHpa(
         _HpaUnknown(
-          'Tidak bisa memeriksa HPA di namespace $ns: ${f.message} Bila ada '
-          'HPA yang mengatur workload ini, ia akan mengubah jumlah replikanya '
-          'lagi.',
+          'Tidak bisa memeriksa HPA di namespace $ns: ${_sentence(f.message)} '
+          'Bila ada HPA yang mengatur workload ini, ia akan mengubah jumlah '
+          'replikanya lagi.',
         ),
       );
     }
@@ -173,8 +190,17 @@ class _ScaleDialogState extends State<ScaleDialog> {
     setState(() => _hpa = h);
   }
 
-  String? get _hpaNote => switch (_hpa) {
-    _HpaNames(:final names) when names.isNotEmpty => hpaWarning(names),
+  /// [text] berakhir dengan tanda baca kalimat.
+  static String _sentence(String text) {
+    final t = text.trim();
+    return t.endsWith('.') || t.endsWith('!') || t.endsWith('?') ? t : '$t.';
+  }
+
+  String? _hpaNote(int replicas) => switch (_hpa) {
+    _HpaNames(:final names) when names.isNotEmpty => hpaWarning(
+      names,
+      replicas: replicas,
+    ),
     _HpaUnknown(:final reason) => reason,
     _ => null,
   };
@@ -192,12 +218,14 @@ class _ScaleDialogState extends State<ScaleDialog> {
     if (_running || widget.runner.busy) return;
     final check = checkReplicas(_text.text, _current());
     if (check is! ReplicasOk) return;
+    if (_hpa is _HpaLoading) return;
+    // Konflik dijelaskan pita dialog ini sesudah dibaca ulang.
     final spec = scaleSpec(
       widget.type,
       _obj,
       check.value,
-      hpaNote: _hpaNote,
-    );
+      hpaNote: _hpaNote(check.value),
+    ).shownBy((r) => r is ActionFailed && staleObject(r.failure));
     setState(() {
       _running = true;
       _problem = null;
@@ -222,6 +250,7 @@ class _ScaleDialogState extends State<ScaleDialog> {
           current,
           'Hasil scale tidak bisa dipastikan. Jumlah di atas dibaca ulang '
           'dari server; periksa sebelum mencoba lagi.',
+          uncertain: true,
         );
       case ActionUncertain(gone: true):
         setState(() => _problem = 'Objeknya sudah tidak ada di server.');
@@ -243,7 +272,15 @@ class _ScaleDialogState extends State<ScaleDialog> {
         widget.type.path(namespace: _namespace, name: _name),
       );
       if (!mounted) return;
-      _use(latest, '$note Periksa jumlahnya, lalu scale lagi.');
+      final replaced = _uid(latest) != _uid(_obj);
+      _use(
+        latest,
+        replaced
+            ? '${widget.type.kind} $_name sudah diganti objek baru bernama '
+                  'sama sejak dialog dibuka, jadi belum di-scale. Jumlah di '
+                  'atas milik objek baru itu; periksa, lalu scale lagi.'
+            : '$note Periksa jumlahnya, lalu scale lagi.',
+      );
     } catch (e) {
       if (!mounted) return;
       final f = e is KubeFailure ? e : describeKubeError(e);
@@ -255,9 +292,17 @@ class _ScaleDialogState extends State<ScaleDialog> {
     }
   }
 
-  void _use(Map<String, dynamic> latest, String note) => setState(() {
+  static Object? _uid(Map<String, dynamic> o) =>
+      (o['metadata'] as Map?)?['uid'];
+
+  void _use(
+    Map<String, dynamic> latest,
+    String note, {
+    bool uncertain = false,
+  }) => setState(() {
     _obj = latest;
-    _conflict = note;
+    _conflict = uncertain ? null : note;
+    _uncertain = uncertain ? note : null;
     _problem = null;
   });
 
@@ -292,6 +337,14 @@ class _ScaleDialogState extends State<ScaleDialog> {
                 color: AppTheme.warning,
                 icon: Icons.sync_problem_rounded,
                 title: 'Objek berubah di server',
+                text: note,
+              ),
+            if (_uncertain case final note?)
+              WorkloadBand(
+                key: const Key('kube.scale.uncertain'),
+                color: AppTheme.warning,
+                icon: Icons.help_outline_rounded,
+                title: 'Hasilnya tidak pasti',
                 text: note,
               ),
             Flexible(
@@ -415,7 +468,8 @@ class _ScaleDialogState extends State<ScaleDialog> {
               submitKey: const Key('kube.scale.submit'),
               submitLabel: _conflict == null ? 'Scale…' : 'Scale lagi…',
               danger: zero,
-              onSubmit: busy || check is! ReplicasOk
+              // HPA yang belum selesai diperiksa: peringatannya belum ada.
+              onSubmit: busy || check is! ReplicasOk || _hpa is _HpaLoading
                   ? null
                   : () => unawaited(_submit()),
             ),
@@ -451,7 +505,13 @@ class _ScaleDialogState extends State<ScaleDialog> {
         key: const Key('kube.scale.hpa'),
         color: AppTheme.warning,
         icon: Icons.autorenew_rounded,
-        text: hpaWarning(names),
+        text: hpaWarning(
+          names,
+          replicas: switch (checkReplicas(_text.text, _current())) {
+            ReplicasOk(:final value) => value,
+            _ => null,
+          },
+        ),
       ),
     ],
     _HpaUnknown(:final reason) => [

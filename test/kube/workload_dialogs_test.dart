@@ -581,6 +581,36 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('selama HPA diperiksa, tombol Scale nonaktif', (tester) async {
+      await start(tester);
+      api.override(
+        '/apis/autoscaling/v2/namespaces/shop/horizontalpodautoscalers',
+        const <String, dynamic>{},
+        stall: true,
+      );
+      await open(tester);
+      await enter(tester, '5');
+      expect(find.text('Memeriksa HPA…'), findsOneWidget);
+      expect(submit(tester).onPressed, isNull);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('scale ke 0 dengan HPA: HPA berhenti, workload tetap mati',
+        (tester) async {
+      await start(tester, seed: (a) => a.addObjects(_hpas, [_hpa('api')]));
+      await open(tester);
+      await waitFor(tester, const Key('kube.scale.hpa'), 'peringatan HPA');
+      await enter(tester, '0');
+      expect(find.textContaining('berhenti bekerja selama replika 0'),
+          findsOneWidget);
+      expect(find.textContaining('akan mengubahnya lagi'), findsNothing);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
     testWidgets('tanpa HPA: tidak ada peringatan', (tester) async {
       await start(tester, seed: (a) => a.addObjects(_hpas, [_hpa('web')]));
       await open(tester);
@@ -604,6 +634,52 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('Deployment diganti objek baru bernama sama → pitanya '
+        'menyebut diganti, bukan berubah', (tester) async {
+      await start(tester);
+      await open(tester);
+      final old = api.object(_deployments, 'shop', 'api')!;
+      api.emit(_deployments, old, event: 'DELETED');
+      api.emit(
+        _deployments,
+        old
+          ..['metadata']['uid'] = 'uid-baru'
+          ..['spec']['replicas'] = 5,
+      );
+      await enter(tester, '3');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.scale.conflict'), 'konflik');
+      expect(find.textContaining('diganti objek baru bernama sama'),
+          findsOneWidget);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('hasil scale tidak pasti: pita "Hasilnya tidak pasti", bukan '
+        'konflik, dan tombolnya tidak mengajak mengulang', (tester) async {
+      await start(tester);
+      await open(tester);
+      await enter(tester, '3');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.dryRunOk'), 'dry-run');
+      api.dropNextMutationAfterBody = true;
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.result'), 'tidak pasti');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await waitFor(tester, const Key('kube.scale.uncertain'), 'tidak pasti');
+      expect(find.byKey(const Key('kube.scale.conflict')), findsNothing);
+      expect(find.textContaining('Hasilnya tidak pasti'), findsOneWidget);
+      expect(find.text('Scale lagi…'), findsNothing);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
     testWidgets('Deployment berubah sejak dialog dibuka → 409, jumlah '
         'sekarang dimuat ulang, scale bisa diulang', (tester) async {
       await start(tester);
@@ -616,10 +692,10 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.scale.submit')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
-      await waitFor(tester, const Key('kube.action.result'), 'ditolak');
-      expect(real(), isEmpty);
-      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      // Satu penjelasan saja: pita konflik, tanpa dialog hasil umum dulu.
       await waitFor(tester, const Key('kube.scale.conflict'), 'konflik');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(real(), isEmpty);
       expect(find.byKey(const Key('kube.scale.dialog')), findsOneWidget);
       expect(find.textContaining('sekarang 4'), findsWidgets);
       expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 4);
@@ -767,11 +843,10 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.rollback.submit')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
-      await waitFor(tester, const Key('kube.action.result'), 'ditolak');
+      await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
       expect(dry().single.uri.path, endsWith('/deployments/api'));
       expect(real(), isEmpty);
-      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
-      await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
       await waitFor(tester, const Key('kube.rollback.rev.4'), 'revisi baru');
       expect(
         find.descendant(
@@ -812,9 +887,8 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.rollback.submit')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
-      await waitFor(tester, const Key('kube.action.result'), 'ditolak');
-      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
       await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
       await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
       await tester.pumpAndSettle();
       await stop(tester);
@@ -848,6 +922,22 @@ void main() {
       // Pilihan tetap; bisa dicoba lagi.
       expect(find.byKey(const Key('kube.rollback.diff')), findsOneWidget);
       expect(real(), isEmpty);
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('Deployment di-pause: tidak bisa di-rollback, alasannya '
+        'tampil', (tester) async {
+      await start(tester);
+      final d = api.object(_deployments, 'shop', 'api')!
+        ..['spec']['paused'] = true;
+      api.emit(_deployments, d);
+      await open(tester);
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.1')));
+      await tester.pump();
+      expect(find.byKey(const Key('kube.rollback.paused')), findsOneWidget);
+      expect(submit(tester).onPressed, isNull);
       await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
       await tester.pumpAndSettle();
       await stop(tester);

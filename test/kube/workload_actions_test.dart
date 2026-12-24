@@ -377,6 +377,30 @@ void main() {
       expect(hpasTargeting(_deployments, 'api', hpas), ['api-hpa']);
       expect(hpasTargeting(_statefulSets, 'api', hpas), ['lain']);
       expect(hpasTargeting(_replicaSets, 'api', hpas), isEmpty);
+      // Kind sama dari grup lain (CRD) tidak ikut.
+      expect(
+        hpasTargeting(_deployments, 'api', [
+          {
+            'metadata': {'name': 'crd-hpa'},
+            'spec': {
+              'scaleTargetRef': {
+                'apiVersion': 'contoh.io/v1',
+                'kind': 'Deployment',
+                'name': 'api',
+              },
+            },
+          },
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('peringatan HPA: ke 0 berarti HPA berhenti, bukan mengubah lagi', () {
+      expect(hpaWarning(['a']), contains('akan mengubahnya lagi'));
+      expect(hpaWarning(['a'], replicas: 3), contains('akan mengubahnya lagi'));
+      final zero = hpaWarning(['a', 'b'], replicas: 0);
+      expect(zero, contains('HPA a, b berhenti bekerja selama replika 0'));
+      expect(zero, isNot(contains('mengubahnya lagi')));
     });
   });
 
@@ -470,6 +494,11 @@ void main() {
       expect(ops, [
         {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '77'},
         {'op': 'replace', 'path': '/spec/template', 'value': to.template},
+        {
+          'op': 'add',
+          'path': '/metadata/annotations/kubernetes.io~1change-cause',
+          'value': 'naik ke 1.25',
+        },
       ]);
       expect(s.title, 'Rollback Deployment api ke revisi 2');
       expect(s.summary, contains('api-222'));
@@ -492,6 +521,33 @@ void main() {
       expect(added.join('\n'), contains('nginx:1.25'));
       expect(removed.join('\n'), contains('nginx:1.27'));
       expect(added.join('\n'), isNot(contains('pod-template-hash')));
+    });
+
+    test('Deployment di-pause: rollback ditolak, juga tombolnya', () {
+      final dep = _workload()..['spec']['paused'] = true;
+      final to = revisionsOf(dep, replicaSets).firstWhere((r) => r.number == 1);
+      expect(rollbackDeploymentRefusal(dep), contains('di-pause'));
+      expect(() => rollbackSpec(dep, to).build(), throwsArgumentError);
+      expect(
+        () => rollbackProbeSpec(_deployments, dep).build(),
+        throwsArgumentError,
+      );
+      expect(rollbackDeploymentRefusal(_workload()), isNull);
+      rollbackProbeSpec(_deployments, _workload()).build();
+    });
+
+    test('catatan perubahan: tanpa anotasi di Deployment, blok anotasinya '
+        'dibuat; revisi tanpa catatan tidak menambah apa-apa', () {
+      final dep = _workload(revision: null)..['metadata'].remove('annotations');
+      final r2 = revisionsOf(dep, replicaSets).firstWhere((r) => r.number == 2);
+      expect(_ops(rollbackSpec(dep, r2)).last, {
+        'op': 'add',
+        'path': '/metadata/annotations',
+        'value': {'kubernetes.io/change-cause': 'naik ke 1.25'},
+      });
+      final r1 = revisionsOf(_workload(), replicaSets)
+          .firstWhere((r) => r.number == 1);
+      expect(_ops(rollbackSpec(_workload(), r1)), hasLength(2));
     });
 
     test('revisi aktif tidak bisa dijadikan tujuan rollback', () {

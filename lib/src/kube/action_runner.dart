@@ -43,6 +43,7 @@ class KubeActionSpec {
     this.confirmName,
     this.confirmKind,
     this.verify,
+    this.selfShown,
   });
 
   /// [KubeAction.mutate] atau [KubeAction.destructive] (hapus, drain, scale
@@ -101,6 +102,34 @@ class KubeActionSpec {
   /// permintaan tanpa prasyarat di server (membuat Job dari CronJob): objek
   /// asalnya dibaca ulang dan dibandingkan dengan yang dilihat pengguna.
   final Future<String?> Function(KubeClient client)? verify;
+
+  /// Hasil yang ditampilkan pemanggilnya sendiri (mis. konflik yang dialog
+  /// edit jelaskan di pitanya, atau hapus yang memberi tahu sesudah membaca
+  /// ulang): [ActionRunner.run] tidak menampilkannya lagi.
+  final bool Function(ActionResult result)? selfShown;
+
+  /// Salinan dengan [selfShown] diganti [shown].
+  KubeActionSpec shownBy(bool Function(ActionResult result) shown) =>
+      KubeActionSpec(
+        action: action,
+        verb: verb,
+        type: type,
+        namespace: namespace,
+        name: name,
+        title: title,
+        summary: summary,
+        details: details,
+        build: build,
+        rbacVerb: rbacVerb,
+        rbacSubresource: rbacSubresource,
+        diff: diff,
+        logNote: logNote,
+        redact: redact,
+        confirmName: confirmName,
+        confirmKind: confirmKind,
+        verify: verify,
+        selfShown: shown,
+      );
 
   /// Nama yang diketik di Produksi.
   String get typedName => confirmName ?? name;
@@ -294,7 +323,8 @@ class ActionRunner extends ChangeNotifier {
   /// Jalankan [spec]. Klik kedua selagi aksi lain berjalan langsung
   /// [ActionCancelled], tanpa bertanya dan tanpa mengirim apa-apa (tombolnya
   /// sudah menunjukkan aksi yang berjalan). Semua hasil selain
-  /// [ActionCancelled] sudah ditampilkan lewat [ActionUi.show].
+  /// [ActionCancelled] sudah ditampilkan lewat [ActionUi.show], kecuali yang
+  /// [KubeActionSpec.selfShown] (pemanggil yang menampilkannya).
   Future<ActionResult> run(BuildContext c, KubeActionSpec spec) async {
     if (_running != null) return const ActionCancelled();
     _running = spec.title;
@@ -302,7 +332,9 @@ class ActionRunner extends ChangeNotifier {
     try {
       final result = await _run(c, spec);
       // Tab yang sudah ditutup tidak menampilkan apa-apa lagi.
-      if (result is! ActionCancelled && c.mounted) {
+      if (result is! ActionCancelled &&
+          !(spec.selfShown?.call(result) ?? false) &&
+          c.mounted) {
         await _ui.show(
           c,
           spec,
