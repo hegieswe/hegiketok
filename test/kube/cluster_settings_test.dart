@@ -243,6 +243,129 @@ void main() {
       expect(raw, isNot(contains('token')));
     });
 
+    group('recordFirstSeen', () {
+      String? raw(SharedPreferences p, KubeContext c) =>
+          p.getString('kube.cluster.${Uri.encodeComponent(c.key)}');
+
+      test('tanpa pengaturan: server tercatat, tingkat bawaan tetap', () async {
+        final r = await repo();
+        await r.recordFirstSeen(old);
+        final s = r.forContext(old);
+        expect(s.server, kubeServerIdentity(old.cluster.server));
+        expect(s.protection, ProtectionLevel.careful);
+        expect(s.protectionConfirmed, isTrue);
+        expect(s.serverChanged, isFalse);
+        expect(s.sshHostId, isNull);
+        expect(s.apiServerViaBastion, isNull);
+      });
+
+      test('lalu konteks menunjuk server lain → serverChanged, saran '
+          'ditinjau ulang, tingkat tidak turun', () async {
+        for (final (next, want) in [
+          (toProd, ProtectionLevel.production),
+          (toDev, ProtectionLevel.careful),
+        ]) {
+          final r = await repo();
+          await r.recordFirstSeen(old);
+          final s = r.forContext(next);
+          expect(s.serverChanged, isTrue, reason: '${next.cluster.server}');
+          expect(s.protectionConfirmed, isFalse);
+          expect(s.protection, want);
+        }
+      });
+
+      test('nama mirip produksi: saran Produksi tetap belum ditinjau', () async {
+        final r = await repo();
+        await r.recordFirstSeen(toProd);
+        final s = r.forContext(toProd);
+        expect(s.protection, ProtectionLevel.production);
+        expect(s.protectionConfirmed, isFalse);
+        expect(s.serverChanged, isFalse);
+        expect(s.server, kubeServerIdentity(toProd.cluster.server));
+        // Pindah ke server dev tidak menurunkan tingkatnya.
+        final moved = r.forContext(toDev);
+        expect(moved.serverChanged, isTrue);
+        expect(moved.protection, ProtectionLevel.production);
+      });
+
+      test('pengaturan yang sudah mencatat server tidak disentuh, juga saat '
+          'servernya sudah berganti', () async {
+        for (final level in ProtectionLevel.values) {
+          final r = await saved(level);
+          final p = await SharedPreferences.getInstance();
+          final before = raw(p, old);
+          await r.recordFirstSeen(toDev);
+          await r.recordFirstSeen(old);
+          expect(raw(p, old), before);
+          expect(r.forContext(toDev).serverChanged, isTrue);
+          expect(r.forContext(toDev).protection, level);
+        }
+      });
+
+      test('entri lama tanpa server: server ditambahkan, sisanya tetap',
+          () async {
+        final r = await repo({
+          'kube.cluster.${Uri.encodeComponent(old.key)}':
+              '{"protection":"readOnly","sshHostId":"h1",'
+                  '"apiServerViaBastion":"10.0.0.5:6443",'
+                  '"protectionConfirmed":true}',
+        });
+        await r.recordFirstSeen(old);
+        final s = r.forContext(old);
+        expect(s.server, kubeServerIdentity(old.cluster.server));
+        expect(s.protection, ProtectionLevel.readOnly);
+        expect(s.sshHostId, 'h1');
+        expect(s.apiServerViaBastion, '10.0.0.5:6443');
+        expect(s.protectionConfirmed, isTrue);
+        expect(r.forContext(toProd).serverChanged, isTrue);
+      });
+
+      test('isi rusak atau tingkat tak dikenal: dibiarkan', () async {
+        for (final bad in [
+          '{nope',
+          '[1]',
+          '{"protection":"zzz"}',
+          '"x"',
+        ]) {
+          final r = await repo({
+            'kube.cluster.${Uri.encodeComponent(old.key)}': bad,
+          });
+          await r.recordFirstSeen(old);
+          final p = await SharedPreferences.getInstance();
+          expect(raw(p, old), bad);
+        }
+      });
+
+      test('tidak pernah menurunkan tingkat yang berlaku', () async {
+        for (final ctx in [old, toProd, toDev]) {
+          for (final stored in [null, ...ProtectionLevel.values]) {
+            final r = stored == null ? await repo() : await saved(stored);
+            final before = r.forContext(ctx);
+            await r.recordFirstSeen(ctx);
+            final after = r.forContext(ctx);
+            expect(
+              protectionStrictness(after.protection),
+              greaterThanOrEqualTo(protectionStrictness(before.protection)),
+              reason: '$stored → ${ctx.cluster.server}',
+            );
+            if (!before.protectionConfirmed) {
+              expect(after.protectionConfirmed, isFalse);
+            }
+          }
+        }
+      });
+
+      test('tidak userinfo, token, atau query yang tersimpan', () async {
+        final r = await repo();
+        final a = at('https://user:rahasia@api.example:6443/x?token=t');
+        await r.recordFirstSeen(a);
+        final p = await SharedPreferences.getInstance();
+        final text = raw(p, a)!;
+        expect(text, isNot(contains('rahasia')));
+        expect(text, isNot(contains('token')));
+      });
+    });
+
     test('entri lama tanpa server: perilaku tetap', () async {
       final r = await repo({
         'kube.cluster.${Uri.encodeComponent(toProd.key)}':

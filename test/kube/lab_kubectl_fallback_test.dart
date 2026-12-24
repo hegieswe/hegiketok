@@ -262,7 +262,7 @@ Future<void> main() async {
   );
 
   Future<AccessGrant> grantFor(KubeAction a, String target) async =>
-      (await access.request(a, target: target, confirm: (_) async => true))!;
+      (await access.request(a, target: target, confirm: (_) async => const Clicked()))!;
 
   Future<ExecSession> shell() async {
     final uid = ((await readPod())['metadata'] as Map)['uid'] as String;
@@ -488,7 +488,7 @@ Future<void> main() async {
     Future<AccessLease> lease(KubeAction a) async => (await gate.request(
       a,
       target: 'x',
-      confirm: (_) async => true,
+      confirm: (_) async => const Clicked(),
     ))!.lease(a);
     final via = fallbackFor(s);
     final k = via.exec(

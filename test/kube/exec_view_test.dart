@@ -786,11 +786,11 @@ void main() {
       ),
     );
     final c = tester.element(find.byKey(const Key('x')));
-    Future<bool> ask(AccessDecision d) =>
+    Future<Confirmation?> ask(AccessDecision d) =>
         confirmAccess(c, d, cluster: 'lab', target: 'Pod: a');
-    expect(await ask(const Allowed()), isTrue);
-    expect(await ask(const Denied(reason: 'x')), isFalse);
-    expect(await ask(const NeedsTypedName(expected: 'a')), isFalse);
+    expect(await ask(const Allowed()), isA<Clicked>());
+    expect(await ask(const Denied(reason: 'x')), isNull);
+    expect(await ask(const NeedsTypedName(expected: 'a')), isNull);
     expect(dialog, findsNothing);
   });
 
@@ -971,7 +971,7 @@ void main() {
     final grant = await access.request(
       KubeAction.shell,
       target: execTarget('default', 'web-1-a', 'app'),
-      confirm: (_) async => false,
+      confirm: (_) async => null,
     );
     final i = ShellDockItem(
       client: s.client!,

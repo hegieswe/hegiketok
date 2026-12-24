@@ -120,6 +120,7 @@ class ClusterTab implements WorkspaceTab {
 
   ProviderContainer? _container;
   final _subscriptions = <ProviderSubscription<Object?>>[];
+  bool _firstSeen = false;
 
   /// Didengarkan lewat container, bukan `ref` widget: perubahan harus
   /// mengunci shell yang terbuka walau tab ini sedang tidak tampil.
@@ -127,6 +128,18 @@ class ClusterTab implements WorkspaceTab {
     if (identical(container, _container)) return;
     _unbind();
     _container = container;
+    if (!_firstSeen) {
+      _firstSeen = true;
+      // Server dicatat sebelum ada aksi pengubah, supaya konteks yang nanti
+      // menunjuk server lain dikenali. Gagal menyimpan tidak menghalangi
+      // membuka cluster: tingkatnya tetap yang berlaku sekarang.
+      unawaited(
+        container
+            .read(clusterSettingsRepositoryProvider)
+            .recordFirstSeen(session.context)
+            .catchError((Object _) {}),
+      );
+    }
     _subscriptions.addAll([
       container.listen(clusterSettingsProvider, (_, _) => access.refresh()),
       container.listen(globalReadOnlyProvider, (_, _) => access.refresh()),

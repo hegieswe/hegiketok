@@ -17,6 +17,7 @@ void main() {
 
   String kind(AccessDecision d) => switch (d) {
         Allowed() => 'allowed',
+        NeedsClick(strict: true) => 'strict',
         NeedsClick() => 'click',
         NeedsTypedName() => 'typed',
         Denied() => 'denied',
@@ -35,7 +36,7 @@ void main() {
       (ca, KubeAction.shell, 'allowed'),
       (ca, KubeAction.kubectlTerminal, 'allowed'),
       (ca, KubeAction.mutate, 'click'),
-      (ca, KubeAction.destructive, 'click'),
+      (ca, KubeAction.destructive, 'strict'),
       (pr, KubeAction.viewLogs, 'allowed'),
       (pr, KubeAction.portForward, 'click'),
       (pr, KubeAction.shell, 'click'),
@@ -64,7 +65,7 @@ void main() {
           final g = decideAccess(level, action,
               globalReadOnly: true, targetName: 'web');
           expect(kind(g), want);
-          const order = ['allowed', 'click', 'typed', 'denied'];
+          const order = ['allowed', 'click', 'strict', 'typed', 'denied'];
           final off = decideAccess(level, action,
               globalReadOnly: false, targetName: 'web');
           expect(order.indexOf(kind(g)),
@@ -90,6 +91,39 @@ void main() {
         as NeedsClick;
     expect(d.message, isNot(m.message));
     expect(d.message, isNotEmpty);
+  });
+
+  test('konfirmasi tegas hanya untuk aksi destruktif di Hati-hati', () {
+    for (final level in ProtectionLevel.values) {
+      for (final global in [false, true]) {
+        for (final action in KubeAction.values) {
+          final d = decideAccess(level, action,
+              globalReadOnly: global, targetName: 'web');
+          final strict = d is NeedsClick && d.strict;
+          expect(strict,
+              level == ca && !global && action == KubeAction.destructive,
+              reason: '$level / $action / global $global');
+        }
+      }
+    }
+  });
+
+  test('aksi pengubah di Hati-hati: konfirmasi biasa, bukan tegas', () {
+    final m = decideAccess(ca, KubeAction.mutate, globalReadOnly: false)
+        as NeedsClick;
+    expect(m.strict, isFalse);
+    expect(const NeedsClick(message: 'x').strict, isFalse);
+  });
+
+  test('mode global: aksi pengubah dan destruktif ditolak di semua tingkat, '
+      'dengan alasan mode global', () {
+    for (final level in ProtectionLevel.values) {
+      for (final a in [KubeAction.mutate, KubeAction.destructive]) {
+        final d = decideAccess(level, a,
+            globalReadOnly: true, targetName: 'web') as Denied;
+        expect(d.reason, startsWith('Mode hanya-baca global aktif'));
+      }
+    }
   });
 
   test('Produksi: nama diminta sama dengan targetName', () {

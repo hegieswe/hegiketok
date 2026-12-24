@@ -189,16 +189,17 @@ class ShellLauncher extends ChangeNotifier {
       confirm: (d) async {
         confirmed =
             context.mounted &&
-            await confirmAccess(
-              context,
-              d,
-              cluster: session.context.name,
-              target: 'Namespace: $ns\nPod: $name\nContainer: $container',
-            );
+            (await confirmAccess(
+                  context,
+                  d,
+                  cluster: session.context.name,
+                  target: 'Namespace: $ns\nPod: $name\nContainer: $container',
+                )) !=
+                null;
         cancelled = !confirmed;
-        if (cancelled || !current()) return false;
+        if (cancelled || !current()) return null;
         _mustRun(await _read(pod), container);
-        return true;
+        return const Clicked();
       },
     );
     if (cancelled || !current()) return;

@@ -34,7 +34,7 @@ import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
 import 'package:nexus_term/src/kube/port_forwarder.dart';
-import 'package:nexus_term/src/kube/protection.dart' show KubeAction;
+import 'package:nexus_term/src/kube/protection.dart' show Clicked, KubeAction;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
@@ -1387,7 +1387,7 @@ void main() {
         'metadata': {'name': name, 'namespace': 'default'},
       }, ForwardPort(port));
       final grant = await tab.access.request(KubeAction.portForward,
-          target: t.grantTarget, confirm: (_) async => true);
+          target: t.grantTarget, confirm: (_) async => const Clicked());
       f = await tab.forwards.open(t, grant: grant!);
     });
     return f;

@@ -91,7 +91,7 @@ class LogLauncher extends ChangeNotifier {
             KubeAction.viewLogs,
             target: '${meta['namespace']}/${meta['name']}',
             // Log tidak pernah butuh konfirmasi (spec 7.2).
-            confirm: (_) async => false,
+            confirm: (_) async => null,
           )
         : null;
     if (_disposed) return;

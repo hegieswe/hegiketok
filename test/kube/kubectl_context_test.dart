@@ -230,7 +230,7 @@ users:
   ]) async => (await access(s).request(
     a,
     target: target ?? s.context.name,
-    confirm: (_) async => true,
+    confirm: (_) async => const Clicked(),
   ))!;
 
   Future<KubectlContext> create(

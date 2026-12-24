@@ -10,6 +10,7 @@ import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
+import 'package:nexus_term/src/kube/kube_client.dart' show KubeResourceType;
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
@@ -57,7 +58,7 @@ void main() {
         target: 'default/api-0',
         confirm: (d) async {
           asked.add(d);
-          return answer;
+          return answer ? const Clicked() : null;
         },
       );
   Future<AccessGrant> grant([KubeAction a = KubeAction.shell]) async =>
@@ -173,13 +174,14 @@ void main() {
       }
     });
 
-    test('ketik nama: tidak pernah memberi izin, tidak bertanya', () async {
+    test('ketik nama: klik saja tidak memberi izin', () async {
       level = ProtectionLevel.production;
       for (final a in [KubeAction.mutate, KubeAction.destructive]) {
         expect(access.check(a, target: 'api'), isA<NeedsTypedName>());
         expect(await ask(a), isNull);
       }
-      expect(asked, isEmpty);
+      expect(asked, hasLength(2));
+      expect(asked, everyElement(isA<NeedsTypedName>()));
     });
   });
 
@@ -190,7 +192,7 @@ void main() {
           target: 't',
           confirm: (_) async {
             change();
-            return true;
+            return const Clicked();
           },
         );
 
@@ -246,7 +248,11 @@ void main() {
 
   test('dua permintaan bersamaan: jawabannya tidak tertukar', () async {
     level = ProtectionLevel.production;
-    final answers = [Completer<bool>(), Completer<bool>(), Completer<bool>()];
+    final answers = [
+      Completer<Confirmation?>(),
+      Completer<Confirmation?>(),
+      Completer<Confirmation?>(),
+    ];
     final targets = ['a', 'b', 'c'];
     final results = [
       for (var i = 0; i < 3; i++)
@@ -256,14 +262,14 @@ void main() {
           confirm: (_) => answers[i].future,
         ),
     ];
-    answers[1].complete(false);
+    answers[1].complete(null);
     expect(await results[1], isNull);
-    answers[0].complete(true);
+    answers[0].complete(const Clicked());
     final a = (await results[0])!;
     expect(a.target, 'a');
     a.consume(KubeAction.shell);
     global = true;
-    answers[2].complete(true);
+    answers[2].complete(const Clicked());
     expect(await results[2], isNull);
   });
 
@@ -442,6 +448,338 @@ void main() {
     expect(seen, hasLength(4));
   });
 
+  group('aksi pengubah', () {
+    const pods = KubeResourceType(
+      group: '',
+      version: 'v1',
+      kind: 'Pod',
+      plural: 'pods',
+      namespaced: true,
+    );
+    const deployments = KubeResourceType(
+      group: 'apps',
+      version: 'v1',
+      kind: 'Deployment',
+      plural: 'deployments',
+      namespaced: true,
+    );
+    const nodes = KubeResourceType(
+      group: '',
+      version: 'v1',
+      kind: 'Node',
+      plural: 'nodes',
+      namespaced: false,
+    );
+    final api0 = mutationTarget('delete', pods, namespace: 'shop', name: 'api-0');
+    final api1 = mutationTarget('delete', pods, namespace: 'shop', name: 'api-1');
+
+    Future<AccessGrant?> answer(
+      KubeAction a,
+      String target,
+      Confirmation? reply, {
+      String? typedName,
+      void Function()? during,
+    }) => access.request(
+      a,
+      target: target,
+      typedName: typedName,
+      confirm: (d) async {
+        asked.add(d);
+        during?.call();
+        return reply;
+      },
+    );
+
+    group('mutationTarget', () {
+      test('format tetap: verb, grup/versi/resource/subresource, '
+          'namespace/nama', () {
+        expect(api0, 'delete /v1/pods/ shop/api-0');
+        expect(
+          mutationTarget(
+            'patch',
+            deployments,
+            namespace: 'shop',
+            name: 'api',
+            subresource: 'scale',
+          ),
+          'patch apps/v1/deployments/scale shop/api',
+        );
+        expect(
+          mutationTarget('patch', nodes, name: 'k3d-hegilab-agent-1'),
+          'patch /v1/nodes/ /k3d-hegilab-agent-1',
+        );
+      });
+
+      test('setiap bagian membedakan target', () {
+        final all = {
+          api0,
+          api1,
+          mutationTarget('patch', pods, namespace: 'shop', name: 'api-0'),
+          mutationTarget('delete', pods, namespace: 'shop2', name: 'api-0'),
+          mutationTarget('delete', deployments, namespace: 'shop', name: 'api-0'),
+          mutationTarget(
+            'delete',
+            const KubeResourceType(
+              group: 'apps',
+              version: 'v1beta1',
+              kind: 'Deployment',
+              plural: 'deployments',
+              namespaced: true,
+            ),
+            namespace: 'shop',
+            name: 'api-0',
+          ),
+          mutationTarget(
+            'delete',
+            pods,
+            namespace: 'shop',
+            name: 'api-0',
+            subresource: 'eviction',
+          ),
+          // Garis miring dan spasi di nama tidak bisa menggeser bagian lain.
+          mutationTarget('delete', pods, namespace: 'shop', name: 'a/b c'),
+          mutationTarget('delete', pods, namespace: 'shop/a', name: 'b c'),
+        };
+        expect(all, hasLength(9));
+        expect(
+          mutationTarget('delete', pods, namespace: 'shop', name: 'a/b c'),
+          'delete /v1/pods/ shop/a%2Fb%20c',
+        );
+      });
+
+      test('masukan yang tidak sah ditolak', () {
+        for (final make in <void Function()>[
+          () => mutationTarget('delete', pods, name: 'api-0'),
+          () => mutationTarget('delete', pods, namespace: '', name: 'api-0'),
+          () => mutationTarget('patch', nodes, namespace: 'shop', name: 'n'),
+          () => mutationTarget('delete', pods, namespace: 'shop', name: ''),
+          () => mutationTarget('delete', pods, namespace: 'shop', name: '..'),
+          () => mutationTarget('', pods, namespace: 'shop', name: 'api-0'),
+          () => mutationTarget('DELETE', pods, namespace: 'shop', name: 'a'),
+          () => mutationTarget('del ete', pods, namespace: 'shop', name: 'a'),
+          () => mutationTarget(
+            'patch',
+            pods,
+            namespace: 'shop',
+            name: 'api-0',
+            subresource: '',
+          ),
+        ]) {
+          expect(make, throwsArgumentError);
+        }
+      });
+
+      test('Produksi: yang diketik hanya nama objeknya', () {
+        level = ProtectionLevel.production;
+        final d = access.check(
+          KubeAction.mutate,
+          target: mutationTarget('delete', pods, namespace: 'shop', name: 'a/b c'),
+        );
+        expect((d as NeedsTypedName).expected, 'a/b c');
+        expect(
+          (access.check(KubeAction.destructive, target: api0) as NeedsTypedName)
+              .expected,
+          'api-0',
+        );
+      });
+    });
+
+    group('Produksi: ketik nama', () {
+      setUp(() => level = ProtectionLevel.production);
+
+      for (final a in [KubeAction.mutate, KubeAction.destructive]) {
+        test('${a.name}: nama yang tepat → izin yang mencatatnya', () async {
+          final g = (await answer(a, api0, const TypedName('api-0')))!;
+          expect(asked.single, isA<NeedsTypedName>());
+          expect((asked.single as NeedsTypedName).expected, 'api-0');
+          expect(g.action, a);
+          expect(g.target, api0);
+          expect(g.typedName, 'api-0');
+          g
+            ..consume(a)
+            ..recheck();
+        });
+      }
+
+      test('target polos (bukan mutationTarget): seluruh target diketik',
+          () async {
+        final g = (await answer(
+          KubeAction.mutate,
+          'api-0',
+          const TypedName('api-0'),
+        ))!;
+        expect(g.typedName, 'api-0');
+        g.consume(KubeAction.mutate);
+      });
+
+      for (final wrong in [
+        'api-1',
+        'api-0 ',
+        ' api-0',
+        'API-0',
+        'Api-0',
+        'api-0\n',
+        '',
+        'delete /v1/pods/ shop/api-0',
+      ]) {
+        test('teks ${wrong.codeUnits} tidak cocok → null', () async {
+          expect(
+            await answer(KubeAction.destructive, api0, TypedName(wrong)),
+            isNull,
+          );
+        });
+      }
+
+      test('klik saja atau batal → null', () async {
+        expect(await answer(KubeAction.mutate, api0, const Clicked()), isNull);
+        expect(await answer(KubeAction.mutate, api0, null), isNull);
+      });
+
+      test('nama untuk api-0 tidak berlaku untuk api-1', () async {
+        expect(
+          await answer(KubeAction.destructive, api1, const TypedName('api-0')),
+          isNull,
+        );
+      });
+
+      test('typedName pemanggil berbeda dengan nama target → null tanpa '
+          'bertanya', () async {
+        expect(
+          await answer(
+            KubeAction.destructive,
+            api1,
+            const TypedName('api-0'),
+            typedName: 'api-0',
+          ),
+          isNull,
+        );
+        expect(asked, isEmpty);
+        final g = await answer(
+          KubeAction.destructive,
+          api0,
+          const TypedName('api-0'),
+          typedName: 'api-0',
+        );
+        expect(g?.typedName, 'api-0');
+      });
+
+      test('mode global menyala setelah izin keluar → consume dan recheck '
+          'melempar', () async {
+        final g = (await answer(KubeAction.mutate, api0, const TypedName('api-0')))!;
+        final used = (await answer(
+          KubeAction.mutate,
+          api0,
+          const TypedName('api-0'),
+        ))!..consume(KubeAction.mutate);
+        global = true;
+        expect(() => g.consume(KubeAction.mutate), _denied);
+        expect(used.recheck, _denied);
+      });
+
+      test('server berganti selagi dialog → null', () async {
+        expect(
+          await answer(
+            KubeAction.destructive,
+            api0,
+            const TypedName('api-0'),
+            during: () => server = 'https://b.example:6443',
+          ),
+          isNull,
+        );
+      });
+
+      test('mode global menyala selagi dialog → null', () async {
+        expect(
+          await answer(
+            KubeAction.destructive,
+            api0,
+            const TypedName('api-0'),
+            during: () => global = true,
+          ),
+          isNull,
+        );
+      });
+
+      test('tingkat turun ke Hati-hati selagi dialog: nama yang diketik '
+          'tetap persetujuan', () async {
+        final g = await answer(
+          KubeAction.destructive,
+          api0,
+          const TypedName('api-0'),
+          during: () => level = ProtectionLevel.careful,
+        );
+        expect(g?.typedName, 'api-0');
+        g!.consume(KubeAction.destructive);
+      });
+
+      test('sewa dari izin ketik nama tetap berlaku di Produksi', () async {
+        final l = (await answer(
+          KubeAction.mutate,
+          api0,
+          const TypedName('api-0'),
+        ))!.lease(KubeAction.mutate);
+        final g = l.issue();
+        expect(g.typedName, 'api-0');
+        g.consume(KubeAction.mutate);
+      });
+    });
+
+    group('Hati-hati', () {
+      test('destruktif: konfirmasi tegas; pengubah: konfirmasi biasa',
+          () async {
+        final d = (await answer(KubeAction.destructive, api0, const Clicked()))!;
+        expect((asked.single as NeedsClick).strict, isTrue);
+        expect(d.typedName, isNull);
+        d.consume(KubeAction.destructive);
+        asked.clear();
+        (await answer(KubeAction.mutate, api0, const Clicked()))!
+            .consume(KubeAction.mutate);
+        expect((asked.single as NeedsClick).strict, isFalse);
+        expect(await answer(KubeAction.mutate, api0, null), isNull);
+      });
+
+      test('izin tanpa nama diketik ditolak setelah tingkat naik ke '
+          'Produksi', () async {
+        for (final a in [KubeAction.mutate, KubeAction.destructive]) {
+          level = ProtectionLevel.careful;
+          final unused = (await answer(a, api0, const Clicked()))!;
+          final used = (await answer(a, api0, const Clicked()))!..consume(a);
+          final l = (await answer(a, api0, const Clicked()))!.lease(a);
+          level = ProtectionLevel.production;
+          expect(() => unused.consume(a), _denied);
+          expect(used.recheck, _denied);
+          expect(l.issue, _denied);
+        }
+      });
+
+      test('nama diketik di Hati-hati yang salah tidak lolos di Produksi',
+          () async {
+        final wrong = (await answer(
+          KubeAction.destructive,
+          api0,
+          const TypedName('api-1'),
+        ))!;
+        expect(wrong.typedName, isNull);
+        final right = (await answer(
+          KubeAction.destructive,
+          api0,
+          const TypedName('api-0'),
+        ))!;
+        level = ProtectionLevel.production;
+        expect(() => wrong.consume(KubeAction.destructive), _denied);
+        right.consume(KubeAction.destructive);
+      });
+    });
+
+    test('Hanya-baca: tidak bertanya, tidak ada izin', () async {
+      level = ProtectionLevel.readOnly;
+      for (final a in [KubeAction.mutate, KubeAction.destructive]) {
+        expect(await answer(a, api0, const TypedName('api-0')), isNull);
+      }
+      expect(asked, isEmpty);
+    });
+  });
+
   group('ClusterTab', () {
     setUpAll(useRealHttpForFakeApi);
 
@@ -511,7 +849,7 @@ void main() {
     Future<AccessLease> lease() async => (await tab.access.request(
       KubeAction.portForward,
       target: 't',
-      confirm: (_) async => true,
+      confirm: (_) async => const Clicked(),
     ))!.lease(KubeAction.portForward);
 
     Future<void> close(WidgetTester tester) async {
@@ -541,6 +879,21 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pump();
       expect(find.text('buka'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('dibuka pertama kali: server tercatat sebelum ada aksi, '
+        'pengaturan lain tetap bawaan', (tester) async {
+      await open(tester);
+      final key = 'kube.cluster.${Uri.encodeComponent(s.context.key)}';
+      expect(prefs.getString(key), isNull);
+      await show(tester, Builder(builder: tab.build));
+      await tester.pump();
+      final repo = container!.read(clusterSettingsRepositoryProvider);
+      final saved = repo.forContext(s.context);
+      expect(saved.server, kubeServerIdentity(s.context.cluster.server));
+      expect(saved.protection, ProtectionLevel.careful);
+      expect(saved.serverChanged, isFalse);
       await close(tester);
     });
 

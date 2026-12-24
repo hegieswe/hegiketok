@@ -263,7 +263,7 @@ class ForwardLauncher extends ChangeNotifier {
         confirm: (d) async {
           asked =
               context.mounted &&
-              await confirmAccess(
+              (await confirmAccess(
                 context,
                 d,
                 cluster: session.context.name,
@@ -278,12 +278,13 @@ class ForwardLauncher extends ChangeNotifier {
                       '${localPort == null ? '' : ':$localPort'}.',
                   ?target.warning,
                 ].join('\n\n'),
-              );
+              )) !=
+                  null;
           cancelled = !asked;
-          if (cancelled || !alive()) return false;
+          if (cancelled || !alive()) return null;
           // Ditolak di sini bila objeknya sudah diganti yang baru.
           target = await resolve();
-          return true;
+          return const Clicked();
         },
       );
       if (cancelled || !alive()) return null;

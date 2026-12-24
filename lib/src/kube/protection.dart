@@ -44,14 +44,36 @@ class Allowed extends AccessDecision {
 
 /// Perlu konfirmasi satu klik; [message] ditampilkan di dialog.
 class NeedsClick extends AccessDecision {
-  const NeedsClick({required this.message});
+  const NeedsClick({required this.message, this.strict = false});
   final String message;
+
+  /// Konfirmasi tegas (spec 7.2): aksi destruktif di Hati-hati. Dialognya
+  /// menyebut aksinya di tombol merah, dan Enter tidak mengonfirmasi.
+  final bool strict;
 }
 
-/// Pengguna harus mengetik [expected] persis.
+/// Pengguna harus mengetik [expected] persis: tanpa merapikan spasi, huruf
+/// besar dan kecil dibedakan.
 class NeedsTypedName extends AccessDecision {
   const NeedsTypedName({required this.expected});
   final String expected;
+}
+
+/// Jawaban pengguna atas dialog izin (`confirm` di `KubeAccess.request`).
+/// null = batal.
+sealed class Confirmation {
+  const Confirmation();
+}
+
+/// Pengguna menekan tombol konfirmasi.
+class Clicked extends Confirmation {
+  const Clicked();
+}
+
+/// Pengguna mengetik [text] untuk [NeedsTypedName]; dicocokkan persis.
+class TypedName extends Confirmation {
+  const TypedName(this.text);
+  final String text;
 }
 
 /// Ditolak; [reason] ditampilkan sebagai alasan tombol nonaktif.
@@ -111,6 +133,7 @@ AccessDecision decideAccess(
         return const NeedsClick(message: 'Terapkan perubahan ini ke cluster?');
       case KubeAction.destructive:
         return const NeedsClick(
+            strict: true,
             message: 'Tindakan ini menghapus atau menghentikan workload dan '
                 'tidak bisa dibatalkan. Yakin ingin melanjutkan?');
     }

@@ -139,7 +139,7 @@ void main() {
       target: target,
       confirm: (_) async {
         confirms++;
-        return true;
+        return const Clicked();
       },
     );
     final s = ExecSession(

@@ -282,7 +282,7 @@ void main() {
     target: t.grantTarget,
     confirm: (_) async {
       confirms++;
-      return true;
+      return const Clicked();
     },
   ))!;
 
@@ -579,7 +579,7 @@ void main() {
       final wrong = await access.request(
         KubeAction.portForward,
         target: 'shop/pod/lain',
-        confirm: (_) async => true,
+        confirm: (_) async => const Clicked(),
       );
       await expectLater(
         manager.open(t, grant: wrong!),

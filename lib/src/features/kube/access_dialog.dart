@@ -12,10 +12,11 @@ import '../../theme/ui.dart';
 ///
 /// [note]: akibatnya, bila tidak jelas dengan sendirinya.
 ///
-/// [Allowed] → true tanpa dialog. [Denied] dan [NeedsTypedName] → false tanpa
-/// dialog. Dipakai sebagai `confirm` untuk `KubeAccess.request`, yang
+/// [Allowed] → [Clicked] tanpa dialog. [Denied] dan [NeedsTypedName] → null
+/// tanpa dialog (dialog ketik nama untuk aksi pengubah terpisah). Batal →
+/// null. Dipakai sebagai `confirm` untuk `KubeAccess.request`, yang
 /// menghitung ulang keputusannya setelah dialog ditutup.
-Future<bool> confirmAccess(
+Future<Confirmation?> confirmAccess(
   BuildContext c,
   AccessDecision d, {
   required String cluster,
@@ -24,15 +25,15 @@ Future<bool> confirmAccess(
 }) async {
   switch (d) {
     case Allowed():
-      return true;
+      return const Clicked();
     case Denied() || NeedsTypedName():
-      return false;
+      return null;
     case NeedsClick(:final message):
       final ok = await showDialog<bool>(
         context: c,
         builder: (_) => _AccessDialog(message, cluster, target, note),
       );
-      return ok == true;
+      return ok == true ? const Clicked() : null;
   }
 }
 

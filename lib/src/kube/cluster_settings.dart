@@ -253,6 +253,48 @@ class ClusterSettingsRepository {
     }
   }
 
+  /// Catat server [ctx] saat cluster pertama dibuka, sebelum ada aksi
+  /// pengubah: tanpa catatan itu, konteks yang kemudian menunjuk server lain
+  /// tidak dikenali ([ClusterSettings.serverChanged]).
+  ///
+  /// Tanpa pengaturan tersimpan: yang dicatat tingkat yang berlaku sekarang
+  /// (bawaan atau saran Produksi, yang tetap belum ditinjau) beserta
+  /// servernya. Entri lama tanpa server: servernya ditambahkan, sisanya tetap.
+  /// Entri yang sudah mencatat server, rusak, atau bertingkat tak dikenal
+  /// dibiarkan, jadi server yang sudah berganti tidak pernah diam-diam
+  /// disetujui dan tingkatnya tidak pernah turun.
+  ///
+  /// Melempar bila tidak tersimpan (lihat [_write]).
+  Future<void> recordFirstSeen(KubeContext ctx) {
+    final key = _keyFor(ctx.key);
+    final raw = _read(key);
+    final ClusterSettings first;
+    if (raw == null) {
+      first = _defaults(ctx);
+    } else {
+      // Dibaca dan ditulis tanpa jeda: tidak ada simpanan lain di antaranya.
+      Object? j;
+      try {
+        j = raw is String ? jsonDecode(raw) : null;
+      } catch (_) {
+        return Future.value();
+      }
+      if (j is! Map || j['server'] != null) return Future.value();
+      final s = forContext(ctx);
+      if (s.protection.name != j['protection']) return Future.value();
+      first = s;
+    }
+    final seen = ClusterSettings(
+      contextKey: first.contextKey,
+      protection: first.protection,
+      sshHostId: first.sshHostId,
+      apiServerViaBastion: first.apiServerViaBastion,
+      protectionConfirmed: first.protectionConfirmed,
+      server: kubeServerIdentity(ctx.cluster.server),
+    );
+    return _write(key, () => _prefs.setString(key, jsonEncode(seen.toJson())));
+  }
+
   /// Melempar bila tidak tersimpan (lihat [_write]).
   Future<void> save(ClusterSettings s) {
     final key = _keyFor(s.contextKey);

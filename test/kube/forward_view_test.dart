@@ -446,7 +446,7 @@ void main() {
       final grant = await tab.access.request(
         KubeAction.portForward,
         target: t.grantTarget,
-        confirm: (_) async => true,
+        confirm: (_) async => const Clicked(),
       );
       f = await tab.forwards.open(t, grant: grant!);
     });

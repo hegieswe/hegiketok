@@ -123,7 +123,7 @@ void main() {
     KubeAction a, {
     String target = 'shop/api-0/app',
   }) async =>
-      (await access.request(a, target: target, confirm: (_) async => true))!;
+      (await access.request(a, target: target, confirm: (_) async => const Clicked()))!;
 
   Future<KubeChannel> exec(
     KubeClient c, {

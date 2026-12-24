@@ -1,11 +1,14 @@
-// Gerbang akses satu tab cluster (spec 7.2). Shell, port-forward, dan
-// terminal kubectl hanya bisa dibuka dengan [AccessGrant], dan satu-satunya
-// sumbernya adalah [KubeAccess.request] (atau [AccessLease.issue] sesudahnya).
+// Gerbang akses satu tab cluster (spec 7.2). Shell, port-forward, terminal
+// kubectl, dan aksi pengubah hanya bisa dijalankan dengan [AccessGrant], dan
+// satu-satunya sumbernya adalah [KubeAccess.request] (atau [AccessLease.issue]
+// sesudahnya).
 //
 // Keputusan selalu dihitung ulang saat izin DIPAKAI, dari pengaturan yang
 // berlaku detik itu: tombol yang telanjur aktif tidak membuka apa-apa.
 import 'package:flutter/foundation.dart';
 
+import 'kube_channel.dart' show kubeSegment;
+import 'kube_client.dart' show KubeResourceType;
 import 'protection.dart';
 
 /// Akses ditolak saat izin dipakai. [reason] layak ditampilkan ke pengguna.
@@ -19,10 +22,88 @@ class AccessDenied implements Exception {
 
 const _expired = 'Izin akses sudah tidak berlaku. Ulangi dari awal.';
 
+final _verb = RegExp(r'^[a-z]+$');
+
+/// Target izin untuk satu permintaan pengubah (aksi `mutate` atau
+/// `destructive`). `KubeClient.mutate` membandingkannya byte demi byte
+/// dengan target [AccessGrant], jadi keduanya harus memanggil fungsi ini
+/// dengan argumen yang sama. Bentuknya:
+///
+///     <verb> <grup>/<versi>/<resource>/<subresource> <namespace>/<nama>
+///
+/// Setiap bagian di-percent-encode (`Uri.encodeComponent`), jadi garis miring
+/// dan spasi di sebuah nama tidak bisa menggeser bagian lain. Grup inti,
+/// tanpa subresource, dan resource tanpa namespace ditulis sebagai bagian
+/// kosong; jumlah bagiannya selalu sama:
+///
+///     delete /v1/pods/ shop/api-0
+///     patch apps/v1/deployments/scale shop/api
+///     patch /v1/nodes/ /k3d-hegilab-agent-1
+///
+/// [verb] adalah verb HTTP/RBAC dalam huruf kecil (`patch`, `delete`,
+/// `create`, `update`). [ArgumentError] bila [verb] bukan huruf kecil saja,
+/// [namespace] diisi untuk resource tanpa namespace atau kosong untuk resource
+/// ber-namespace, atau [name], [namespace], atau [subresource] kosong, `.`,
+/// atau `..`.
+///
+/// Di Produksi yang harus diketik hanya [name] (lihat [KubeAccess.check]).
+String mutationTarget(
+  String verb,
+  KubeResourceType type, {
+  String? namespace,
+  required String name,
+  String? subresource,
+}) {
+  if (!_verb.hasMatch(verb)) throw ArgumentError('Verb tidak sah.');
+  if (type.namespaced != (namespace != null)) {
+    throw ArgumentError(
+      type.namespaced
+          ? '${type.kind} butuh namespace.'
+          : '${type.kind} tidak ber-namespace.',
+    );
+  }
+  final resource = [
+    Uri.encodeComponent(type.group),
+    kubeSegment(type.version),
+    kubeSegment(type.plural),
+    subresource == null ? '' : kubeSegment(subresource),
+  ].join('/');
+  final ns = namespace == null ? '' : kubeSegment(namespace);
+  return '$verb $resource $ns/${kubeSegment(name)}';
+}
+
+/// Nama objek di [target] buatan [mutationTarget]; null bila bukan.
+String? _mutationName(String target) {
+  final parts = target.split(' ');
+  if (parts.length != 3 || !_verb.hasMatch(parts[0])) return null;
+  if (parts[1].split('/').length != 4) return null;
+  final where = parts[2].split('/');
+  if (where.length != 2) return null;
+  try {
+    return Uri.decodeComponent(where[1]);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Yang harus diketik untuk [a] pada [target] di Produksi: nama objeknya
+/// bila [target] buatan [mutationTarget], selain itu seluruh target.
+String _nameToType(KubeAction a, String target) => switch (a) {
+  KubeAction.mutate || KubeAction.destructive =>
+    _mutationName(target) ?? target,
+  _ => target,
+};
+
 /// Izin sekali pakai untuk satu [action] pada [target].
 final class AccessGrant {
-  AccessGrant._(this._access, this.action, this.target, this._epoch, this._lease)
-    : _issuedAt = _access._clock();
+  AccessGrant._(
+    this._access,
+    this.action,
+    this.target,
+    this._epoch,
+    this._lease,
+    this.typedName,
+  ) : _issuedAt = _access._clock();
 
   /// Umur izin yang belum dipakai.
   static const lifetime = Duration(seconds: 30);
@@ -30,6 +111,12 @@ final class AccessGrant {
   final KubeAccess _access;
   final KubeAction action;
   final String target;
+
+  /// Nama yang diketik pengguna untuk [target] (sudah dicocokkan persis
+  /// dengan yang diminta); null bila tidak diketik. Hanya izin dengan
+  /// catatan ini yang lolos saat tingkatnya meminta ketik nama
+  /// ([NeedsTypedName]), juga bila tingkatnya baru naik sesudah izin keluar.
+  final String? typedName;
   final int _epoch;
   final AccessLease? _lease;
   final Duration _issuedAt;
@@ -38,7 +125,7 @@ final class AccessGrant {
   /// Pakai izin ini, saat mulai membuka akses. Melempar [AccessDenied]
   /// bila [expected] bukan [action], sudah dipakai, berumur lebih dari 30
   /// detik, sesi sudah pindah server atau jalur, atau aksinya kini ditolak
-  /// atau butuh ketik nama.
+  /// atau butuh ketik nama yang tidak tercatat di [typedName].
   void consume(KubeAction expected) {
     if (expected != action) {
       throw const AccessDenied('Izin ini untuk aksi lain. Ulangi dari awal.');
@@ -48,7 +135,7 @@ final class AccessGrant {
         _access._clock() - _issuedAt > lifetime) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, target, _epoch);
+    _access._ensure(action, target, _epoch, typedName);
     _used = true;
   }
 
@@ -60,7 +147,7 @@ final class AccessGrant {
     if (!_used || (_lease?._revoked ?? false)) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, target, _epoch);
+    _access._ensure(action, target, _epoch, typedName);
   }
 
   /// Pakai izin ini (pemeriksaan sama dengan [consume]) untuk akses yang
@@ -76,7 +163,7 @@ final class AccessGrant {
       );
     }
     consume(expected);
-    return AccessLease._(_access, action, target, _epoch);
+    return AccessLease._(_access, action, target, _epoch, typedName);
   }
 }
 
@@ -84,14 +171,23 @@ final class AccessGrant {
 ///
 /// Gugur selamanya setelah [revoke], sesi pindah server atau jalur, atau tab
 /// ditutup. Tingkat yang menjadi lebih ketat tidak menggugurkannya; selama
-/// aksinya ditolak atau butuh ketik nama, [issue] melempar, lalu berfungsi
-/// lagi setelah tingkatnya mengizinkan.
+/// aksinya ditolak atau butuh ketik nama yang tidak tercatat di [typedName],
+/// [issue] melempar, lalu berfungsi lagi setelah tingkatnya mengizinkan.
 final class AccessLease {
-  AccessLease._(this._access, this.action, this.target, this._epoch);
+  AccessLease._(
+    this._access,
+    this.action,
+    this.target,
+    this._epoch,
+    this.typedName,
+  );
 
   final KubeAccess _access;
   final KubeAction action;
   final String target;
+
+  /// Dari izin asalnya; lihat [AccessGrant.typedName].
+  final String? typedName;
   final int _epoch;
   bool _revoked = false;
 
@@ -101,8 +197,8 @@ final class AccessLease {
   /// Izin sekali pakai yang baru, tanpa bertanya lagi.
   AccessGrant issue() {
     if (_revoked) throw const AccessDenied(_expired);
-    _access._ensure(action, target, _epoch);
-    return AccessGrant._(_access, action, target, _epoch, this);
+    _access._ensure(action, target, _epoch, typedName);
+    return AccessGrant._(_access, action, target, _epoch, this, typedName);
   }
 
   /// Akhiri sewa ini, berikut izin darinya yang belum dipakai.
@@ -162,6 +258,10 @@ final class KubeAccess extends ChangeNotifier {
       !_disposed && _level() == ProtectionLevel.production;
 
   /// Keputusan saat ini, untuk menggambar tombol. BUKAN izin.
+  ///
+  /// Untuk `mutate` dan `destructive`, [target] harus buatan
+  /// [mutationTarget]: di Produksi yang diminta diketik hanya nama objeknya.
+  /// Target lain diketik utuh.
   AccessDecision check(KubeAction a, {String? target}) {
     if (_disposed) {
       return const Denied(reason: 'Tab cluster ini sudah ditutup.');
@@ -176,23 +276,26 @@ final class KubeAccess extends ChangeNotifier {
       level,
       a,
       globalReadOnly: _globalReadOnly(),
-      targetName: target,
+      targetName: target == null ? null : _nameToType(a, target),
     );
   }
 
-  void _ensure(KubeAction a, String target, int epoch) {
+  /// Keputusan saat ini untuk [a] pada [target] masih mengizinkan izin yang
+  /// mencatat [typedName]. Dipanggil setiap izin dipakai, dengan tingkat yang
+  /// berlaku detik itu.
+  void _ensure(KubeAction a, String target, int epoch, String? typedName) {
     // Dicatat lebih dulu, supaya pergantian jalur tidak terlewat bila
     // aksinya juga sedang ditolak.
     final current = _currentEpoch();
     switch (check(a, target: target)) {
       case Denied(:final reason):
         throw AccessDenied(reason);
-      case NeedsTypedName():
+      case NeedsTypedName(:final expected) when typedName != expected:
         throw const AccessDenied(
           'Tingkat perlindungan cluster ini kini meminta nama resource '
           'diketik, jadi izin sebelumnya tidak berlaku. Ulangi dari awal.',
         );
-      case Allowed() || NeedsClick():
+      case Allowed() || NeedsClick() || NeedsTypedName():
     }
     if (current != epoch) {
       throw const AccessDenied(
@@ -202,27 +305,47 @@ final class KubeAccess extends ChangeNotifier {
     }
   }
 
-  /// Minta izin. [confirm] dipanggil sekali, hanya bila perlu konfirmasi satu
-  /// klik. null = ditolak, dibatalkan, atau keadaannya berubah (jadi lebih
-  /// ketat, server atau jalur berganti) selagi dialog terbuka.
+  /// Minta izin. [confirm] dipanggil sekali, hanya bila perlu konfirmasi
+  /// ([NeedsClick]) atau ketik nama ([NeedsTypedName]); null darinya = batal.
+  /// Hasilnya null bila ditolak, dibatalkan, atau keadaannya berubah selagi
+  /// dialog terbuka: server atau jalur berganti, atau keputusan yang dihitung
+  /// ulang sesudahnya tidak dipenuhi jawabannya (mis. [Clicked] padahal kini
+  /// harus mengetik nama).
   ///
-  /// Aksi yang butuh ketik nama ([NeedsTypedName]) belum didukung (tahap 3):
-  /// selalu null, tanpa memanggil [confirm].
+  /// [TypedName] dicocokkan persis (tanpa merapikan spasi, huruf besar dan
+  /// kecil dibedakan) dengan nama untuk [target] ini. Yang cocok dicatat di
+  /// [AccessGrant.typedName]; yang tidak cocok tidak pernah memberi izin
+  /// ketik nama.
+  ///
+  /// [typedName]: nama yang akan diminta dialog pemanggil. Bila diisi dan
+  /// berbeda dengan nama untuk [target], hasilnya null tanpa bertanya: dialog
+  /// tidak boleh meminta nama yang lain dari yang ditegakkan di sini.
   Future<AccessGrant?> request(
     KubeAction a, {
     required String target,
-    required Future<bool> Function(AccessDecision) confirm,
+    String? typedName,
+    required Future<Confirmation?> Function(AccessDecision) confirm,
   }) async {
     var decision = check(a, target: target);
     if (decision is Denied) return null;
+    final expected = _nameToType(a, target);
+    if (typedName != null && typedName != expected) return null;
     final epoch = _currentEpoch();
-    if (decision is NeedsClick) {
-      if (!await confirm(decision)) return null;
+    Confirmation? answer;
+    if (decision is NeedsClick || decision is NeedsTypedName) {
+      answer = await confirm(decision);
+      if (answer == null) return null;
       if (_currentEpoch() != epoch) return null;
       decision = check(a, target: target);
     }
+    final typed = switch (answer) {
+      TypedName(:final text) when text == expected => text,
+      _ => null,
+    };
+    AccessGrant grant() => AccessGrant._(this, a, target, epoch, null, typed);
     return switch (decision) {
-      Allowed() || NeedsClick() => AccessGrant._(this, a, target, epoch, null),
+      Allowed() || NeedsClick() => grant(),
+      NeedsTypedName(expected: final e) when typed == e => grant(),
       NeedsTypedName() || Denied() => null,
     };
   }

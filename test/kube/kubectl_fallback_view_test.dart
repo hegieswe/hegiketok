@@ -431,7 +431,7 @@ void main() {
       final grant = await second.access.request(
         KubeAction.portForward,
         target: t.grantTarget,
-        confirm: (_) async => true,
+        confirm: (_) async => const Clicked(),
       );
       return second.forwards.open(t, grant: grant!);
     }))!;

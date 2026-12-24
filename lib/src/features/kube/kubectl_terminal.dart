@@ -569,7 +569,7 @@ class KubectlLauncher extends ChangeNotifier {
         confirm: (d) async {
           confirmed =
               context.mounted &&
-              await confirmAccess(
+              (await confirmAccess(
                 context,
                 d,
                 cluster: cluster,
@@ -578,9 +578,10 @@ class KubectlLauncher extends ChangeNotifier {
                     'Perintah yang diketik di terminal ini langsung '
                     'dijalankan dengan login kubeconfig Anda, tanpa '
                     'konfirmasi lagi dari app.',
-              );
+              )) !=
+                  null;
           cancelled = !confirmed;
-          return confirmed;
+          return confirmed ? const Clicked() : null;
         },
       );
     } finally {
