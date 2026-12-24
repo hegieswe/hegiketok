@@ -453,16 +453,15 @@ class _ResourceDetailState extends State<ResourceDetail> {
     if (result is! ActionDone || !mounted) return;
     final job = result.result.object;
     final open = widget.onOpenLogs;
-    // Menggantikan toast "selesai" dari runner: peringatan server ikut.
-    final w = result.result.warnings;
+    // Menggantikan toast "selesai" dari runner. Peringatan server sudah
+    // tampil di dialog hasil runner.
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(
             'Job ${spec.name} dibuat dari CronJob '
-            '${_metaText(cronJob, 'name')}.'
-            '${w.isEmpty ? '' : ' Peringatan server: ${w.join('; ')}'}',
+            '${_metaText(cronJob, 'name')}.',
           ),
           duration: const Duration(seconds: 8),
           behavior: SnackBarBehavior.floating,

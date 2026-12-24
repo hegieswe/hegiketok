@@ -450,8 +450,10 @@ class _Warnings extends StatelessWidget {
   );
 }
 
-/// Tampilkan [result] aksi [spec]: berhasil → pemberitahuan singkat; yang
-/// lain → dialog dengan pesan utuh. [ActionCancelled] tidak ditampilkan.
+/// Tampilkan [result] aksi [spec]: berhasil tanpa peringatan → pemberitahuan
+/// singkat; yang lain (juga berhasil dengan peringatan server, yang tidak
+/// ikut dicatat dan harus bisa dibaca) → dialog dengan pesan utuh.
+/// [ActionCancelled] tidak ditampilkan.
 Future<void> showActionResult(
   BuildContext c,
   KubeActionSpec spec,
@@ -463,16 +465,9 @@ Future<void> showActionResult(
   switch (result) {
     case ActionCancelled():
       return;
-    case ActionDone(:final result, logProblem: null):
-      final w = [
-        for (final x in result.warnings) spec.redact?.call(x) ?? x,
-      ];
-      kubeToast(
-        c,
-        '${spec.title}: selesai.'
-        '${w.isEmpty ? '' : ' Peringatan server: ${w.join('; ')}'}',
-        duration: Duration(seconds: w.isEmpty ? 3 : 8),
-      );
+    case ActionDone(:final result, logProblem: null)
+        when result.warnings.isEmpty:
+      kubeToast(c, '${spec.title}: selesai.');
       return;
     case _:
       await showDialog<void>(
@@ -503,6 +498,11 @@ class _ResultDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (title, color, icon) = switch (result) {
+      ActionDone(logProblem: null) => (
+        'Selesai dengan peringatan',
+        AppTheme.warning,
+        Icons.report_outlined,
+      ),
       ActionDone() => (
         'Selesai, tetapi tidak tercatat',
         AppTheme.warning,
@@ -590,11 +590,15 @@ class _ResultDialog extends StatelessWidget {
   }
 
   List<Widget> _content() => switch (result) {
-    ActionDone() => [
+    ActionDone(:final result) => [
       Text(
         'Perubahannya sudah diterapkan di cluster.',
         style: _bodyStyle(),
       ),
+      if (result.warnings.isNotEmpty) ...[
+        const SizedBox(height: 10),
+        _Warnings([for (final w in result.warnings) _r(w)]),
+      ],
     ],
     ActionDenied(:final reason) => [
       SelectableText(reason, style: _bodyStyle()),
@@ -616,7 +620,14 @@ class _ResultDialog extends StatelessWidget {
       [
         SelectableText(_r(failure.full), style: _bodyStyle()),
         const SizedBox(height: 12),
-        if (gone)
+        if (gone && spec.verb == 'create')
+          Text(
+            'Dibaca ulang: ${spec.type.kind} ${spec.name} tidak ditemukan. '
+            'Kemungkinan belum dibuat; periksa daftar ${spec.type.kind} '
+            'sebelum menjalankan lagi.',
+            style: _bodyStyle(),
+          )
+        else if (gone)
           Text(
             'Dibaca ulang: objeknya sudah tidak ada di server.',
             style: _bodyStyle(),
@@ -638,6 +649,10 @@ class _ResultDialog extends StatelessWidget {
             'Objeknya tidak bisa dibaca ulang: ${_r(rereadFailure.message)}',
             style: _bodyStyle(),
           ),
+        if (failure.warnings.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _Warnings([for (final w in failure.warnings) _r(w)]),
+        ],
       ],
     ActionCancelled() => const [],
   };

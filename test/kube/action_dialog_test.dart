@@ -25,6 +25,13 @@ import '../support/kube_view_fixtures.dart';
 import '../support/temp_dir.dart';
 
 const _pods = FakeKubeApi.pods;
+const _jobs = KubeResourceType(
+  group: 'batch',
+  version: 'v1',
+  kind: 'Job',
+  plural: 'jobs',
+  namespaced: true,
+);
 
 KubeActionSpec _spec({
   KubeAction action = KubeAction.destructive,
@@ -389,6 +396,89 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('sudah tidak ada'), findsOneWidget);
+    });
+
+    testWidgets('selesai dengan peringatan server: dialog, bukan toast '
+        'yang hilang sendiri', (tester) async {
+      await _host(tester);
+      unawaited(
+        showActionResult(
+          _ctx(tester),
+          _spec(),
+          const ActionDone(
+            MutationResult(
+              object: null,
+              warnings: ['policy/v1beta1 sudah usang'],
+              dryRun: false,
+            ),
+          ),
+          cluster: 'lab',
+          production: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('kube.action.result')), findsOneWidget);
+      expect(find.textContaining('Selesai dengan peringatan'), findsOneWidget);
+      expect(find.text('policy/v1beta1 sudah usang'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('tidak pasti: peringatan server ikut tampil', (tester) async {
+      await _host(tester);
+      unawaited(
+        showActionResult(
+          _ctx(tester),
+          _spec(),
+          ActionUncertain(
+            KubeFailure(
+              KubeFailureKind.unreachable,
+              'Sambungan putus.',
+              warnings: const ['peringatan sebelum putus'],
+            ),
+            gone: true,
+          ),
+          cluster: 'lab',
+          production: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('peringatan sebelum putus'), findsOneWidget);
+    });
+
+    testWidgets('tidak pasti saat membuat, objeknya tidak ditemukan: '
+        'kemungkinan belum dibuat, bukan "sudah tidak ada"', (tester) async {
+      await _host(tester);
+      final create = KubeActionSpec(
+        action: KubeAction.mutate,
+        verb: 'create',
+        type: _jobs,
+        namespace: 'shop',
+        name: 'db-migrate-manual-ab12c',
+        title: 'Jalankan CronJob db-migrate sekarang',
+        summary: '',
+        build: () => throw UnimplementedError(),
+      );
+      unawaited(
+        showActionResult(
+          _ctx(tester),
+          create,
+          ActionUncertain(
+            KubeFailure(KubeFailureKind.unreachable, 'Sambungan putus.'),
+            gone: true,
+          ),
+          cluster: 'lab',
+          production: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('sudah tidak ada'), findsNothing);
+      expect(
+        find.textContaining(
+          'Job db-migrate-manual-ab12c tidak ditemukan. Kemungkinan belum '
+          'dibuat',
+        ),
+        findsOneWidget,
+      );
     });
 
     testWidgets('catatan gagal setelah selesai: peringatannya tampil',
