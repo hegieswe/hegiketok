@@ -1120,11 +1120,14 @@ class KubeClient {
   /// Jawaban yang tidak memastikan apa-apa: API server menjawab 504
   /// `Timeout` ("may still be processing") atau 500 (mis. `etcdserver:
   /// request timed out`) saat tulisannya mungkin sudah tersimpan, dan proxy
-  /// atau load balancer menjawab 502/504 setelah meneruskan body. 503 dengan
-  /// `Retry-After` adalah penolakan sebelum diproses.
+  /// atau load balancer (502/504, Cloudflare 520-524, 598/599) menjawab
+  /// setelah meneruskan body. Karena itu setiap 5xx dianggap mungkin sudah
+  /// diterapkan, kecuali 501/505 (permintaannya tidak dipahami) dan 503
+  /// dengan `Retry-After` (penolakan sebelum diproses).
   static bool _mayBeApplied(KubeApiException e) => switch (e.statusCode) {
-    500 || 502 || 504 => true,
+    501 || 505 => false,
     503 => e.retryAfter == null && !_retryHinted(e),
+    >= 500 => true,
     _ => false,
   };
 

@@ -804,8 +804,8 @@ void main() {
   });
 
   group('pengulangan dan hasil tidak pasti', () {
-    test('5xx yang tidak memastikan (500, 502, 504, 503 tanpa Retry-After) '
-        'pada permintaan nyata → MutationUncertain', () async {
+    test('5xx yang tidak memastikan (500, 502, 504, 52x, 599, 503 tanpa '
+        'Retry-After) pada permintaan nyata → MutationUncertain', () async {
       final c = client();
       final r = labelPod('api-0');
       final cases =
@@ -814,6 +814,14 @@ void main() {
             (500, 'InternalError', const {}, null, true),
             (502, 'BadGateway', const {}, null, true),
             (503, 'ServiceUnavailable', const {}, null, true),
+            // Gateway di depan API server (Cloudflare 520-524, LB 598/599):
+            // body sudah diteruskan, hasilnya tidak diketahui.
+            (520, 'Unknown', const {}, null, true),
+            (524, 'Timeout', const {}, null, true),
+            (599, 'Timeout', const {}, null, true),
+            // Tidak dipahami sama sekali: pasti tidak diterapkan.
+            (501, 'NotImplemented', const {}, null, false),
+            (505, 'VersionNotSupported', const {}, null, false),
             (
               503,
               'ServiceUnavailable',
@@ -862,15 +870,19 @@ void main() {
       }
     });
 
-    test('504 pada dry-run tetap KubeFailure biasa', () async {
+    test('504, 520 dan 524 pada dry-run tetap KubeFailure biasa', () async {
       final c = client();
       final r = labelPod('api-0');
-      final g = await grant(r);
-      api.rejectNextMutation(504, 'Timeout', 'still processing');
-      await expectLater(
-        c.mutate(r, grant: g, dryRun: true),
-        throwsA(isA<KubeFailure>()),
-      );
+      for (final code in [504, 520, 524]) {
+        final g = await grant(r);
+        api.rejectNextMutation(code, 'Timeout', 'still processing');
+        await expectLater(
+          c.mutate(r, grant: g, dryRun: true),
+          throwsA(
+            isA<KubeFailure>().having((f) => f.status, 'status', code),
+          ),
+        );
+      }
     });
 
     test('401 sebelum body dibaca → login ulang, kirim sekali lagi', () async {
