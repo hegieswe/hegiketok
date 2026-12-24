@@ -92,9 +92,8 @@ Future<Completer<Confirmation?>> _open(
   return out;
 }
 
-FilledButton _confirmButton(WidgetTester tester) => tester.widget<FilledButton>(
-  find.byKey(const Key('kube.action.confirm')),
-);
+FilledButton _confirmButton(WidgetTester tester) =>
+    tester.widget<FilledButton>(find.byKey(const Key('kube.action.confirm')));
 
 const _strict = NeedsClick(message: 'Yakin?', strict: true);
 const _click = NeedsClick(message: 'Terapkan perubahan ini ke cluster?');
@@ -136,8 +135,9 @@ void main() {
       expect(find.text('acme-prod'), findsOneWidget);
     });
 
-    testWidgets('resource tingkat cluster: namespace disebut tidak ada',
-        (tester) async {
+    testWidgets('resource tingkat cluster: namespace disebut tidak ada', (
+      tester,
+    ) async {
       await _host(tester);
       await _open(tester, _click, spec: _spec(namespace: null));
       expect(find.textContaining('tingkat cluster'), findsOneWidget);
@@ -152,8 +152,9 @@ void main() {
   });
 
   group('Hati-hati', () {
-    testWidgets('mutate: satu klik, tombolnya menyebut aksinya',
-        (tester) async {
+    testWidgets('mutate: satu klik, tombolnya menyebut aksinya', (
+      tester,
+    ) async {
       await _host(tester);
       final out = await _open(
         tester,
@@ -176,10 +177,7 @@ void main() {
       await _host(tester);
       await _open(tester, _strict);
       final b = _confirmButton(tester);
-      expect(
-        b.style!.backgroundColor!.resolve(const {}),
-        AppTheme.danger,
-      );
+      expect(b.style!.backgroundColor!.resolve(const {}), AppTheme.danger);
       expect(
         find.descendant(
           of: find.byKey(const Key('kube.action.confirm')),
@@ -225,8 +223,9 @@ void main() {
   group('Produksi', () {
     const typed = NeedsTypedName(expected: 'api-0');
 
-    testWidgets('kolom kosong, tombol aktif hanya bila sama persis',
-        (tester) async {
+    testWidgets('kolom kosong, tombol aktif hanya bila sama persis', (
+      tester,
+    ) async {
       await _host(tester);
       final out = await _open(tester, typed, production: true);
       final field = find.byKey(const Key('kube.action.typedName'));
@@ -304,8 +303,9 @@ void main() {
       expect(await out.future, isA<Clicked>());
     });
 
-    testWidgets('Produksi: tidak diketik ulang, tombol merah bernama aksinya',
-        (tester) async {
+    testWidgets('Produksi: tidak diketik ulang, tombol merah bernama aksinya', (
+      tester,
+    ) async {
       await _host(tester);
       final out = await _open(
         tester,
@@ -333,9 +333,7 @@ void main() {
         'Perubahan ditolak kebijakan cluster: admission webhook "x" denied '
         'the request: replicas minimal 3',
         status: 403,
-        causes: const [
-          KubeCause(message: 'minimal 3', field: 'spec.replicas'),
-        ],
+        causes: const [KubeCause(message: 'minimal 3', field: 'spec.replicas')],
         warnings: const ['peringatan dari webhook'],
       );
       unawaited(
@@ -354,8 +352,9 @@ void main() {
       expect(find.textContaining('Tidak ada yang diubah'), findsOneWidget);
     });
 
-    testWidgets('tidak pasti: objek yang dibaca ulang ditampilkan',
-        (tester) async {
+    testWidgets('tidak pasti: objek yang dibaca ulang ditampilkan', (
+      tester,
+    ) async {
       await _host(tester);
       unawaited(
         showActionResult(
@@ -481,8 +480,9 @@ void main() {
       );
     });
 
-    testWidgets('catatan gagal setelah selesai: peringatannya tampil',
-        (tester) async {
+    testWidgets('catatan gagal setelah selesai: peringatannya tampil', (
+      tester,
+    ) async {
       await _host(tester);
       unawaited(
         showActionResult(
@@ -490,7 +490,8 @@ void main() {
           _spec(),
           const ActionDone(
             MutationResult(object: null, warnings: [], dryRun: false),
-            logProblem: 'Aksinya sudah dijalankan, tetapi hasilnya tidak '
+            logProblem:
+                'Aksinya sudah dijalankan, tetapi hasilnya tidak '
                 'bisa dicatat.',
           ),
           cluster: 'lab',
@@ -597,8 +598,9 @@ void main() {
       );
     }
 
-    testWidgets('RBAC menolak: tombol nonaktif dengan alasannya',
-        (tester) async {
+    testWidgets('RBAC menolak: tombol nonaktif dengan alasannya', (
+      tester,
+    ) async {
       await open(tester);
       api.accessPolicy = (a) => a['verb'] != 'delete';
       await pumpButton(tester, (_) {});
@@ -608,18 +610,16 @@ void main() {
         reason: 'alasan RBAC',
       );
       final tip = tester.widget<Tooltip>(
-        find.ancestor(
-          of: find.text('Hapus'),
-          matching: find.byType(Tooltip),
-        ),
+        find.ancestor(of: find.text('Hapus'), matching: find.byType(Tooltip)),
       );
       expect(tip.message, contains('delete pods'));
       expect(tip.message, contains('shop'));
       await close(tester);
     });
 
-    testWidgets('mode hanya-baca global: tombol tetap terlihat, nonaktif',
-        (tester) async {
+    testWidgets('mode hanya-baca global: tombol tetap terlihat, nonaktif', (
+      tester,
+    ) async {
       await open(tester);
       globalReadOnly = true;
       await pumpButton(tester, (_) {});

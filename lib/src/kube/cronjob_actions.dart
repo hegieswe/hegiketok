@@ -283,7 +283,8 @@ Future<String?> cronJobChangedReason(
 ) async {
   final cj = _name(shown);
   final ns = _namespace(shown);
-  const tail = ', jadi Job-nya tidak dibuat. Periksa CronJob-nya lalu '
+  const tail =
+      ', jadi Job-nya tidak dibuat. Periksa CronJob-nya lalu '
       'jalankan lagi.';
   final Map<String, dynamic> now;
   try {
@@ -332,7 +333,8 @@ KubeActionSpec runNowSpec(
     namespace: ns,
     name: job,
     title: 'Jalankan Job dari $what',
-    summary: 'Job baru $job dibuat dari template $what, seperti kubectl '
+    summary:
+        'Job baru $job dibuat dari template $what, seperti kubectl '
         'create job --from=cronjob/$cj. Jadwal CronJob-nya tidak berubah.',
     details: [
       'Label, anotasi, dan spec Job disalin persis dari spec.jobTemplate, '

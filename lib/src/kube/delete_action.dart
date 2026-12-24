@@ -116,10 +116,7 @@ List<String> deleteConsequences(
   }
 
   if (_is(t, '', 'PersistentVolume')) {
-    out.add(_reclaim(
-      _str(spec['persistentVolumeReclaimPolicy']),
-      'PV ini',
-    ));
+    out.add(_reclaim(_str(spec['persistentVolumeReclaimPolicy']), 'PV ini'));
     final claim = _map(spec['claimRef']);
     if (_str(claim['name']).isNotEmpty) {
       out.add(
@@ -133,8 +130,10 @@ List<String> deleteConsequences(
   if (_is(t, '', 'PersistentVolumeClaim')) {
     final volume = _str(spec['volumeName']);
     if (volume.isEmpty) {
-      out.add('PVC ini belum terikat ke volume, jadi tidak ada data yang ikut '
-          'terhapus.');
+      out.add(
+        'PVC ini belum terikat ke volume, jadi tidak ada data yang ikut '
+        'terhapus.',
+      );
     } else {
       final policy = boundVolume == null
           ? ''
@@ -158,14 +157,22 @@ List<String> deleteConsequences(
     out.add('ReplicaSet ini akan dibuat ulang oleh Deployment ${owner!.$2}.');
   }
   if (_is(t, 'batch', 'CronJob')) {
-    out.add('Jadwalnya berhenti. Job dan pod miliknya ikut dihapus di latar '
-        'belakang.');
+    out.add(
+      'Jadwalnya berhenti. Job dan pod miliknya ikut dihapus di latar '
+      'belakang.',
+    );
   } else if (t.group == 'apps' &&
-          const {'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'}
-              .contains(t.kind) ||
+          const {
+            'Deployment',
+            'StatefulSet',
+            'DaemonSet',
+            'ReplicaSet',
+          }.contains(t.kind) ||
       _is(t, 'batch', 'Job')) {
-    out.add('Pod miliknya ikut dihapus di latar belakang (propagationPolicy '
-        'Background).');
+    out.add(
+      'Pod miliknya ikut dihapus di latar belakang (propagationPolicy '
+      'Background).',
+    );
   }
   return out;
 }
@@ -177,10 +184,10 @@ String _reclaim(String policy, String what) => switch (policy) {
   'Retain' =>
     '$what ber-reclaimPolicy Retain: datanya tetap ada di penyimpanan, '
         'tetapi harus dibersihkan atau dipasang ulang secara manual.',
-  'Recycle' =>
-    '$what ber-reclaimPolicy Recycle: isi volumenya dikosongkan.',
-  _ => '$what: reclaimPolicy-nya tidak diketahui, jadi datanya bisa ikut '
-      'hilang.',
+  'Recycle' => '$what ber-reclaimPolicy Recycle: isi volumenya dikosongkan.',
+  _ =>
+    '$what: reclaimPolicy-nya tidak diketahui, jadi datanya bisa ikut '
+        'hilang.',
 };
 
 /// Penghapusan yang sedang berjalan: objek sudah punya `deletionTimestamp`

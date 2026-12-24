@@ -135,9 +135,8 @@ class KubeActionSpec {
   String get typedName => confirmName ?? name;
 
   /// Jenis objek yang namanya diketik.
-  String get typedKind => confirmName == null
-      ? type.kind
-      : (confirmKind ?? type.kind);
+  String get typedKind =>
+      confirmName == null ? type.kind : (confirmKind ?? type.kind);
 }
 
 /// Hasil [ActionRunner.run].
@@ -219,10 +218,7 @@ abstract interface class ActionUi {
 /// Kategori [f] untuk catatan aksi: kode HTTP, jenis, dan nama field yang
 /// ditolak. Tanpa pesan server: bisa memantulkan nilai yang dikirim.
 String failureCategory(KubeFailure f) {
-  final fields = {
-    for (final c in f.causes)
-      ?c.field,
-  }.take(5).toList();
+  final fields = {for (final c in f.causes) ?c.field}.take(5).toList();
   return [
     if (f.status != null) 'HTTP ${f.status}',
     f.kind.name,
@@ -233,12 +229,7 @@ String failureCategory(KubeFailure f) {
 /// Menjalankan aksi pengubah satu tab cluster, satu aksi pada satu waktu.
 /// Pendengar diberi tahu saat [busy] berubah.
 class ActionRunner extends ChangeNotifier {
-  ActionRunner(
-    this._session,
-    this._access,
-    this._log, {
-    required this._ui,
-  });
+  ActionRunner(this._session, this._access, this._log, {required this._ui});
 
   final ClusterSession _session;
   final KubeAccess _access;
@@ -737,11 +728,8 @@ class ActionRunner extends ChangeNotifier {
   }
 
   /// Keputusan saat ini untuk [spec] pada [target].
-  AccessDecision _check(KubeActionSpec spec, String target) => _access.check(
-    spec.action,
-    target: target,
-    confirmName: spec.confirmName,
-  );
+  AccessDecision _check(KubeActionSpec spec, String target) =>
+      _access.check(spec.action, target: target, confirmName: spec.confirmName);
 
   /// Tab yang sudah ditutup (atau [c] yang sudah dilepas) = batal.
   Future<Confirmation?> _confirm(
@@ -782,21 +770,22 @@ class ActionRunner extends ChangeNotifier {
     _rbacName(spec, r) ?? '',
   ].join('\u0000');
 
-  Future<bool> _can(KubeClient client, KubeActionSpec spec, MutationRequest r) =>
-      client.can(
-        _rbacVerb(spec),
-        spec.type,
-        subresource: _rbacSub(spec, r),
-        namespace: spec.namespace,
-        name: _rbacName(spec, r),
-      );
+  Future<bool> _can(
+    KubeClient client,
+    KubeActionSpec spec,
+    MutationRequest r,
+  ) => client.can(
+    _rbacVerb(spec),
+    spec.type,
+    subresource: _rbacSub(spec, r),
+    namespace: spec.namespace,
+    name: _rbacName(spec, r),
+  );
 
   static String _rbacReason(KubeActionSpec spec, MutationRequest r) {
     final sub = _rbacSub(spec, r);
     final resource = '${spec.type.plural}${sub == null ? '' : '/$sub'}';
-    final group = spec.type.group.isEmpty
-        ? ''
-        : ' (grup ${spec.type.group})';
+    final group = spec.type.group.isEmpty ? '' : ' (grup ${spec.type.group})';
     final scope = spec.namespace == null
         ? 'di tingkat cluster'
         : 'di namespace ${spec.namespace}';
@@ -1037,9 +1026,7 @@ class ScopedApproval {
     required String name,
   }) async {
     try {
-      return await _client.getJson(
-        type.path(namespace: namespace, name: name),
-      );
+      return await _client.getJson(type.path(namespace: namespace, name: name));
     } catch (e) {
       final f = ActionRunner._failureOf(e);
       if (f.kind == KubeFailureKind.notFound) return null;

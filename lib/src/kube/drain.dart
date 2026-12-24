@@ -991,7 +991,11 @@ class DrainRun extends ChangeNotifier {
     if (f.kind == KubeFailureKind.conflict) {
       final Map<String, dynamic>? now;
       try {
-        now = await approval.read(_podType, namespace: p.namespace, name: p.name);
+        now = await approval.read(
+          _podType,
+          namespace: p.namespace,
+          name: p.name,
+        );
       } on KubeFailure catch (e) {
         return PodDrainState(
           PodDrainPhase.failed,

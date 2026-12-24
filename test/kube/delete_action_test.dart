@@ -63,14 +63,17 @@ const _readOnlyType = KubeResourceType(
   verbs: ['get', 'list'],
 );
 
-Map<String, dynamic> _owner(String kind, String name, {bool controller = true}) =>
-    {
-      'apiVersion': kind == 'Job' ? 'batch/v1' : 'apps/v1',
-      'kind': kind,
-      'name': name,
-      'uid': 'owner-$name',
-      'controller': controller,
-    };
+Map<String, dynamic> _owner(
+  String kind,
+  String name, {
+  bool controller = true,
+}) => {
+  'apiVersion': kind == 'Job' ? 'batch/v1' : 'apps/v1',
+  'kind': kind,
+  'name': name,
+  'uid': 'owner-$name',
+  'controller': controller,
+};
 
 Map<String, dynamic> _pod(
   String name, {
@@ -101,8 +104,7 @@ Map<String, dynamic> _pv(String name, String policy, {String? claim}) => {
   'metadata': {'name': name, 'uid': 'pv-$name', 'resourceVersion': '3'},
   'spec': {
     'persistentVolumeReclaimPolicy': policy,
-    if (claim != null)
-      'claimRef': {'namespace': 'shop', 'name': claim},
+    if (claim != null) 'claimRef': {'namespace': 'shop', 'name': claim},
   },
   'status': {'phase': claim == null ? 'Available' : 'Bound'},
 };
@@ -130,8 +132,10 @@ void main() {
       expect(spec.title, 'Hapus Pod api-0');
       expect(spec.logNote, contains('Background'));
       final r = spec.build();
-      expect((r.method, r.verb, r.namespace, r.name),
-          ('DELETE', 'delete', 'shop', 'api-0'));
+      expect(
+        (r.method, r.verb, r.namespace, r.name),
+        ('DELETE', 'delete', 'shop', 'api-0'),
+      );
       expect(r.body, {
         'apiVersion': 'v1',
         'kind': 'DeleteOptions',
@@ -207,8 +211,11 @@ void main() {
           _pods,
           _pod('x', owners: [_owner(kind, name)]),
         );
-        expect(c.join(' '), contains('akan dibuat ulang oleh $kind $name'),
-            reason: kind);
+        expect(
+          c.join(' '),
+          contains('akan dibuat ulang oleh $kind $name'),
+          reason: kind,
+        );
       }
     });
 
@@ -407,16 +414,23 @@ void main() {
   Future<void> confirmBoth(WidgetTester tester) async {
     await waitFor(tester, find.byKey(dialog), 'dialog izin');
     await tester.tap(find.byKey(confirm));
-    await waitFor(tester, find.byKey(const Key('kube.action.dryRunOk')),
-        'hasil dry-run');
+    await waitFor(
+      tester,
+      find.byKey(const Key('kube.action.dryRunOk')),
+      'hasil dry-run',
+    );
     await tester.tap(find.byKey(confirm));
-    await pumpUntil(tester, () => find.byKey(dialog).evaluate().isEmpty,
-        reason: 'diterapkan');
+    await pumpUntil(
+      tester,
+      () => find.byKey(dialog).evaluate().isEmpty,
+      reason: 'diterapkan',
+    );
   }
 
   group('tombol Hapus', () {
-    testWidgets('tipe dengan verb delete punya tombol; tanpa → tidak ada',
-        (tester) async {
+    testWidgets('tipe dengan verb delete punya tombol; tanpa → tidak ada', (
+      tester,
+    ) async {
       await start(tester);
       await pumpDetail(tester, _pods, api.object(_pods, 'shop', 'api-0')!);
       expect(find.byKey(deleteKey), findsOneWidget);
@@ -531,8 +545,11 @@ void main() {
       await pumpDetail(tester, _pods, seen);
       // Dihapus lalu dibuat ulang (uid baru) setelah panel dimuat.
       api.emit(_pods, seen, event: 'DELETED');
-      api.emit(_pods, _pod('api-0', owners: [_owner('ReplicaSet', 'api-7d9f')])
-        ..['metadata'].remove('resourceVersion'));
+      api.emit(
+        _pods,
+        _pod('api-0', owners: [_owner('ReplicaSet', 'api-7d9f')])
+          ..['metadata'].remove('resourceVersion'),
+      );
       final fresh = api.object(_pods, 'shop', 'api-0')!;
       expect(fresh['metadata']['uid'], isNot(seen['metadata']['uid']));
 
@@ -544,8 +561,10 @@ void main() {
       expect(find.byKey(const Key('kube.action.result')), findsNothing);
       expect(find.textContaining('diganti'), findsWidgets);
       expect(real(), isEmpty);
-      expect(api.object(_pods, 'shop', 'api-0')!['metadata']['uid'],
-          fresh['metadata']['uid']);
+      expect(
+        api.object(_pods, 'shop', 'api-0')!['metadata']['uid'],
+        fresh['metadata']['uid'],
+      );
       expect(refreshed.single!['metadata']['uid'], fresh['metadata']['uid']);
       await stop(tester);
     });
@@ -564,7 +583,11 @@ void main() {
           },
         ]),
       );
-      await pumpDetail(tester, _configMaps, api.object(_configMaps, 'shop', 'cfg')!);
+      await pumpDetail(
+        tester,
+        _configMaps,
+        api.object(_configMaps, 'shop', 'cfg')!,
+      );
       await tester.tap(find.byKey(deleteKey));
       await confirmBoth(tester);
       await waitFor(tester, find.textContaining('sedang dihapus'), 'toast');
@@ -576,7 +599,10 @@ void main() {
       final band = find.byKey(const Key('kube.detail.deleting'));
       expect(band, findsOneWidget);
       expect(
-        find.descendant(of: band, matching: find.textContaining('hegi.test/tahan')),
+        find.descendant(
+          of: band,
+          matching: find.textContaining('hegi.test/tahan'),
+        ),
         findsOneWidget,
       );
       expect(find.textContaining('paksa'), findsNothing);
@@ -591,11 +617,17 @@ void main() {
         seed: (a) => a.addObjects(_namespaces, [namespaceObj('shop')]),
       );
       level = ProtectionLevel.production;
-      await pumpDetail(tester, _namespaces, api.object(_namespaces, null, 'shop')!);
+      await pumpDetail(
+        tester,
+        _namespaces,
+        api.object(_namespaces, null, 'shop')!,
+      );
       await tester.tap(find.byKey(deleteKey));
       await waitFor(tester, find.byKey(dialog), 'dialog');
-      expect(find.textContaining('Semua isi namespace shop ikut terhapus'),
-          findsOneWidget);
+      expect(
+        find.textContaining('Semua isi namespace shop ikut terhapus'),
+        findsOneWidget,
+      );
       expect(find.textContaining('Ketik nama Namespace'), findsOneWidget);
       await tester.enterText(
         find.byKey(const Key('kube.action.typedName')),
@@ -603,8 +635,11 @@ void main() {
       );
       await tester.pump();
       await tester.tap(find.byKey(confirm));
-      await waitFor(tester, find.byKey(const Key('kube.action.dryRunOk')),
-          'dry-run');
+      await waitFor(
+        tester,
+        find.byKey(const Key('kube.action.dryRunOk')),
+        'dry-run',
+      );
       expect(dry().single.uri.path, '/api/v1/namespaces/shop');
       await tester.tap(find.byKey(const Key('kube.action.cancel')));
       await pumpReal(tester);
@@ -613,8 +648,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('PVC: dialog menyebut reclaimPolicy PV yang terikat',
-        (tester) async {
+    testWidgets('PVC: dialog menyebut reclaimPolicy PV yang terikat', (
+      tester,
+    ) async {
       await start(
         tester,
         seed: (a) {
@@ -694,8 +730,9 @@ void main() {
     });
 
     testWidgets('tab cluster: Ctrl+D membuka dialog untuk baris terpilih; '
-        'setelah terhapus panel detail menampilkan "sudah dihapus"',
-        (tester) async {
+        'setelah terhapus panel detail menampilkan "sudah dihapus"', (
+      tester,
+    ) async {
       await start(tester);
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1;

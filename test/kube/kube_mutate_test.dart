@@ -424,24 +424,26 @@ void main() {
       expect(api.requestUris, isEmpty);
     });
 
-    test('dry-run terakhir yang gagal membatalkan dry-run lama yang berhasil',
-        () async {
-      final c = client();
-      final r = labelPod('api-0');
-      final g = await grant(r);
-      await c.mutate(r, grant: g, dryRun: true);
-      api.rejectNextMutation(400, 'BadRequest', 'webhook menolak sekarang');
-      await expectLater(
-        c.mutate(r, grant: g, dryRun: true),
-        throwsA(isA<KubeFailure>()),
-      );
-      final before = api.mutations.length;
-      await expectLater(
-        c.mutate(r, grant: g, dryRun: false),
-        throwsA(isA<AccessDenied>()),
-      );
-      expect(api.mutations.length, before);
-    });
+    test(
+      'dry-run terakhir yang gagal membatalkan dry-run lama yang berhasil',
+      () async {
+        final c = client();
+        final r = labelPod('api-0');
+        final g = await grant(r);
+        await c.mutate(r, grant: g, dryRun: true);
+        api.rejectNextMutation(400, 'BadRequest', 'webhook menolak sekarang');
+        await expectLater(
+          c.mutate(r, grant: g, dryRun: true),
+          throwsA(isA<KubeFailure>()),
+        );
+        final before = api.mutations.length;
+        await expectLater(
+          c.mutate(r, grant: g, dryRun: false),
+          throwsA(isA<AccessDenied>()),
+        );
+        expect(api.mutations.length, before);
+      },
+    );
 
     test('sambungan ditutup sesudah dry-run: permintaan nyata tidak dikirim, '
         'ditolak sebagai tidak terkirim', () async {
@@ -517,8 +519,7 @@ void main() {
       expect(api.object(_pods, 'shop', 'api-0'), isNotNull);
     });
 
-    test('patch tanpa prasyarat uid/resourceVersion ditolak saat dibuat',
-        () {
+    test('patch tanpa prasyarat uid/resourceVersion ditolak saat dibuat', () {
       for (final (kind, body) in <(PatchKind, Object)>[
         (
           PatchKind.merge,
@@ -868,8 +869,11 @@ void main() {
           'dryRun': ['All'],
         },
       });
-      expect(api.object(_pods, 'shop', 'api-0'), isNotNull,
-          reason: 'dry-run tidak boleh mengevakuasi pod');
+      expect(
+        api.object(_pods, 'shop', 'api-0'),
+        isNotNull,
+        reason: 'dry-run tidak boleh mengevakuasi pod',
+      );
       // Body nyata tetap seperti dibuat, dan sidik dry-run-nya cocok.
       expect(jsonDecode(r.bodyText!)['deleteOptions'], {
         'preconditions': {'uid': uid},
@@ -957,9 +961,7 @@ void main() {
         api.rejectNextMutation(code, 'Timeout', 'still processing');
         await expectLater(
           c.mutate(r, grant: g, dryRun: true),
-          throwsA(
-            isA<KubeFailure>().having((f) => f.status, 'status', code),
-          ),
+          throwsA(isA<KubeFailure>().having((f) => f.status, 'status', code)),
         );
       }
     });
@@ -1280,23 +1282,26 @@ void main() {
       expect(real.warnings, hasLength(3));
     });
 
-    test('header Warning pada penolakan ikut di KubeFailure.warnings', () async {
-      final c = client();
-      api.mutationWarnings.add('299 - "field lama sudah usang"');
-      api.rejectNextMutation(422, 'Invalid', 'spec.replicas: Invalid value');
-      final r = labelPod('api-0');
-      final g = await grant(r);
-      await expectLater(
-        c.mutate(r, grant: g, dryRun: true),
-        throwsA(
-          isA<KubeFailure>()
-              .having((f) => f.status, 'status', 422)
-              .having((f) => f.warnings, 'warnings', [
-                'field lama sudah usang',
-              ]),
-        ),
-      );
-    });
+    test(
+      'header Warning pada penolakan ikut di KubeFailure.warnings',
+      () async {
+        final c = client();
+        api.mutationWarnings.add('299 - "field lama sudah usang"');
+        api.rejectNextMutation(422, 'Invalid', 'spec.replicas: Invalid value');
+        final r = labelPod('api-0');
+        final g = await grant(r);
+        await expectLater(
+          c.mutate(r, grant: g, dryRun: true),
+          throwsA(
+            isA<KubeFailure>().having((f) => f.status, 'status', 422).having(
+              (f) => f.warnings,
+              'warnings',
+              ['field lama sudah usang'],
+            ),
+          ),
+        );
+      },
+    );
   });
 
   test('token tidak pernah ada di URL, pesan, atau galat', () async {

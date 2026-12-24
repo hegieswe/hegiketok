@@ -149,10 +149,7 @@ class CronSchedule {
       if (step > 1) star = false;
     }
     if (start > end) return null;
-    return (
-      values: {for (var v = start; v <= end; v += step) v},
-      star: star,
-    );
+    return (values: {for (var v = start; v <= end; v += step) v}, star: star);
   }
 
   bool _dayMatches(DateTime d) {

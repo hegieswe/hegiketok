@@ -245,7 +245,8 @@ void main() {
       await start(tester);
       await host(tester);
       await openEditor(tester);
-      final edited = text(tester).text.replaceFirst('replicas: 2', 'replicas: 5');
+      final edited = text(tester).text
+          .replaceFirst('replicas: 2', 'replicas: 5');
       await type(tester, edited);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
@@ -265,12 +266,14 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('YAML tidak sah: baris dan pesan, tidak ada yang dikirim',
-        (tester) async {
+    testWidgets('YAML tidak sah: baris dan pesan, tidak ada yang dikirim', (
+      tester,
+    ) async {
       await start(tester);
       await host(tester);
       await openEditor(tester);
-      final edited = text(tester).text.replaceFirst('replicas: 2', 'replicas: [2');
+      final edited = text(tester).text
+          .replaceFirst('replicas: 2', 'replicas: [2');
       await type(tester, edited);
       await tester.tap(find.byKey(const Key('kube.yaml.save')));
       await tester.pumpAndSettle();
@@ -324,8 +327,11 @@ void main() {
       await start(tester);
       await host(tester);
       await openEditor(tester);
-      final rv = api.object(_deployments, 'shop', 'api')!['metadata']
-          ['resourceVersion'];
+      final rv = api.object(
+        _deployments,
+        'shop',
+        'api',
+      )!['metadata']['resourceVersion'];
       await type(
         tester,
         text(tester).text.replaceFirst('replicas: 2', 'replicas: 3'),
@@ -352,10 +358,7 @@ void main() {
         'metadata': {'resourceVersion': rv},
         'spec': {'replicas': 3},
       });
-      expect(
-        api.object(_deployments, 'shop', 'api')!['spec']['replicas'],
-        3,
-      );
+      expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 3);
       await tester.pump(const Duration(seconds: 5));
       await stop(tester);
     });
@@ -365,15 +368,18 @@ void main() {
       await start(tester);
       await host(tester);
       await openEditor(tester);
-      final edited =
-          text(tester).text.replaceFirst('replicas: 2', 'replicas: 3');
+      final edited = text(tester).text
+          .replaceFirst('replicas: 2', 'replicas: 3');
       await type(tester, edited);
       // Orang lain mengubah objeknya sesudah editor dibuka.
       final other = api.object(_deployments, 'shop', 'api')!;
       (other['metadata']['labels'] as Map)['versi'] = 'baru';
       api.emit(_deployments, other);
-      final newRv = api.object(_deployments, 'shop', 'api')!['metadata']
-          ['resourceVersion'];
+      final newRv = api.object(
+        _deployments,
+        'shop',
+        'api',
+      )!['metadata']['resourceVersion'];
 
       await tester.tap(find.byKey(const Key('kube.yaml.save')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
@@ -510,9 +516,10 @@ void main() {
       );
       // Selain di kolom editor (milik pengguna), nilai baru tidak tampil.
       final shown = [
-        for (final e in find
-            .descendant(of: dialog, matching: find.byType(RichText))
-            .evaluate())
+        for (final e
+            in find
+                .descendant(of: dialog, matching: find.byType(RichText))
+                .evaluate())
           (e.widget as RichText).text.toPlainText(),
       ].join('\n');
       for (final leak in [_newB64, _newPw, _pw, _pwB64]) {
@@ -574,8 +581,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('mode hanya-baca global: nonaktif dengan alasan',
-        (tester) async {
+    testWidgets('mode hanya-baca global: nonaktif dengan alasan', (
+      tester,
+    ) async {
       await start(tester);
       globalReadOnly = true;
       await pumpButton(tester);
@@ -593,8 +601,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('objek lebih dari 1 MB: nonaktif dengan alasan',
-        (tester) async {
+    testWidgets('objek lebih dari 1 MB: nonaktif dengan alasan', (
+      tester,
+    ) async {
       await start(tester);
       final big = api.object(_deployments, 'shop', 'api')!
         ..['spec']['catatan'] = 'x' * (1024 * 1024);
@@ -616,7 +625,10 @@ void main() {
   });
 
   group('tab YAML panel detail', () {
-    Future<void> pumpDetail(WidgetTester tester, {ActionRunner? withRunner}) async {
+    Future<void> pumpDetail(
+      WidgetTester tester, {
+      ActionRunner? withRunner,
+    }) async {
       tester.view.physicalSize = const Size(700, 800);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -689,8 +701,7 @@ void main() {
                       query: '',
                       selectedKey: selected,
                       onHighlight: (k) => setState(() => selected = k),
-                      onSelect: (o) =>
-                          setState(() => selected = objectKey(o)),
+                      onSelect: (o) => setState(() => selected = objectKey(o)),
                       onEdit: (o) => edits.add(objectKey(o)),
                     ),
                   ),
@@ -714,8 +725,7 @@ void main() {
     });
   });
 
-  test('editSpec: aksi pengubah, verb patch, diff dan catatan tanpa nilai',
-      () {
+  test('editSpec: aksi pengubah, verb patch, diff dan catatan tanpa nilai', () {
     final base = EditBase.fromRaw(
       {..._secret(), 'apiVersion': 'v1', 'kind': 'Secret'}
         ..['metadata'] = {

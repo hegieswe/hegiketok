@@ -467,11 +467,9 @@ void main() {
         'persetujuannya', () async {
       final plan0 = plan();
       final cordon = cordonSpec(node(), on: true);
-      final (:approval, :refused) = await runner.approveScoped(
-        _Ctx(),
-        cordon,
-        [for (final p in plan0.evict) evictionSpec(p, node: _node)],
-      );
+      final (:approval, :refused) = await runner.approveScoped(_Ctx(), cordon, [
+        for (final p in plan0.evict) evictionSpec(p, node: _node),
+      ]);
       expect(approval, isNull);
       expect(refused, isA<ActionDenied>());
       expect(ui.asked, isEmpty);

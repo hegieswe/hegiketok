@@ -31,14 +31,11 @@ const _lastApplied = 'kubectl.kubernetes.io/last-applied-configuration';
 /// dan `status`; nilai Secret (jenis `Secret` dari grup mana pun) diganti
 /// [kMaskedValue].
 class EditBase {
-  EditBase.fromRaw(
-    Map<String, dynamic> raw, {
-    String? apiVersion,
-    String? kind,
-  }) : this._(
-         _shownOf(raw, apiVersion, kind),
-         hiddenAnnotations: _hasLastApplied(raw),
-       );
+  EditBase.fromRaw(Map<String, dynamic> raw, {String? apiVersion, String? kind})
+    : this._(
+        _shownOf(raw, apiVersion, kind),
+        hiddenAnnotations: _hasLastApplied(raw),
+      );
 
   EditBase._(this.shown, {required this.hiddenAnnotations})
     : text = toYaml(shown),
@@ -174,9 +171,7 @@ class EditOk extends EditCheck {
       out = v.length >= 4
           ? out.replaceAll(v, kMaskedValue)
           : out.replaceAll(
-              RegExp(
-                '(?<![A-Za-z0-9])${RegExp.escape(v)}(?![A-Za-z0-9])',
-              ),
+              RegExp('(?<![A-Za-z0-9])${RegExp.escape(v)}(?![A-Za-z0-9])'),
               kMaskedValue,
             );
     }
@@ -557,8 +552,7 @@ String? _markerAt(Object? v, String path) {
   return null;
 }
 
-bool _hasList(Object? v) =>
-    v is List || (v is Map && v.values.any(_hasList));
+bool _hasList(Object? v) => v is List || (v is Map && v.values.any(_hasList));
 
 final _base64 = RegExp(
   r'^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$',
@@ -678,7 +672,9 @@ Map<String, dynamic> _redacted(
     if (v is Map) {
       out[field] = {
         for (final e in v.entries)
-          e.key: old is Map && old[e.key] == kMaskedValue &&
+          e.key:
+              old is Map &&
+                  old[e.key] == kMaskedValue &&
                   e.value == kMaskedValue
               ? kMaskedValue
               : kSecretChanged,

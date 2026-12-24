@@ -235,9 +235,7 @@ void main() {
       _nodes,
       name: 'k3d-hegilab-agent-1',
       body: {
-        'metadata': {
-          'uid': metaOf(_nodes, null, 'k3d-hegilab-agent-1', 'uid'),
-        },
+        'metadata': {'uid': metaOf(_nodes, null, 'k3d-hegilab-agent-1', 'uid')},
         'spec': {'unschedulable': true},
       },
     ),
@@ -325,16 +323,24 @@ void main() {
       expect(api.accessReviews.single['subresource'], 'status');
     });
 
-    test('Hati-hati: mutate satu klik biasa, destructive konfirmasi tegas',
-        () async {
-      await runner.run(c, scale(3));
-      final first = ui.asked.first.decision;
-      expect(first, isA<NeedsClick>().having((d) => d.strict, 'strict', false));
-      ui.asked.clear();
-      await runner.run(c, deletePod('api-1'));
-      final second = ui.asked.first.decision;
-      expect(second, isA<NeedsClick>().having((d) => d.strict, 'strict', true));
-    });
+    test(
+      'Hati-hati: mutate satu klik biasa, destructive konfirmasi tegas',
+      () async {
+        await runner.run(c, scale(3));
+        final first = ui.asked.first.decision;
+        expect(
+          first,
+          isA<NeedsClick>().having((d) => d.strict, 'strict', false),
+        );
+        ui.asked.clear();
+        await runner.run(c, deletePod('api-1'));
+        final second = ui.asked.first.decision;
+        expect(
+          second,
+          isA<NeedsClick>().having((d) => d.strict, 'strict', true),
+        );
+      },
+    );
 
     test('Produksi: nama objek diketik; cluster ditandai Produksi', () async {
       level = ProtectionLevel.production;
@@ -352,15 +358,17 @@ void main() {
       expect(real(), hasLength(1));
     });
 
-    test('Produksi: nama yang salah tidak memberi izin dan tidak mencatat',
-        () async {
-      level = ProtectionLevel.production;
-      ui.answers.add((_) async => const TypedName('k3d-hegilab-agent-2'));
-      final r = await runner.run(c, cordon());
-      expect(r, isA<ActionDenied>());
-      expect(api.mutations, isEmpty);
-      expect(logLines(), isEmpty);
-    });
+    test(
+      'Produksi: nama yang salah tidak memberi izin dan tidak mencatat',
+      () async {
+        level = ProtectionLevel.production;
+        ui.answers.add((_) async => const TypedName('k3d-hegilab-agent-2'));
+        final r = await runner.run(c, cordon());
+        expect(r, isA<ActionDenied>());
+        expect(api.mutations, isEmpty);
+        expect(logLines(), isEmpty);
+      },
+    );
   });
 
   group('ditolak sebelum ditanya', () {
@@ -386,13 +394,15 @@ void main() {
       expect(reason, contains('shop'));
     });
 
-    test('RBAC menolak resource tingkat cluster: disebut tingkat cluster',
-        () async {
-      api.accessPolicy = (a) => a['resource'] != 'nodes';
-      final reason = await runner.deniedReason(cordon());
-      expect(reason, contains('patch nodes'));
-      expect(reason, contains('tingkat cluster'));
-    });
+    test(
+      'RBAC menolak resource tingkat cluster: disebut tingkat cluster',
+      () async {
+        api.accessPolicy = (a) => a['resource'] != 'nodes';
+        final reason = await runner.deniedReason(cordon());
+        expect(reason, contains('patch nodes'));
+        expect(reason, contains('tingkat cluster'));
+      },
+    );
 
     test('RBAC boleh: deniedReason null', () async {
       expect(await runner.deniedReason(deletePod('api-0')), isNull);
@@ -407,61 +417,63 @@ void main() {
       );
       globalReadOnly = false;
       level = ProtectionLevel.readOnly;
-      expect(
-        await runner.deniedReason(scale(1)),
-        contains('Hanya-baca'),
-      );
+      expect(await runner.deniedReason(scale(1)), contains('Hanya-baca'));
       final r = await runner.run(c, scale(1));
       expect(r, isA<ActionDenied>());
       expect(api.accessReviews, isEmpty);
       expect(api.mutations, isEmpty);
     });
 
-    test('catatan tidak bisa dibuka: aksi tidak dijalankan, dengan alasan',
-        () async {
-      final broken = ActionRunner(
-        session,
-        access,
-        () async =>
-            throw const ActionLogUnavailable('Catatan aksi tidak bisa dibuka.'),
-        ui: ui,
-      );
-      addTearDown(broken.dispose);
-      final r = await broken.run(c, scale(3));
-      expect(
-        r,
-        isA<ActionDenied>().having(
-          (d) => d.reason,
-          'reason',
-          contains('Catatan aksi tidak bisa dibuka'),
-        ),
-      );
-      expect(ui.asked, isEmpty);
-      expect(api.mutations, isEmpty);
-    });
+    test(
+      'catatan tidak bisa dibuka: aksi tidak dijalankan, dengan alasan',
+      () async {
+        final broken = ActionRunner(
+          session,
+          access,
+          () async => throw const ActionLogUnavailable(
+            'Catatan aksi tidak bisa dibuka.',
+          ),
+          ui: ui,
+        );
+        addTearDown(broken.dispose);
+        final r = await broken.run(c, scale(3));
+        expect(
+          r,
+          isA<ActionDenied>().having(
+            (d) => d.reason,
+            'reason',
+            contains('Catatan aksi tidak bisa dibuka'),
+          ),
+        );
+        expect(ui.asked, isEmpty);
+        expect(api.mutations, isEmpty);
+      },
+    );
 
-    test('catatan tidak bisa ditulis: tidak ada dry-run atau permintaan nyata',
-        () async {
-      File('${dir.path}/bukan-folder').writeAsStringSync('x');
-      final broken = ActionRunner(
-        session,
-        access,
-        () async => ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl'),
-        ui: ui,
-      );
-      addTearDown(broken.dispose);
-      final r = await broken.run(c, scale(3));
-      expect(
-        r,
-        isA<ActionDenied>().having(
-          (d) => d.reason,
-          'reason',
-          contains('tidak dijalankan'),
-        ),
-      );
-      expect(api.mutations, isEmpty);
-      expect(ui.shown.single, isA<ActionDenied>());
-    });
+    test(
+      'catatan tidak bisa ditulis: tidak ada dry-run atau permintaan nyata',
+      () async {
+        File('${dir.path}/bukan-folder').writeAsStringSync('x');
+        final broken = ActionRunner(
+          session,
+          access,
+          () async => ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl'),
+          ui: ui,
+        );
+        addTearDown(broken.dispose);
+        final r = await broken.run(c, scale(3));
+        expect(
+          r,
+          isA<ActionDenied>().having(
+            (d) => d.reason,
+            'reason',
+            contains('tidak dijalankan'),
+          ),
+        );
+        expect(api.mutations, isEmpty);
+        expect(ui.shown.single, isA<ActionDenied>());
+      },
+    );
   });
 
   group('dry-run ditolak', () {
@@ -533,97 +545,118 @@ void main() {
     });
   });
 
-  group('keadaan berubah sebelum permintaan nyata: tidak ada yang terkirim', () {
-    Future<void> changeAtResult(void Function() change) async {
-      ui.onAsk = (a) {
-        if (a.dryRun != null) change();
-      };
-      final r = await runner.run(c, scale(4));
-      expect(r, isA<ActionDenied>(), reason: '$r');
-      expect(api.mutations.map((m) => m.dryRun), [true]);
-      expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 2);
-      expect(
-        logLines().where((l) => l['t'] == 'begin' && l['dryRun'] == false),
-        isEmpty,
+  group(
+    'keadaan berubah sebelum permintaan nyata: tidak ada yang terkirim',
+    () {
+      Future<void> changeAtResult(void Function() change) async {
+        ui.onAsk = (a) {
+          if (a.dryRun != null) change();
+        };
+        final r = await runner.run(c, scale(4));
+        expect(r, isA<ActionDenied>(), reason: '$r');
+        expect(api.mutations.map((m) => m.dryRun), [true]);
+        expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 2);
+        expect(
+          logLines().where((l) => l['t'] == 'begin' && l['dryRun'] == false),
+          isEmpty,
+        );
+        expect(ui.shown.single, isA<ActionDenied>());
+      }
+
+      test(
+        'mode hanya-baca global menyala selagi dialog hasil terbuka',
+        () => changeAtResult(() => globalReadOnly = true),
       );
-      expect(ui.shown.single, isA<ActionDenied>());
-    }
 
-    test('mode hanya-baca global menyala selagi dialog hasil terbuka',
-        () => changeAtResult(() => globalReadOnly = true));
+      test(
+        'tingkat naik ke Produksi selagi dialog hasil terbuka',
+        () => changeAtResult(() => level = ProtectionLevel.production),
+      );
 
-    test('tingkat naik ke Produksi selagi dialog hasil terbuka',
-        () => changeAtResult(() => level = ProtectionLevel.production));
+      test(
+        'tingkat menjadi Hanya-baca selagi dialog hasil terbuka',
+        () => changeAtResult(() => level = ProtectionLevel.readOnly),
+      );
 
-    test('tingkat menjadi Hanya-baca selagi dialog hasil terbuka',
-        () => changeAtResult(() => level = ProtectionLevel.readOnly));
+      test(
+        'server tab berganti selagi dialog hasil terbuka',
+        () => changeAtResult(() => route = 'jalur-2'),
+      );
 
-    test('server tab berganti selagi dialog hasil terbuka',
-        () => changeAtResult(() => route = 'jalur-2'));
+      test('mode global menyala selagi dialog izin terbuka: tidak dicatat, '
+          'tidak ada dry-run', () async {
+        ui.onAsk = (_) => globalReadOnly = true;
+        final r = await runner.run(c, scale(4));
+        expect(r, isA<ActionDenied>());
+        expect(api.mutations, isEmpty);
+        expect(logLines(), isEmpty);
+      });
 
-    test('mode global menyala selagi dialog izin terbuka: tidak dicatat, '
-        'tidak ada dry-run', () async {
-      ui.onAsk = (_) => globalReadOnly = true;
+      test('server berganti selagi dialog izin terbuka', () async {
+        ui.onAsk = (_) => route = 'jalur-2';
+        final r = await runner.run(c, scale(4));
+        expect(r, isA<ActionDenied>());
+        expect(api.mutations, isEmpty);
+      });
+
+      test('tingkat naik ke Produksi selagi dry-run berjalan: hasil dry-run '
+          'tidak ditawarkan, karena izinnya toh tidak akan lolos', () async {
+        ui.onAsk = (a) {
+          if (a.dryRun != null) return;
+          api.latency = const Duration(milliseconds: 300);
+          unawaited(
+            Future<void>.delayed(
+              const Duration(milliseconds: 100),
+              () => level = ProtectionLevel.production,
+            ),
+          );
+        };
+        final r = await runner.run(c, scale(4));
+        expect(r, isA<ActionDenied>(), reason: '$r');
+        expect((r as ActionDenied).reason, contains('diketik'));
+        expect(
+          ui.asked,
+          hasLength(1),
+          reason: 'hasil dry-run tidak ditawarkan',
+        );
+        expect(real(), isEmpty);
+      });
+
+      test('mode global menyala selagi dry-run berjalan', () async {
+        ui.onAsk = (a) {
+          if (a.dryRun != null) return;
+          // Dry-run dikirim sesudah dialog izin; servernya lambat menjawab.
+          api.latency = const Duration(milliseconds: 300);
+          unawaited(
+            Future<void>.delayed(
+              const Duration(milliseconds: 100),
+              () => globalReadOnly = true,
+            ),
+          );
+        };
+        final r = await runner.run(c, scale(4));
+        expect(r, isA<ActionDenied>());
+        expect(api.mutations.map((m) => m.dryRun), [true]);
+        expect(
+          ui.asked,
+          hasLength(1),
+          reason: 'hasil dry-run tidak ditawarkan',
+        );
+      });
+    },
+  );
+
+  test(
+    'batal di dialog izin: tidak dicatat dan tidak ada yang dikirim',
+    () async {
+      ui.answers.add((_) async => null);
       final r = await runner.run(c, scale(4));
-      expect(r, isA<ActionDenied>());
+      expect(r, isA<ActionCancelled>());
       expect(api.mutations, isEmpty);
       expect(logLines(), isEmpty);
-    });
-
-    test('server berganti selagi dialog izin terbuka', () async {
-      ui.onAsk = (_) => route = 'jalur-2';
-      final r = await runner.run(c, scale(4));
-      expect(r, isA<ActionDenied>());
-      expect(api.mutations, isEmpty);
-    });
-
-    test('tingkat naik ke Produksi selagi dry-run berjalan: hasil dry-run '
-        'tidak ditawarkan, karena izinnya toh tidak akan lolos', () async {
-      ui.onAsk = (a) {
-        if (a.dryRun != null) return;
-        api.latency = const Duration(milliseconds: 300);
-        unawaited(
-          Future<void>.delayed(
-            const Duration(milliseconds: 100),
-            () => level = ProtectionLevel.production,
-          ),
-        );
-      };
-      final r = await runner.run(c, scale(4));
-      expect(r, isA<ActionDenied>(), reason: '$r');
-      expect((r as ActionDenied).reason, contains('diketik'));
-      expect(ui.asked, hasLength(1), reason: 'hasil dry-run tidak ditawarkan');
-      expect(real(), isEmpty);
-    });
-
-    test('mode global menyala selagi dry-run berjalan', () async {
-      ui.onAsk = (a) {
-        if (a.dryRun != null) return;
-        // Dry-run dikirim sesudah dialog izin; servernya lambat menjawab.
-        api.latency = const Duration(milliseconds: 300);
-        unawaited(
-          Future<void>.delayed(
-            const Duration(milliseconds: 100),
-            () => globalReadOnly = true,
-          ),
-        );
-      };
-      final r = await runner.run(c, scale(4));
-      expect(r, isA<ActionDenied>());
-      expect(api.mutations.map((m) => m.dryRun), [true]);
-      expect(ui.asked, hasLength(1), reason: 'hasil dry-run tidak ditawarkan');
-    });
-  });
-
-  test('batal di dialog izin: tidak dicatat dan tidak ada yang dikirim',
-      () async {
-    ui.answers.add((_) async => null);
-    final r = await runner.run(c, scale(4));
-    expect(r, isA<ActionCancelled>());
-    expect(api.mutations, isEmpty);
-    expect(logLines(), isEmpty);
-    expect(ui.shown, isEmpty);
-  });
+      expect(ui.shown, isEmpty);
+    },
+  );
 
   test('batal di dialog hasil dry-run: tidak ada permintaan nyata', () async {
     ui.answers
@@ -690,22 +723,28 @@ void main() {
     );
   });
 
-  test('server menolak permintaan nyata (409): gagal, catatan failed',
-      () async {
-    ui.onAsk = (a) {
-      if (a.dryRun != null) {
-        api.rejectNextMutation(409, 'Conflict', 'the object has been modified');
-      }
-    };
-    final r = await runner.run(c, scale(7));
-    expect(
-      r,
-      isA<ActionFailed>()
-          .having((f) => f.dryRun, 'dryRun', isFalse)
-          .having((f) => f.failure.kind, 'kind', KubeFailureKind.conflict),
-    );
-    expect(logLines().last['outcome'], 'failed');
-  });
+  test(
+    'server menolak permintaan nyata (409): gagal, catatan failed',
+    () async {
+      ui.onAsk = (a) {
+        if (a.dryRun != null) {
+          api.rejectNextMutation(
+            409,
+            'Conflict',
+            'the object has been modified',
+          );
+        }
+      };
+      final r = await runner.run(c, scale(7));
+      expect(
+        r,
+        isA<ActionFailed>()
+            .having((f) => f.dryRun, 'dryRun', isFalse)
+            .having((f) => f.failure.kind, 'kind', KubeFailureKind.conflict),
+      );
+      expect(logLines().last['outcome'], 'failed');
+    },
+  );
 
   test('hasil tidak bisa dicatat setelah dry-run gagal: pesannya tidak '
       'menyebut aksinya sudah dijalankan', () async {
@@ -725,9 +764,12 @@ void main() {
   Future<ActionRunner> brokenAfterDryRun() async {
     // Catatan rusak hanya untuk hasil permintaan nyata.
     var finishes = 0;
-    final log2 = _CountingLog(logPath, onFinish: () {
-      if (++finishes == 2) throw const ActionLogUnavailable('-');
-    });
+    final log2 = _CountingLog(
+      logPath,
+      onFinish: () {
+        if (++finishes == 2) throw const ActionLogUnavailable('-');
+      },
+    );
     final broken = ActionRunner(
       session,
       access,
@@ -765,9 +807,12 @@ void main() {
   test('galat lain saat mencatat keberhasilan tidak membuat perubahan yang '
       'sudah diterapkan dilaporkan gagal', () async {
     var finishes = 0;
-    final log2 = _CountingLog(logPath, onFinish: () {
-      if (++finishes == 2) throw StateError('disk penuh');
-    });
+    final log2 = _CountingLog(
+      logPath,
+      onFinish: () {
+        if (++finishes == 2) throw StateError('disk penuh');
+      },
+    );
     final r2 = ActionRunner(session, access, () async => log2, ui: ui);
     addTearDown(r2.dispose);
     final r = await r2.run(c, scale(3));
@@ -792,28 +837,33 @@ void main() {
     expect(last['outcome'], 'cancelled');
   });
 
-  test('hasil tidak bisa dicatat setelah dry-run berhasil: tidak dilanjutkan',
-      () async {
-    final broken = ActionRunner(
-      session,
-      access,
-      () async => _BrokenFinishLog(logPath),
-      ui: ui,
-    );
-    addTearDown(broken.dispose);
-    final r = await broken.run(c, scale(3));
-    expect(r, isA<ActionDenied>());
-    expect(real(), isEmpty);
-  });
+  test(
+    'hasil tidak bisa dicatat setelah dry-run berhasil: tidak dilanjutkan',
+    () async {
+      final broken = ActionRunner(
+        session,
+        access,
+        () async => _BrokenFinishLog(logPath),
+        ui: ui,
+      );
+      addTearDown(broken.dispose);
+      final r = await broken.run(c, scale(3));
+      expect(r, isA<ActionDenied>());
+      expect(real(), isEmpty);
+    },
+  );
 
   test('hasil tidak bisa dicatat setelah permintaan nyata: selesai, dengan '
       'peringatan bahwa aksinya sudah dikirim', () async {
     var finishes = 0;
-    final log2 = _CountingLog(logPath, onFinish: () {
-      if (++finishes == 2) {
-        throw const ActionLogUnavailable('catatan rusak: sudah dikirim');
-      }
-    });
+    final log2 = _CountingLog(
+      logPath,
+      onFinish: () {
+        if (++finishes == 2) {
+          throw const ActionLogUnavailable('catatan rusak: sudah dikirim');
+        }
+      },
+    );
     final r2 = ActionRunner(session, access, () async => log2, ui: ui);
     addTearDown(r2.dispose);
     final r = await r2.run(c, scale(3));
@@ -851,21 +901,23 @@ void main() {
     expect(api.mutations, isEmpty);
   });
 
-  test('beginPrepare: satu alur bersiap per tab; melepas boleh berulang',
-      () async {
-    final ready = runner.beginPrepare();
-    expect(ready, isNotNull);
-    expect(runner.preparing, isTrue);
-    expect(runner.beginPrepare(), isNull);
-    ready!();
-    expect(runner.preparing, isFalse);
-    final again = runner.beginPrepare();
-    expect(again, isNotNull);
-    ready();
-    expect(runner.preparing, isTrue, reason: 'pelepas lama tidak berlaku');
-    again!();
-    expect(runner.preparing, isFalse);
-  });
+  test(
+    'beginPrepare: satu alur bersiap per tab; melepas boleh berulang',
+    () async {
+      final ready = runner.beginPrepare();
+      expect(ready, isNotNull);
+      expect(runner.preparing, isTrue);
+      expect(runner.beginPrepare(), isNull);
+      ready!();
+      expect(runner.preparing, isFalse);
+      final again = runner.beginPrepare();
+      expect(again, isNotNull);
+      ready();
+      expect(runner.preparing, isTrue, reason: 'pelepas lama tidak berlaku');
+      again!();
+      expect(runner.preparing, isFalse);
+    },
+  );
 
   test('build yang tidak cocok dengan spec ditolak sebelum apa pun', () async {
     final s = scale(3);

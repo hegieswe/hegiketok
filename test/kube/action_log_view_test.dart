@@ -239,9 +239,11 @@ void main() {
           .first,
     );
     await tester.tap(entry);
-    for (var i = 0;
-        i < 100 && find.textContaining('tidak terbaca').evaluate().isEmpty;
-        i++) {
+    for (
+      var i = 0;
+      i < 100 && find.textContaining('tidak terbaca').evaluate().isEmpty;
+      i++
+    ) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 10)),
       );

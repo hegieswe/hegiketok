@@ -245,7 +245,11 @@ void main() {
   group('tombol di panel detail', () {
     testWidgets('Deployment: Restart, Scale, Rollback', (tester) async {
       await start(tester);
-      await pumpDetail(tester, _deployments, api.object(_deployments, 'shop', 'api')!);
+      await pumpDetail(
+        tester,
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!,
+      );
       for (final k in ['restart', 'scale', 'rollback']) {
         expect(find.byKey(Key('kube.workload.$k')), findsOneWidget, reason: k);
       }
@@ -253,8 +257,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Pod: Restart nonaktif dengan alasan; tanpa Scale/Rollback',
-        (tester) async {
+    testWidgets('Pod: Restart nonaktif dengan alasan; tanpa Scale/Rollback', (
+      tester,
+    ) async {
       await start(
         tester,
         seed: (a) => a.addObjects(_pods, [
@@ -266,8 +271,10 @@ void main() {
       );
       await pumpDetail(tester, _pods, api.object(_pods, 'shop', 'api-0')!);
       expect(find.byKey(const Key('kube.workload.restart')), findsOneWidget);
-      expect(tipOf(tester, const Key('kube.workload.restart')),
-          contains('Hapus pod'));
+      expect(
+        tipOf(tester, const Key('kube.workload.restart')),
+        contains('Hapus pod'),
+      );
       expect(find.byKey(const Key('kube.workload.scale')), findsNothing);
       expect(find.byKey(const Key('kube.workload.rollback')), findsNothing);
       await stop(tester);
@@ -280,8 +287,10 @@ void main() {
         _replicaSets,
         api.object(_replicaSets, 'shop', 'api-h3')!,
       );
-      expect(tipOf(tester, const Key('kube.workload.restart')),
-          contains('Deployment'));
+      expect(
+        tipOf(tester, const Key('kube.workload.restart')),
+        contains('Deployment'),
+      );
       expect(find.byKey(const Key('kube.workload.scale')), findsOneWidget);
       expect(find.byKey(const Key('kube.workload.rollback')), findsNothing);
       await stop(tester);
@@ -296,45 +305,67 @@ void main() {
           },
         ]),
       );
-      await pumpDetail(tester, _configMaps, api.object(_configMaps, 'shop', 'cfg')!);
+      await pumpDetail(
+        tester,
+        _configMaps,
+        api.object(_configMaps, 'shop', 'cfg')!,
+      );
       for (final k in ['restart', 'scale', 'rollback']) {
         expect(find.byKey(Key('kube.workload.$k')), findsNothing, reason: k);
       }
       await stop(tester);
     });
 
-    testWidgets('Deployment di-pause: Restart nonaktif, sebut spec.paused',
-        (tester) async {
+    testWidgets('Deployment di-pause: Restart nonaktif, sebut spec.paused', (
+      tester,
+    ) async {
       await start(tester);
       final o = api.object(_deployments, 'shop', 'api')!
         ..['spec']['paused'] = true;
       await pumpDetail(tester, _deployments, o);
-      expect(tipOf(tester, const Key('kube.workload.restart')),
-          contains('spec.paused'));
+      expect(
+        tipOf(tester, const Key('kube.workload.restart')),
+        contains('spec.paused'),
+      );
       await stop(tester);
     });
 
-    testWidgets('Hanya-baca: semua nonaktif dengan alasan, tetap terlihat',
-        (tester) async {
+    testWidgets('Hanya-baca: semua nonaktif dengan alasan, tetap terlihat', (
+      tester,
+    ) async {
       await start(tester);
       level = ProtectionLevel.readOnly;
-      await pumpDetail(tester, _deployments, api.object(_deployments, 'shop', 'api')!);
+      await pumpDetail(
+        tester,
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!,
+      );
       for (final k in ['restart', 'scale', 'rollback']) {
-        expect(tipOf(tester, Key('kube.workload.$k')), contains('Hanya-baca'),
-            reason: k);
+        expect(
+          tipOf(tester, Key('kube.workload.$k')),
+          contains('Hanya-baca'),
+          reason: k,
+        );
       }
       await stop(tester);
     });
 
-    testWidgets('tanpa izin patch deployments/scale: Scale menyebutnya',
-        (tester) async {
+    testWidgets('tanpa izin patch deployments/scale: Scale menyebutnya', (
+      tester,
+    ) async {
       await start(tester);
       api.accessPolicy = (a) => a['subresource'] != 'scale';
-      await pumpDetail(tester, _deployments, api.object(_deployments, 'shop', 'api')!);
+      await pumpDetail(
+        tester,
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!,
+      );
       await pumpUntil(
         tester,
-        () => tipOf(tester, const Key('kube.workload.scale'))
-            .contains('deployments/scale'),
+        () => tipOf(
+          tester,
+          const Key('kube.workload.scale'),
+        ).contains('deployments/scale'),
         reason: 'alasan RBAC',
       );
       await stop(tester);
@@ -348,17 +379,14 @@ void main() {
       await pumpDetail(tester, _deployments, o);
       await tester.tap(find.byKey(const Key('kube.workload.restart')));
       await confirmBothSteps(tester);
-      await pumpUntil(
-        tester,
-        () => !runner.busy,
-        reason: 'aksi selesai',
-      );
+      await pumpUntil(tester, () => !runner.busy, reason: 'aksi selesai');
       expect(dry(), hasLength(1));
       expect(real(), hasLength(1));
       final body = jsonDecode(real().single.body) as Map<String, dynamic>;
       expect(body['metadata'], {'uid': uid});
-      final at = body['spec']['template']['metadata']['annotations'][kRestartedAt]
-          as String;
+      final at =
+          body['spec']['template']['metadata']['annotations'][kRestartedAt]
+              as String;
       expect(at, matches(RegExp(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')));
       expect(
         DateTime.parse(at).difference(DateTime.now().toUtc()).abs(),
@@ -366,11 +394,18 @@ void main() {
       );
       expect(real().single.contentType, 'application/merge-patch+json');
       final stored = api.object(_deployments, 'shop', 'api')!;
-      expect(stored['spec']['template']['metadata']['annotations'][kRestartedAt],
-          at);
+      expect(
+        stored['spec']['template']['metadata']['annotations'][kRestartedAt],
+        at,
+      );
       final log = logLines();
-      expect([for (final l in log) if (l['outcome'] == 'started') l['dryRun']],
-          [true, false]);
+      expect(
+        [
+          for (final l in log)
+            if (l['outcome'] == 'started') l['dryRun'],
+        ],
+        [true, false],
+      );
       expect(log.where((l) => l['outcome'] == 'succeeded'), hasLength(2));
       expect(log.first['detail'], contains('Restart Deployment api'));
       await stop(tester);
@@ -389,16 +424,18 @@ void main() {
       await pumpUntil(tester, () => !runner.busy, reason: 'aksi selesai');
       expect(real(), hasLength(1));
       expect(
-        api.object(_deployments, 'shop', 'api')!['spec']['template']
-            ['metadata']['annotations'],
+        api.object(
+          _deployments,
+          'shop',
+          'api',
+        )!['spec']['template']['metadata']['annotations'],
         contains(kRestartedAt),
       );
       await stop(tester);
     });
 
     testWidgets('Restart: objek sudah diganti (uid lain, nama sama) → '
-        'ditolak sebagai objek diganti, tidak ada yang diubah',
-        (tester) async {
+        'ditolak sebagai objek diganti, tidak ada yang diubah', (tester) async {
       await start(tester);
       final seen = api.object(_deployments, 'shop', 'api')!;
       api.emit(_deployments, seen, event: 'DELETED');
@@ -415,8 +452,11 @@ void main() {
       expect(dry().single.body, contains('"uid":"dep-uid"'));
       expect(real(), isEmpty);
       expect(
-        api.object(_deployments, 'shop', 'api')!['spec']['template']
-            ['metadata'],
+        api.object(
+          _deployments,
+          'shop',
+          'api',
+        )!['spec']['template']['metadata'],
         isNot(contains('annotations')),
       );
       await tester.tap(find.byKey(const Key('kube.action.resultClose')));
@@ -452,8 +492,9 @@ void main() {
     }
 
     testWidgets('tingkat dinaikkan ke Hanya-baca selagi dialog terbuka: '
-        'Scale nonaktif dengan alasan, kembali aktif saat diturunkan',
-        (tester) async {
+        'Scale nonaktif dengan alasan, kembali aktif saat diturunkan', (
+      tester,
+    ) async {
       await start(tester);
       await open(tester);
       await enter(tester, '3');
@@ -486,12 +527,18 @@ void main() {
       );
       expect(field.controller!.text, '2');
       expect(submit(tester).onPressed, isNull);
-      expect(find.textContaining('Sama dengan jumlah sekarang'), findsOneWidget);
+      expect(
+        find.textContaining('Sama dengan jumlah sekarang'),
+        findsOneWidget,
+      );
       for (final bad in ['-1', 'tiga', '1.5', '']) {
         await enter(tester, bad);
         expect(submit(tester).onPressed, isNull, reason: bad);
-        expect(find.byKey(const Key('kube.scale.problem')), findsOneWidget,
-            reason: bad);
+        expect(
+          find.byKey(const Key('kube.scale.problem')),
+          findsOneWidget,
+          reason: bad,
+        );
       }
       await enter(tester, '3');
       expect(submit(tester).onPressed, isNotNull);
@@ -514,8 +561,11 @@ void main() {
     testWidgets('scale ke 3: subresource scale, dry-run lalu nyata, '
         'resourceVersion, tercatat; dialog tertutup', (tester) async {
       await start(tester);
-      final rv = api.object(_deployments, 'shop', 'api')!['metadata']
-          ['resourceVersion'];
+      final rv = api.object(
+        _deployments,
+        'shop',
+        'api',
+      )!['metadata']['resourceVersion'];
       await open(tester);
       await enter(tester, '3');
       await tester.tap(find.byKey(const Key('kube.scale.submit')));
@@ -623,14 +673,17 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('scale ke 0 dengan HPA: HPA berhenti, workload tetap mati',
-        (tester) async {
+    testWidgets('scale ke 0 dengan HPA: HPA berhenti, workload tetap mati', (
+      tester,
+    ) async {
       await start(tester, seed: (a) => a.addObjects(_hpas, [_hpa('api')]));
       await open(tester);
       await waitFor(tester, const Key('kube.scale.hpa'), 'peringatan HPA');
       await enter(tester, '0');
-      expect(find.textContaining('berhenti bekerja selama replika 0'),
-          findsOneWidget);
+      expect(
+        find.textContaining('berhenti bekerja selama replika 0'),
+        findsOneWidget,
+      );
       expect(find.textContaining('akan mengubahnya lagi'), findsNothing);
       await tester.tap(find.byKey(const Key('kube.scale.cancel')));
       await tester.pumpAndSettle();
@@ -648,8 +701,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('daftar HPA ditolak RBAC → "tidak bisa memeriksa HPA"',
-        (tester) async {
+    testWidgets('daftar HPA ditolak RBAC → "tidak bisa memeriksa HPA"', (
+      tester,
+    ) async {
       await start(tester);
       api.forbiddenLists.add('horizontalpodautoscalers');
       await open(tester);
@@ -677,8 +731,10 @@ void main() {
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
       await waitFor(tester, const Key('kube.scale.conflict'), 'konflik');
-      expect(find.textContaining('diganti objek baru bernama sama'),
-          findsOneWidget);
+      expect(
+        find.textContaining('diganti objek baru bernama sama'),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const Key('kube.scale.cancel')));
       await tester.pumpAndSettle();
       await stop(tester);
@@ -821,19 +877,23 @@ void main() {
     testWidgets('pilih revisi 2: diff template tampil; rollback lewat '
         'dry-run (tegas) lalu JSON patch test + replace', (tester) async {
       await start(tester);
-      final rv = api.object(_deployments, 'shop', 'api')!['metadata']
-          ['resourceVersion'];
+      final rv = api.object(
+        _deployments,
+        'shop',
+        'api',
+      )!['metadata']['resourceVersion'];
       await open(tester);
       await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
       await tester.pump();
       expect(find.byKey(const Key('kube.rollback.diff')), findsOneWidget);
       final diffText = [
-        for (final e in find
-            .descendant(
-              of: find.byKey(const Key('kube.rollback.diff')),
-              matching: find.byType(RichText),
-            )
-            .evaluate())
+        for (final e
+            in find
+                .descendant(
+                  of: find.byKey(const Key('kube.rollback.diff')),
+                  matching: find.byType(RichText),
+                )
+                .evaluate())
           (e.widget as RichText).text.toPlainText(),
       ].join('\n');
       expect(diffText, contains('nginx:1.25'));
@@ -869,8 +929,13 @@ void main() {
         _template('nginx:1.25'),
       );
       final log = logLines();
-      expect([for (final l in log) if (l['outcome'] == 'started') l['dryRun']],
-          [true, false]);
+      expect(
+        [
+          for (final l in log)
+            if (l['outcome'] == 'started') l['dryRun'],
+        ],
+        [true, false],
+      );
       expect(log.first['detail'], contains('ke revisi 2'));
       await stop(tester);
     });
@@ -905,12 +970,13 @@ void main() {
       );
       // Pilihan tetap revisi 1; diff kini dari template terbaru.
       final diffText = [
-        for (final e in find
-            .descendant(
-              of: find.byKey(const Key('kube.rollback.diff')),
-              matching: find.byType(RichText),
-            )
-            .evaluate())
+        for (final e
+            in find
+                .descendant(
+                  of: find.byKey(const Key('kube.rollback.diff')),
+                  matching: find.byType(RichText),
+                )
+                .evaluate())
           (e.widget as RichText).text.toPlainText(),
       ].join('\n');
       expect(diffText, contains('nginx:1.28'));
@@ -948,7 +1014,9 @@ void main() {
       await open(tester);
       await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
       await tester.pump();
-      final lists = api.requestCount('/apis/apps/v1/namespaces/shop/replicasets');
+      final lists = api.requestCount(
+        '/apis/apps/v1/namespaces/shop/replicasets',
+      );
       api.rejectNextMutation(
         422,
         'Invalid',
@@ -991,8 +1059,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('daftar ReplicaSet ditolak → pesan, tanpa tombol aktif',
-        (tester) async {
+    testWidgets('daftar ReplicaSet ditolak → pesan, tanpa tombol aktif', (
+      tester,
+    ) async {
       await start(tester);
       api.forbiddenLists.add('replicasets');
       await host(tester);

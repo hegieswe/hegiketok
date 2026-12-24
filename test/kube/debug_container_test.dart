@@ -187,10 +187,7 @@ void main() {
       expect(why, contains('nama pengguna atau sandi'), reason: bad);
       expect(why, isNot(contains('pass')), reason: bad);
     }
-    expect(
-      checkDebugImage('busybox@sha256:${'a' * 64}'),
-      isNull,
-    );
+    expect(checkDebugImage('busybox@sha256:${'a' * 64}'), isNull);
     expect(
       checkDebugImage('registry.local:5000/alat/debug:1@sha256:${'0' * 64}'),
       isNull,

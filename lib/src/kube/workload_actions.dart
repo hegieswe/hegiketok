@@ -131,7 +131,9 @@ String rfc3339Utc(DateTime t) {
 /// Tipe yang di-restart lewat template pod.
 bool _restartable(KubeResourceType t) =>
     t.group == 'apps' &&
-    (t.kind == 'Deployment' || t.kind == 'StatefulSet' || t.kind == 'DaemonSet');
+    (t.kind == 'Deployment' ||
+        t.kind == 'StatefulSet' ||
+        t.kind == 'DaemonSet');
 
 /// Tombol "Restart" ditampilkan untuk [t]: yang bisa di-restart, dan Pod,
 /// ReplicaSet, serta Job (nonaktif dengan alasan dari [restartRefusal]).
@@ -455,7 +457,8 @@ List<Revision> revisionsOf(
 /// Template pod [replicaSet] (salinan) tanpa label `pod-template-hash`;
 /// selain label itu tidak ada yang diubah.
 Map<String, dynamic> templateOf(Map<String, dynamic> replicaSet) {
-  final t = _copy(_map(_map(replicaSet['spec'])['template'])) as Map<String, dynamic>;
+  final t =
+      _copy(_map(_map(replicaSet['spec'])['template'])) as Map<String, dynamic>;
   final labels = _map(t['metadata'])['labels'];
   if (labels is Map) labels.remove(_hashLabel);
   return t;

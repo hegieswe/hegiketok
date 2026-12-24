@@ -521,7 +521,10 @@ void main() {
         find.textContaining('mungkin sudah ditambahkan ke pod web-1-a'),
         'pesan',
       );
-      expect(find.textContaining('tetap ada sampai pod dihapus'), findsOneWidget);
+      expect(
+        find.textContaining('tetap ada sampai pod dihapus'),
+        findsOneWidget,
+      );
       expect(
         api.channels.where((c) => c.uri.path.endsWith('/attach')),
         isEmpty,
@@ -537,8 +540,7 @@ void main() {
         if (m.dryRun) return false;
         // Server sempat menerapkannya sebelum sambungan putus.
         final name =
-            ((jsonDecode(m.body) as Map)['spec']['ephemeralContainers']
-                    as List)
+            ((jsonDecode(m.body) as Map)['spec']['ephemeralContainers'] as List)
                 .single['name'];
         // Salinan JSON: peta bertipe dinamis.
         final pod = jsonDecode(jsonEncode(_pod())) as Map<String, dynamic>;

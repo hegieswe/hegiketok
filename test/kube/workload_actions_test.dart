@@ -206,8 +206,14 @@ void main() {
 
     test('waktu lokal ditulis sebagai UTC', () {
       final local = DateTime(2026, 12, 24, 22, 4, 5);
-      expect(rfc3339Utc(local), '${local.toUtc().toIso8601String().substring(0, 19)}Z');
-      expect(rfc3339Utc(DateTime.utc(2026, 1, 2, 3, 4, 5)), '2026-01-02T03:04:05Z');
+      expect(
+        rfc3339Utc(local),
+        '${local.toUtc().toIso8601String().substring(0, 19)}Z',
+      );
+      expect(
+        rfc3339Utc(DateTime.utc(2026, 1, 2, 3, 4, 5)),
+        '2026-01-02T03:04:05Z',
+      );
     });
 
     test('Pod, ReplicaSet, Job: tidak tersedia, dengan alasan tertulis', () {
@@ -217,8 +223,10 @@ void main() {
         expect(why, isNotNull, reason: t.kind);
         expect(why, contains(t.kind));
         // Permintaannya pun tidak bisa dibuat.
-        expect(() => restartSpec(t, _workload(), now).build(),
-            throwsArgumentError);
+        expect(
+          () => restartSpec(t, _workload(), now).build(),
+          throwsArgumentError,
+        );
       }
       expect(restartRefusal(_pods, _workload()), contains('Hapus pod'));
       expect(restartRefusal(_replicaSets, _workload()), contains('Deployment'));
@@ -235,18 +243,23 @@ void main() {
       final why = restartRefusal(_deployments, _workload(paused: true));
       expect(why, contains('pause'));
       expect(why, contains('spec.paused'));
-      expect(() => restartSpec(_deployments, _workload(paused: true), now)
-          .build(), throwsArgumentError);
+      expect(
+        () => restartSpec(_deployments, _workload(paused: true), now).build(),
+        throwsArgumentError,
+      );
     });
 
     test('tanpa uid: permintaan tidak bisa dibuat; tanpa resourceVersion '
         'tetap bisa (status rollout terus mengubahnya)', () {
       final o = _workload()..['metadata'].remove('uid');
-      expect(() => restartSpec(_deployments, o, now).build(),
-          throwsArgumentError);
+      expect(
+        () => restartSpec(_deployments, o, now).build(),
+        throwsArgumentError,
+      );
       final noRv = _workload()..['metadata'].remove('resourceVersion');
-      expect(_body(restartSpec(_deployments, noRv, now))['metadata'],
-          {'uid': 'dep-uid'});
+      expect(_body(restartSpec(_deployments, noRv, now))['metadata'], {
+        'uid': 'dep-uid',
+      });
     });
 
     test('strategi Recreate dan OnDelete disebut di akibatnya', () {
@@ -315,8 +328,10 @@ void main() {
     });
 
     test('nilai negatif atau tanpa resourceVersion: tidak bisa dibuat', () {
-      expect(() => scaleSpec(_deployments, _workload(), -1).build(),
-          throwsArgumentError);
+      expect(
+        () => scaleSpec(_deployments, _workload(), -1).build(),
+        throwsArgumentError,
+      );
       final o = _workload()..['metadata'].remove('resourceVersion');
       expect(() => scaleSpec(_deployments, o, 3).build(), throwsArgumentError);
     });
@@ -337,16 +352,21 @@ void main() {
       expect(currentReplicas(_workload(replicas: null)), 1);
     });
 
-    test('validasi masukan: bilangan bulat ≥ 0, sama dengan sekarang ditolak',
-        () {
-      expect(checkReplicas('3', 2), const ReplicasOk(3));
-      expect(checkReplicas(' 0 ', 2), const ReplicasOk(0));
-      for (final bad in ['', '-1', '1.5', 'dua', '1e3', '+', '3 4']) {
-        expect(checkReplicas(bad, 2), isA<ReplicasInvalid>(), reason: bad);
-      }
-      expect(checkReplicas('2', 2), isA<ReplicasSame>());
-      expect(checkReplicas('99999999999999999999', 2), isA<ReplicasInvalid>());
-    });
+    test(
+      'validasi masukan: bilangan bulat ≥ 0, sama dengan sekarang ditolak',
+      () {
+        expect(checkReplicas('3', 2), const ReplicasOk(3));
+        expect(checkReplicas(' 0 ', 2), const ReplicasOk(0));
+        for (final bad in ['', '-1', '1.5', 'dua', '1e3', '+', '3 4']) {
+          expect(checkReplicas(bad, 2), isA<ReplicasInvalid>(), reason: bad);
+        }
+        expect(checkReplicas('2', 2), isA<ReplicasSame>());
+        expect(
+          checkReplicas('99999999999999999999', 2),
+          isA<ReplicasInvalid>(),
+        );
+      },
+    );
 
     test('HPA yang menunjuk workload: kind + nama yang sama', () {
       final hpas = [
@@ -372,7 +392,9 @@ void main() {
             'scaleTargetRef': {'kind': 'Deployment', 'name': 'web'},
           },
         },
-        {'metadata': {'name': 'rusak'}},
+        {
+          'metadata': {'name': 'rusak'},
+        },
       ];
       expect(hpasTargeting(_deployments, 'api', hpas), ['api-hpa']);
       expect(hpasTargeting(_statefulSets, 'api', hpas), ['lain']);
@@ -408,7 +430,13 @@ void main() {
     final replicaSets = [
       _rs('api-111', '1', image: 'nginx:1.23', hash: 'h1'),
       _rs('api-333', '3', image: 'nginx:1.27', hash: 'h3'),
-      _rs('api-222', '2', image: 'nginx:1.25', hash: 'h2', cause: 'naik ke 1.25'),
+      _rs(
+        'api-222',
+        '2',
+        image: 'nginx:1.25',
+        hash: 'h2',
+        cause: 'naik ke 1.25',
+      ),
       // Bukan milik Deployment ini (uid lain), walau namanya mirip.
       _rs('api-999', '9', owner: 'uid-lain'),
       // Tanpa anotasi revisi.
@@ -419,11 +447,10 @@ void main() {
         'revisi aktif ditandai', () {
       final revs = revisionsOf(_workload(revision: '3'), replicaSets);
       expect([for (final r in revs) r.number], [3, 2, 1]);
-      expect([for (final r in revs) r.replicaSet], [
-        'api-333',
-        'api-222',
-        'api-111',
-      ]);
+      expect(
+        [for (final r in revs) r.replicaSet],
+        ['api-333', 'api-222', 'api-111'],
+      );
       expect([for (final r in revs) r.current], [true, false, false]);
       expect(revs[1].changeCause, 'naik ke 1.25');
       expect(revs[1].images, ['nginx:1.25']);
@@ -472,8 +499,10 @@ void main() {
       expect(r2.current, isFalse);
       expect(r2.sameAsCurrent, isTrue);
       expect(rollbackRefusal(r2), isNotNull);
-      expect(rollbackRefusal(revs.firstWhere((r) => r.current)),
-          contains('aktif'));
+      expect(
+        rollbackRefusal(revs.firstWhere((r) => r.current)),
+        contains('aktif'),
+      );
       expect(rollbackRefusal(revs.firstWhere((r) => r.number == 1)), isNull);
     });
 
@@ -545,8 +574,10 @@ void main() {
         'path': '/metadata/annotations',
         'value': {'kubernetes.io/change-cause': 'naik ke 1.25'},
       });
-      final r1 = revisionsOf(_workload(), replicaSets)
-          .firstWhere((r) => r.number == 1);
+      final r1 = revisionsOf(
+        _workload(),
+        replicaSets,
+      ).firstWhere((r) => r.number == 1);
       expect(_ops(rollbackSpec(_workload(), r1)), hasLength(2));
     });
 
@@ -587,8 +618,7 @@ void main() {
       expect(rollbackStale(generic, '41', _workload(rv: '41')), isFalse);
       final invalid = KubeFailure(KubeFailureKind.other, 'x', status: 400);
       expect(rollbackStale(invalid, '41', _workload(rv: '42')), isFalse);
-      final conflict =
-          KubeFailure(KubeFailureKind.conflict, 'x', status: 409);
+      final conflict = KubeFailure(KubeFailureKind.conflict, 'x', status: 409);
       expect(rollbackStale(conflict, '41', _workload(rv: '41')), isTrue);
     });
   });

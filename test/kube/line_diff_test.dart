@@ -31,21 +31,23 @@ void main() {
 
   test('baris diganti: dihapus lalu ditambah, nomor masing-masing', () {
     final d = diffLines('a\nb\nc\n', 'a\nB\nc\n');
-    expect([for (final l in d) (l.kind, l.text, l.oldLine, l.newLine)], [
-      (DiffKind.same, 'a', 1, 1),
-      (DiffKind.removed, 'b', 2, null),
-      (DiffKind.added, 'B', null, 2),
-      (DiffKind.same, 'c', 3, 3),
-    ]);
+    expect(
+      [for (final l in d) (l.kind, l.text, l.oldLine, l.newLine)],
+      [
+        (DiffKind.same, 'a', 1, 1),
+        (DiffKind.removed, 'b', 2, null),
+        (DiffKind.added, 'B', null, 2),
+        (DiffKind.same, 'c', 3, 3),
+      ],
+    );
   });
 
   test('tambah di awal dan hapus di akhir', () {
     final d = diffLines('a\nb\n', 'x\na\n');
-    expect([for (final l in d) (l.kind, l.text)], [
-      (DiffKind.added, 'x'),
-      (DiffKind.same, 'a'),
-      (DiffKind.removed, 'b'),
-    ]);
+    expect(
+      [for (final l in d) (l.kind, l.text)],
+      [(DiffKind.added, 'x'), (DiffKind.same, 'a'), (DiffKind.removed, 'b')],
+    );
   });
 
   test('teks kosong', () {
@@ -60,10 +62,7 @@ void main() {
   });
 
   test('minimal untuk contoh klasik Myers (ABCABBA → CBABAC: 5 suntingan)', () {
-    final d = diffLines(
-      _text('ABCABBA'.split('')),
-      _text('CBABAC'.split('')),
-    );
+    final d = diffLines(_text('ABCABBA'.split('')), _text('CBABAC'.split('')));
     expect(_edits(d), 5);
     expect(_rebuild(d), (
       _text('ABCABBA'.split('')),
@@ -127,16 +126,19 @@ void main() {
       final a = [for (var i = 0; i < 20; i++) 'l$i'];
       final b = List.of(a)..[10] = 'X';
       final rows = withContext(diffLines(_text(a), _text(b)), context: 2);
-      expect([for (final r in rows) (r.kind, r.text, r.skipped)], [
-        (DiffKind.gap, '', 8),
-        (DiffKind.same, 'l8', 0),
-        (DiffKind.same, 'l9', 0),
-        (DiffKind.removed, 'l10', 0),
-        (DiffKind.added, 'X', 0),
-        (DiffKind.same, 'l11', 0),
-        (DiffKind.same, 'l12', 0),
-        (DiffKind.gap, '', 7),
-      ]);
+      expect(
+        [for (final r in rows) (r.kind, r.text, r.skipped)],
+        [
+          (DiffKind.gap, '', 8),
+          (DiffKind.same, 'l8', 0),
+          (DiffKind.same, 'l9', 0),
+          (DiffKind.removed, 'l10', 0),
+          (DiffKind.added, 'X', 0),
+          (DiffKind.same, 'l11', 0),
+          (DiffKind.same, 'l12', 0),
+          (DiffKind.gap, '', 7),
+        ],
+      );
     });
 
     test('tanpa perubahan: kosong', () {

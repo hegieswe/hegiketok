@@ -87,7 +87,11 @@ void main() {
       final raw = _deployment()
         ..remove('apiVersion')
         ..remove('kind');
-      final b = EditBase.fromRaw(raw, apiVersion: 'apps/v1', kind: 'Deployment');
+      final b = EditBase.fromRaw(
+        raw,
+        apiVersion: 'apps/v1',
+        kind: 'Deployment',
+      );
       expect(b.text, startsWith('apiVersion: apps/v1\nkind: Deployment\n'));
     });
 
@@ -168,10 +172,7 @@ void main() {
     test('tanpa perubahan → EditUnchanged', () {
       expect(checkEdit(base, base.text), isA<EditUnchanged>());
       // Format lain, isi sama.
-      expect(
-        checkEdit(base, jsonEncode(base.shown)),
-        isA<EditUnchanged>(),
-      );
+      expect(checkEdit(base, jsonEncode(base.shown)), isA<EditUnchanged>());
     });
 
     for (final (field, from, to) in [
@@ -194,55 +195,73 @@ void main() {
       expect(c, isA<EditForbidden>());
     });
 
-    test('menambah status, managedFields, atau last-applied → EditForbidden',
-        () {
-      expect(
-        checkEdit(base, '${base.text}status:\n  readyReplicas: 9\n'),
-        isA<EditForbidden>(),
-      );
-      expect(
-        checkEdit(
-          base,
-          _replace(base.text, 'metadata:\n',
-              'metadata:\n  managedFields:\n  - manager: x\n'),
-        ),
-        isA<EditForbidden>(),
-      );
-      expect(
-        checkEdit(
-          base,
-          _replace(base.text, '    team: kasir',
-              '    team: kasir\n    $_lastApplied: "{}"'),
-        ),
-        isA<EditForbidden>(),
-      );
-    });
+    test(
+      'menambah status, managedFields, atau last-applied → EditForbidden',
+      () {
+        expect(
+          checkEdit(base, '${base.text}status:\n  readyReplicas: 9\n'),
+          isA<EditForbidden>(),
+        );
+        expect(
+          checkEdit(
+            base,
+            _replace(
+              base.text,
+              'metadata:\n',
+              'metadata:\n  managedFields:\n  - manager: x\n',
+            ),
+          ),
+          isA<EditForbidden>(),
+        );
+        expect(
+          checkEdit(
+            base,
+            _replace(
+              base.text,
+              '    team: kasir',
+              '    team: kasir\n    $_lastApplied: "{}"',
+            ),
+          ),
+          isA<EditForbidden>(),
+        );
+      },
+    );
 
     test('patch hanya memuat yang berubah, plus resourceVersion', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, 'replicas: 2', 'replicas: 3')));
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, 'replicas: 2', 'replicas: 3')),
+      );
       expect(ok.patch, {
         'metadata': {'resourceVersion': '41'},
         'spec': {'replicas': 3},
       });
     });
 
-    test('resourceVersion di teks diabaikan: yang dikirim milik dasar edit',
-        () {
-      final edited = _replace(
-        _replace(base.text, 'replicas: 2', 'replicas: 3'),
-        'resourceVersion: "41"',
-        'resourceVersion: "40"',
-      );
-      final ok = _ok(checkEdit(base, edited));
-      expect((ok.patch['metadata'] as Map)['resourceVersion'], '41');
-      expect(ok.display, contains('resourceVersion: "41"'));
-      // Hanya resourceVersion yang beda: tidak ada perubahan.
-      expect(
-        checkEdit(base, _replace(base.text, 'resourceVersion: "41"',
-            'resourceVersion: "40"')),
-        isA<EditUnchanged>(),
-      );
-    });
+    test(
+      'resourceVersion di teks diabaikan: yang dikirim milik dasar edit',
+      () {
+        final edited = _replace(
+          _replace(base.text, 'replicas: 2', 'replicas: 3'),
+          'resourceVersion: "41"',
+          'resourceVersion: "40"',
+        );
+        final ok = _ok(checkEdit(base, edited));
+        expect((ok.patch['metadata'] as Map)['resourceVersion'], '41');
+        expect(ok.display, contains('resourceVersion: "41"'));
+        // Hanya resourceVersion yang beda: tidak ada perubahan.
+        expect(
+          checkEdit(
+            base,
+            _replace(
+              base.text,
+              'resourceVersion: "41"',
+              'resourceVersion: "40"',
+            ),
+          ),
+          isA<EditUnchanged>(),
+        );
+      },
+    );
 
     test('generation lama di teks (sesudah dibandingkan ulang) tidak '
         'terkirim dan bukan selisih', () {
@@ -257,10 +276,7 @@ void main() {
         checkEdit(latest, _replace(old.text, 'replicas: 2', 'replicas: 3')),
       );
       expect((ok.patch['metadata'] as Map).containsKey('generation'), isFalse);
-      expect(
-        checkEdit(latest, old.text),
-        isA<EditUnchanged>(),
-      );
+      expect(checkEdit(latest, old.text), isA<EditUnchanged>());
     });
 
     test('resourceVersion dihapus dari teks: tetap dikirim', () {
@@ -278,7 +294,9 @@ void main() {
     });
 
     test('kunci dihapus → null', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, '    tier: web\n', '')));
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, '    tier: web\n', '')),
+      );
       expect(ok.patch, {
         'metadata': {
           'labels': {'tier': null},
@@ -288,7 +306,9 @@ void main() {
     });
 
     test('daftar diganti utuh', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, 'envoy:1', 'envoy:2')));
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, 'envoy:1', 'envoy:2')),
+      );
       final containers =
           ((ok.patch['spec'] as Map)['template'] as Map)['spec'] as Map;
       expect(containers['containers'], [
@@ -301,7 +321,10 @@ void main() {
     test('blok annotations dihapus: last-applied yang tersembunyi tetap, '
         'hanya kunci yang terlihat jadi null', () {
       final ok = _ok(
-        checkEdit(base, _replace(base.text, '  annotations:\n    team: kasir\n', '')),
+        checkEdit(
+          base,
+          _replace(base.text, '  annotations:\n    team: kasir\n', ''),
+        ),
       );
       expect(ok.patch, {
         'metadata': {
@@ -315,8 +338,11 @@ void main() {
       final ok = _ok(
         checkEdit(
           base,
-          _replace(base.text, '  annotations:\n    team: kasir\n',
-              '  annotations:\n'),
+          _replace(
+            base.text,
+            '  annotations:\n    team: kasir\n',
+            '  annotations:\n',
+          ),
         ),
       );
       expect((ok.patch['metadata'] as Map)['annotations'], {'team': null});
@@ -325,8 +351,11 @@ void main() {
     test('annotations diganti bukan peta → tidak sah', () {
       final c = checkEdit(
         base,
-        _replace(base.text, '  annotations:\n    team: kasir\n',
-            '  annotations: teks\n'),
+        _replace(
+          base.text,
+          '  annotations:\n    team: kasir\n',
+          '  annotations: teks\n',
+        ),
       );
       expect(c, isA<EditInvalid>());
     });
@@ -351,13 +380,18 @@ void main() {
       ((raw['metadata'] as Map)['annotations'] as Map)['team'] = 'kasir';
       final b2 = EditBase.fromRaw(raw);
       final ok = _ok(
-        checkEdit(b2, _replace(b2.text, '  annotations:\n    team: kasir\n', '')),
+        checkEdit(
+          b2,
+          _replace(b2.text, '  annotations:\n    team: kasir\n', ''),
+        ),
       );
       expect((ok.patch['metadata'] as Map)['annotations'], {'team': null});
     });
 
     test('managedFields dan last-applied tidak ikut patch', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, 'team: kasir', 'team: gudang')));
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, 'team: kasir', 'team: gudang')),
+      );
       final s = jsonEncode(ok.patch);
       expect(s, isNot(contains('managedFields')));
       expect(s, isNot(contains(_lastApplied)));
@@ -376,10 +410,15 @@ void main() {
     });
 
     test('diff dari hasil edit menampilkan perubahan baris', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, 'replicas: 2', 'replicas: 3')));
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, 'replicas: 2', 'replicas: 3')),
+      );
       final d = diffLines(base.text, ok.display);
       expect(
-        [for (final l in d) if (l.kind != DiffKind.same) (l.kind, l.text.trim())],
+        [
+          for (final l in d)
+            if (l.kind != DiffKind.same) (l.kind, l.text.trim()),
+        ],
         [(DiffKind.removed, 'replicas: 2'), (DiffKind.added, 'replicas: 3')],
       );
     });
@@ -436,7 +475,12 @@ void main() {
     final newB64 = base64.encode(utf8.encode(newPw));
 
     test('penanda yang tidak diubah tidak ada di patch', () {
-      final ok = _ok(checkEdit(base, _replace(base.text, 'type: Opaque', 'type: Opaque\nimmutable: false')));
+      final ok = _ok(
+        checkEdit(
+          base,
+          _replace(base.text, 'type: Opaque', 'type: Opaque\nimmutable: false'),
+        ),
+      );
       expect(ok.patch.containsKey('data'), isFalse);
       expect(jsonEncode(ok.patch), isNot(contains(kMaskedValue)));
     });
@@ -520,12 +564,19 @@ void main() {
 
     test('penanda di mana pun dalam patch ditolak', () {
       final b = EditBase.fromRaw(_deployment());
-      final c = checkEdit(b, _replace(b.text, 'team: kasir', 'team: $kMaskedValue'));
+      final c = checkEdit(
+        b,
+        _replace(b.text, 'team: kasir', 'team: $kMaskedValue'),
+      );
       expect(c, isA<EditInvalid>());
     });
 
     test('nilai bukan teks → tidak sah', () {
-      final edited = _replace(base.text, 'password: $kMaskedValue', 'password: 12');
+      final edited = _replace(
+        base.text,
+        'password: $kMaskedValue',
+        'password: 12',
+      );
       expect(checkEdit(base, edited), isA<EditInvalid>());
     });
 
@@ -598,7 +649,10 @@ void main() {
     test('CRD kind Secret: penanda tetap dijaga, data tidak wajib base64', () {
       final b = EditBase.fromRaw(_secret(apiVersion: 'vault.example.com/v1'));
       final ok = _ok(
-        checkEdit(b, _replace(b.text, 'password: $kMaskedValue', 'password: teks biasa')),
+        checkEdit(
+          b,
+          _replace(b.text, 'password: $kMaskedValue', 'password: teks biasa'),
+        ),
       );
       expect(ok.patch['data'], {'password': 'teks biasa'});
       expect(ok.display, isNot(contains('teks biasa')));

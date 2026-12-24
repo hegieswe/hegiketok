@@ -94,32 +94,50 @@ void main() {
     DateTime? next(String text, DateTime after) =>
         CronSchedule.parse(text)!.next(after);
 
-    test('menit dan jam tetap: hari ini bila belum lewat, besok bila sudah',
-        () {
-      expect(next('30 2 * * *', _utc(2026, 12, 25, 1, 0)),
-          _utc(2026, 12, 25, 2, 30));
-      expect(next('30 2 * * *', _utc(2026, 12, 25, 2, 30)),
-          _utc(2026, 12, 26, 2, 30));
-      expect(next('30 2 * * *', _utc(2026, 12, 25, 2, 29, 59)),
-          _utc(2026, 12, 25, 2, 30));
-    });
+    test(
+      'menit dan jam tetap: hari ini bila belum lewat, besok bila sudah',
+      () {
+        expect(
+          next('30 2 * * *', _utc(2026, 12, 25, 1, 0)),
+          _utc(2026, 12, 25, 2, 30),
+        );
+        expect(
+          next('30 2 * * *', _utc(2026, 12, 25, 2, 30)),
+          _utc(2026, 12, 26, 2, 30),
+        );
+        expect(
+          next('30 2 * * *', _utc(2026, 12, 25, 2, 29, 59)),
+          _utc(2026, 12, 25, 2, 30),
+        );
+      },
+    );
 
     test('langkah, rentang, daftar, dan N/langkah', () {
-      expect(next('*/15 * * * *', _utc(2026, 12, 25, 10, 16)),
-          _utc(2026, 12, 25, 10, 30));
-      expect(next('0 9-17/4 * * *', _utc(2026, 12, 25, 13, 1)),
-          _utc(2026, 12, 25, 17, 0));
-      expect(next('5,35 * * * *', _utc(2026, 12, 25, 10, 6)),
-          _utc(2026, 12, 25, 10, 35));
+      expect(
+        next('*/15 * * * *', _utc(2026, 12, 25, 10, 16)),
+        _utc(2026, 12, 25, 10, 30),
+      );
+      expect(
+        next('0 9-17/4 * * *', _utc(2026, 12, 25, 13, 1)),
+        _utc(2026, 12, 25, 17, 0),
+      );
+      expect(
+        next('5,35 * * * *', _utc(2026, 12, 25, 10, 6)),
+        _utc(2026, 12, 25, 10, 35),
+      );
       // "10/20" = 10-59/20: 10, 30, 50.
-      expect(next('10/20 * * * *', _utc(2026, 12, 25, 10, 31)),
-          _utc(2026, 12, 25, 10, 50));
+      expect(
+        next('10/20 * * * *', _utc(2026, 12, 25, 10, 31)),
+        _utc(2026, 12, 25, 10, 50),
+      );
     });
 
     test('nama bulan dan hari, tanpa membedakan huruf besar', () {
       // 25 Des 2026 hari Jumat.
-      expect(next('0 8 * * mon-fri', _utc(2026, 12, 25, 9, 0)),
-          _utc(2026, 12, 28, 8, 0));
+      expect(
+        next('0 8 * * mon-fri', _utc(2026, 12, 25, 9, 0)),
+        _utc(2026, 12, 28, 8, 0),
+      );
       expect(next('0 0 1 JAN *', _utc(2026, 12, 25)), _utc(2027, 1, 1));
       expect(next('0 0 * * SUN', _utc(2026, 12, 25)), _utc(2026, 12, 27));
     });
@@ -179,8 +197,10 @@ void main() {
       expect(fixedZoneOffset('Asia/Jakarta'), const Duration(hours: 7));
       expect(fixedZoneOffset('Asia/Makassar'), const Duration(hours: 8));
       expect(fixedZoneOffset('Asia/Jayapura'), const Duration(hours: 9));
-      expect(fixedZoneOffset('Asia/Kolkata'),
-          const Duration(hours: 5, minutes: 30));
+      expect(
+        fixedZoneOffset('Asia/Kolkata'),
+        const Duration(hours: 5, minutes: 30),
+      );
       // Tanda Etc/GMT terbalik: Etc/GMT+5 = UTC-5.
       expect(fixedZoneOffset('Etc/GMT+5'), const Duration(hours: -5));
       expect(fixedZoneOffset('Etc/GMT-7'), const Duration(hours: 7));
@@ -203,11 +223,13 @@ void main() {
     });
 
     test('timeZone Asia/Jakarta: jam dinding zona itu, waktu UTC benar', () {
-      final r =
-          nextRunOf(_cronJob(timeZone: 'Asia/Jakarta'), now) as NextRunAt;
+      final r = nextRunOf(_cronJob(timeZone: 'Asia/Jakarta'), now) as NextRunAt;
       // 01:00 UTC = 08:00 WIB; 02:30 WIB berikutnya = besok 26 Des 19:30 UTC.
       expect(r.at, _utc(2026, 12, 25, 19, 30));
-      expect(describeNextRun(r, now), contains('2026-12-26 02:30 Asia/Jakarta'));
+      expect(
+        describeNextRun(r, now),
+        contains('2026-12-26 02:30 Asia/Jakarta'),
+      );
     });
 
     test('zona tidak dikenal atau jadwal tak terbaca: teks jadwal + '
@@ -245,8 +267,13 @@ void main() {
         'spec': {'suspend': true},
       });
       expect(
-        _body(suspendSpec(_cronJob(suspend: true), suspend: false, now: now)
-            .build()),
+        _body(
+          suspendSpec(
+            _cronJob(suspend: true),
+            suspend: false,
+            now: now,
+          ).build(),
+        ),
         {
           'metadata': {'uid': 'cj-uid'},
           'spec': {'suspend': false},
@@ -259,8 +286,10 @@ void main() {
       final noRv = _cronJob()..['metadata'].remove('resourceVersion');
       expect(suspendSpec(noRv, suspend: true, now: now).build, returnsNormally);
       final noUid = _cronJob()..['metadata'].remove('uid');
-      expect(suspendSpec(noUid, suspend: true, now: now).build,
-          throwsArgumentError);
+      expect(
+        suspendSpec(noUid, suspend: true, now: now).build,
+        throwsArgumentError,
+      );
     });
 
     test('suspend: keadaan sekarang dan jadwal berikutnya tampil', () {
@@ -356,12 +385,13 @@ void main() {
 
     test('anotasi manual menang atas anotasi template yang sama', () {
       final cj = _cronJob();
-      cj['spec']['jobTemplate']['metadata']['annotations']
-              ['cronjob.kubernetes.io/instantiate'] =
+      cj['spec']['jobTemplate']['metadata']['annotations']['cronjob.kubernetes.io/instantiate'] =
           'cronjob';
       final meta = _body(runNowSpec(cj, 'abcde').build())['metadata'];
-      expect(meta['annotations']['cronjob.kubernetes.io/instantiate'],
-          'manual');
+      expect(
+        meta['annotations']['cronjob.kubernetes.io/instantiate'],
+        'manual',
+      );
     });
 
     test('jobTemplate tanpa metadata: hanya anotasi manual, tanpa label', () {
@@ -369,8 +399,9 @@ void main() {
       (cj['spec']['jobTemplate'] as Map).remove('metadata');
       final meta = _body(runNowSpec(cj, 'abcde').build())['metadata'] as Map;
       expect(meta.containsKey('labels'), isFalse);
-      expect(meta['annotations'],
-          {'cronjob.kubernetes.io/instantiate': 'manual'});
+      expect(meta['annotations'], {
+        'cronjob.kubernetes.io/instantiate': 'manual',
+      });
     });
 
     test('body dibekukan: mengubah CronJob sesudahnya tidak mengubah Job', () {
@@ -403,15 +434,20 @@ void main() {
       }
     });
 
-    test('akhiran tidak sah atau CronJob tanpa uid: permintaan tidak dibuat',
-        () {
-      for (final bad in ['', 'ABC', 'a_b', '-ab', 'ab-', 'a' * 21]) {
-        expect(runNowSpec(_cronJob(), bad).build, throwsArgumentError,
-            reason: bad);
-      }
-      final noUid = _cronJob()..['metadata'].remove('uid');
-      expect(runNowSpec(noUid, 'abcde').build, throwsArgumentError);
-    });
+    test(
+      'akhiran tidak sah atau CronJob tanpa uid: permintaan tidak dibuat',
+      () {
+        for (final bad in ['', 'ABC', 'a_b', '-ab', 'ab-', 'a' * 21]) {
+          expect(
+            runNowSpec(_cronJob(), bad).build,
+            throwsArgumentError,
+            reason: bad,
+          );
+        }
+        final noUid = _cronJob()..['metadata'].remove('uid');
+        expect(runNowSpec(noUid, 'abcde').build, throwsArgumentError);
+      },
+    );
 
     test('akhiran acak: 5 huruf kecil/angka, berbeda tiap panggilan', () {
       final r = Random(1);
@@ -541,12 +577,12 @@ void main() {
         )
         .message!;
 
-    List<FakeMutation> real() =>
-        api.mutations.where((m) => !m.dryRun).toList();
+    List<FakeMutation> real() => api.mutations.where((m) => !m.dryRun).toList();
     List<FakeMutation> dry() => api.mutations.where((m) => m.dryRun).toList();
 
-    testWidgets('CronJob aktif: tombol Suspend dan Jalankan sekarang',
-        (tester) async {
+    testWidgets('CronJob aktif: tombol Suspend dan Jalankan sekarang', (
+      tester,
+    ) async {
       await start(tester);
       await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
       expect(find.byKey(const Key('kube.cronjob.suspend')), findsOneWidget);
@@ -567,21 +603,26 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Hanya-baca: keduanya nonaktif dengan alasan, tetap terlihat',
-        (tester) async {
+    testWidgets('Hanya-baca: keduanya nonaktif dengan alasan, tetap terlihat', (
+      tester,
+    ) async {
       await start(tester);
       level = ProtectionLevel.readOnly;
       await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
       for (final k in ['suspend', 'run']) {
-        expect(tipOf(tester, Key('kube.cronjob.$k')), contains('Hanya-baca'),
-            reason: k);
+        expect(
+          tipOf(tester, Key('kube.cronjob.$k')),
+          contains('Hanya-baca'),
+          reason: k,
+        );
       }
       await stop(tester);
     });
 
     testWidgets('tanpa izin create jobs di namespace itu: Jalankan sekarang '
-        'menyebutnya; izin ditanyakan untuk jobs di namespace shop',
-        (tester) async {
+        'menyebutnya; izin ditanyakan untuk jobs di namespace shop', (
+      tester,
+    ) async {
       await start(tester);
       final asked = <Map<String, dynamic>>[];
       api.accessPolicy = (a) {
@@ -591,19 +632,25 @@ void main() {
       await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
       await pumpUntil(
         tester,
-        () => tipOf(tester, const Key('kube.cronjob.run'))
-            .contains('create jobs'),
+        () => tipOf(
+          tester,
+          const Key('kube.cronjob.run'),
+        ).contains('create jobs'),
         reason: 'alasan RBAC',
       );
-      expect(tipOf(tester, const Key('kube.cronjob.run')),
-          contains('namespace shop'));
+      expect(
+        tipOf(tester, const Key('kube.cronjob.run')),
+        contains('namespace shop'),
+      );
       final create = asked.firstWhere((a) => a['verb'] == 'create');
       expect(create['resource'], 'jobs');
       expect(create['group'], 'batch');
       expect(create['namespace'], 'shop');
       // Suspend tetap boleh (patch cronjobs).
-      expect(tipOf(tester, const Key('kube.cronjob.suspend')),
-          isNot(contains('Butuh izin')));
+      expect(
+        tipOf(tester, const Key('kube.cronjob.suspend')),
+        isNot(contains('Butuh izin')),
+      );
       await stop(tester);
     });
 
@@ -625,8 +672,10 @@ void main() {
         'metadata': {'uid': 'cj-uid'},
         'spec': {'suspend': true},
       });
-      expect(api.object(_cronJobs, 'shop', 'backup')!['spec']['suspend'],
-          isTrue);
+      expect(
+        api.object(_cronJobs, 'shop', 'backup')!['spec']['suspend'],
+        isTrue,
+      );
       final log = File(logPath).readAsStringSync();
       expect(log, contains('Suspend CronJob backup'));
       expect(log, contains('spec.suspend=true'));
@@ -655,7 +704,9 @@ void main() {
       // Pemberitahuan dengan tombol "Buka log".
       await pumpUntil(
         tester,
-        () => find.byKey(const Key('kube.cronjob.openLogs')).evaluate()
+        () => find
+            .byKey(const Key('kube.cronjob.openLogs'))
+            .evaluate()
             .isNotEmpty,
         reason: 'pemberitahuan Job dibuat',
       );
@@ -684,8 +735,10 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Ketik nama Job'), findsNothing);
-      expect(find.textContaining(RegExp(r'backup-manual-[a-z0-9]{5}')),
-          findsWidgets);
+      expect(
+        find.textContaining(RegExp(r'backup-manual-[a-z0-9]{5}')),
+        findsWidgets,
+      );
       await tester.enterText(
         find.byKey(const Key('kube.action.typedName')),
         'backup',
@@ -738,8 +791,8 @@ void main() {
         await tester.tap(find.byKey(const Key('kube.action.confirm')));
         await pumpUntil(
           tester,
-          () => find.textContaining('Job-nya tidak dibuat').evaluate()
-              .isNotEmpty,
+          () =>
+              find.textContaining('Job-nya tidak dibuat').evaluate().isNotEmpty,
           reason: 'penolakan tampil',
         );
         expect(dry(), hasLength(1));
@@ -755,7 +808,9 @@ void main() {
       await confirmBothSteps(tester);
       await pumpUntil(
         tester,
-        () => find.byKey(const Key('kube.cronjob.openLogs')).evaluate()
+        () => find
+            .byKey(const Key('kube.cronjob.openLogs'))
+            .evaluate()
             .isNotEmpty,
         reason: 'pemberitahuan Job dibuat',
       );
@@ -839,8 +894,7 @@ void main() {
         await confirmBothSteps(tester);
       }
       final names = {
-        for (final m in real())
-          (jsonDecode(m.body) as Map)['metadata']['name'],
+        for (final m in real()) (jsonDecode(m.body) as Map)['metadata']['name'],
       };
       expect(names, hasLength(2));
       await stop(tester);
