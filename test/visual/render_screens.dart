@@ -1305,6 +1305,155 @@ void main() {
     });
   }
 
+  // Hapus objek: dialog langkah 1 untuk pod milik ReplicaSet, namespace, dan
+  // PVC, di Hati-hati dan Produksi; lalu band "sedang dihapus" (finalizer).
+  for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {
+    for (final prod in [false, true]) {
+      scene('kube hapus${prod ? ' produksi' : ''}$size', (tester, theme) async {
+        final tag = '${prod ? '-prod' : ''}${size.isEmpty ? '' : '-min'}';
+        final api = await labApi(tester);
+        const pvType = KubeResourceType(
+          group: '',
+          version: 'v1',
+          kind: 'PersistentVolume',
+          plural: 'persistentvolumes',
+          namespaced: false,
+          verbs: ['delete', 'get', 'list', 'watch'],
+        );
+        const pvcType = KubeResourceType(
+          group: '',
+          version: 'v1',
+          kind: 'PersistentVolumeClaim',
+          plural: 'persistentvolumeclaims',
+          namespaced: true,
+          verbs: ['delete', 'get', 'list', 'watch'],
+        );
+        api.addObjects(FakeKubeApi.pods, [
+          {
+            ...pod('checkout-7f2a1-x9k2p'),
+            'metadata': <String, dynamic>{
+              ...(pod('checkout-7f2a1-x9k2p')['metadata'] as Map),
+              'ownerReferences': [
+                {
+                  'apiVersion': 'apps/v1',
+                  'kind': 'ReplicaSet',
+                  'name': 'checkout-7f2a1',
+                  'uid': 'rs-7f2a1',
+                  'controller': true,
+                },
+              ],
+            },
+          },
+        ]);
+        api.addObjects(FakeKubeApi.namespaces, [namespaceObj('toko')]);
+        api.addObjects(pvType, [
+          {
+            'metadata': {'name': 'pvc-3f9a2c1e'},
+            'spec': {
+              'persistentVolumeReclaimPolicy': 'Delete',
+              'claimRef': {'namespace': 'default', 'name': 'data-postgres-0'},
+            },
+            'status': {'phase': 'Bound'},
+          },
+        ]);
+        api.addObjects(pvcType, [
+          {
+            'metadata': {
+              'name': 'data-postgres-0',
+              'namespace': 'default',
+              'finalizers': ['kubernetes.io/pvc-protection'],
+            },
+            'spec': {'volumeName': 'pvc-3f9a2c1e'},
+            'status': {'phase': 'Bound'},
+          },
+        ]);
+        late Directory dir;
+        late ActionLog log;
+        await tester.runAsync(() async {
+          dir = await Directory.systemTemp.createTemp('hegi-visual-hapus-');
+          log = ActionLog('${dir.path}/kube-actions.jsonl');
+        });
+        final name = prod ? 'acme-prod' : 'hegilab';
+        await pumpCluster(tester, theme, api,
+            name: name,
+            width: w,
+            height: h,
+            waitRows: false,
+            prefs: {
+              _kubeKey('/tes/config', name):
+                  '{"protection":"${prod ? 'production' : 'careful'}",'
+                      '"protectionConfirmed":true}',
+            },
+            extraOverrides: [
+              actionLogProvider.overrideWith((ref) async => log),
+            ]);
+        Future<void> until(Finder f, String reason) => pumpUntil(
+            tester, () => f.evaluate().isNotEmpty,
+            reason: reason);
+        Future<void> nav(String key, {double delta = 120}) async {
+          // Di jendela sempit panel menutupi navigasi: tutup dulu.
+          final close = find.byKey(const Key('kube.detail.close'));
+          if (close.evaluate().isNotEmpty) {
+            await tester.tap(close);
+            await pumpReal(tester, 10);
+          }
+          final item = find.byKey(Key('kube.nav.$key'));
+          await tester.scrollUntilVisible(item, delta,
+              scrollable: find
+                  .ancestor(
+                      of: find.byWidgetPredicate((w) =>
+                          w.key is ValueKey<String> &&
+                          (w.key! as ValueKey<String>)
+                              .value
+                              .startsWith('kube.nav.')),
+                      matching: find.byType(Scrollable))
+                  .first);
+          await tester.tap(item);
+        }
+
+        Future<void> step1(String file) async {
+          await tester.tap(find.byKey(const Key('kube.delete')));
+          await until(find.byKey(const Key('kube.action.dialog')), 'dialog');
+          await pumpReal(tester, 10);
+          await shoot(tester, '$file$tag-$theme');
+          await tester.tap(find.byKey(const Key('kube.action.cancel')));
+          await pumpReal(tester, 10);
+        }
+
+        await until(find.text('checkout-7f2a1-x9k2p'), 'baris pod');
+        await tester.tap(find.text('checkout-7f2a1-x9k2p'));
+        await pumpReal(tester, 15);
+        await shoot(tester, 'kube-delete-detail$tag-$theme');
+        await step1('kube-delete-pod');
+
+        await nav('/namespaces');
+        await until(find.text('toko'), 'namespace');
+        await tester.tap(find.text('toko'));
+        await pumpReal(tester, 15);
+        await step1('kube-delete-namespace');
+
+        await nav('/persistentvolumeclaims', delta: -120);
+        await until(find.text('data-postgres-0'), 'pvc');
+        await tester.tap(find.text('data-postgres-0'));
+        await pumpReal(tester, 15);
+        await step1('kube-delete-pvc');
+
+        // Finalizer pvc-protection: objeknya tetap, "sedang dihapus".
+        if (!prod) {
+          final pvc = api.object(pvcType, 'default', 'data-postgres-0')!;
+          pvc['metadata']['deletionTimestamp'] = '2026-12-24T10:00:00Z';
+          api.emit(pvcType, pvc);
+          await until(find.byKey(const Key('kube.detail.deleting')), 'band');
+          await pumpReal(tester, 10);
+          await shoot(tester, 'kube-delete-deleting$tag-$theme');
+        }
+
+        await closeCluster(tester, api);
+        await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+      });
+    }
+  }
+
   Future<void> openOverview(WidgetTester tester) async {
     await tester.tap(find.byKey(const Key('kube.nav.overview')));
     await pumpUntil(

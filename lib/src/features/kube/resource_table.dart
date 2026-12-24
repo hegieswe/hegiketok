@@ -78,6 +78,7 @@ class ResourceTable extends StatefulWidget {
     this.onShell,
     this.onForward,
     this.onEdit,
+    this.onDelete,
     this.focusNode,
   });
 
@@ -116,6 +117,10 @@ class ResourceTable extends StatefulWidget {
 
   /// `e` pada baris terpilih: edit YAML; null = tanpa aksi pengubah.
   final ValueChanged<Map<String, dynamic>>? onEdit;
+
+  /// Ctrl+D pada baris terpilih: buka dialog hapus untuk baris itu saja;
+  /// null = tipe ini tidak bisa dihapus.
+  final ValueChanged<Map<String, dynamic>>? onDelete;
 
   /// Fokus keyboard tabel (satu untuk semua baris).
   final FocusNode? focusNode;
@@ -232,6 +237,24 @@ class _ResourceTableState extends State<ResourceTable> {
   KeyEventResult _onKey(FocusNode _, KeyEvent e) {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final kb = HardwareKeyboard.instance;
+    // Ctrl+D: hanya membuka dialog hapus untuk satu baris terpilih. Tabel
+    // hanya menerima tombol saat ia sendiri berfokus, jadi tidak pernah
+    // dari kolom teks.
+    if (e.logicalKey == LogicalKeyboardKey.keyD &&
+        kb.isControlPressed &&
+        !kb.isMetaPressed &&
+        !kb.isAltPressed &&
+        !kb.isShiftPressed &&
+        widget.onDelete != null) {
+      if (e is! KeyDownEvent) return KeyEventResult.handled;
+      final key = widget.selectedKey;
+      final row = key == null
+          ? null
+          : _visible().where((o) => objectKey(o) == key).firstOrNull;
+      if (row == null) return KeyEventResult.ignored;
+      widget.onDelete!(row);
+      return KeyEventResult.handled;
+    }
     if (kb.isMetaPressed || kb.isControlPressed || kb.isAltPressed) {
       return KeyEventResult.ignored;
     }

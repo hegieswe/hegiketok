@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
+import '../../kube/delete_action.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kube_yaml.dart';
@@ -15,6 +16,7 @@ import '../../kube/resource_store.dart';
 import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'delete_flow.dart';
 import 'kube_action_button.dart';
 import 'protection_banner.dart' show KubeInlineButton;
 import 'resource_summary.dart';
@@ -64,6 +66,7 @@ class ResourceDetail extends StatefulWidget {
     this.paused,
     this.actions = const [],
     this.runner,
+    this.onRefreshed,
   });
 
   final ClusterSession session;
@@ -94,9 +97,13 @@ class ResourceDetail extends StatefulWidget {
   /// Tombol aksi objek ini (log, shell, port-forward), di atas tab-tabnya.
   final List<Widget> actions;
 
-  /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML dan aksi workload
-  /// (restart, scale, rollback); null = tanpa.
+  /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML, aksi workload
+  /// (restart, scale, rollback), dan "Hapus"; null = tanpa.
   final ActionRunner? runner;
+
+  /// Isi objek yang dibaca ulang setelah dihapus atau ditolak karena
+  /// konflik (null = sudah tidak ada), agar panel tidak menunggu watch.
+  final ValueChanged<Map<String, dynamic>?>? onRefreshed;
 
   @override
   State<ResourceDetail> createState() => _ResourceDetailState();
@@ -131,7 +138,20 @@ class _ResourceDetailState extends State<ResourceDetail> {
     final secret = isSecret(apiVersion: type.apiVersion, kind: type.kind);
     final rawData = widget.object['data'];
     final client = widget.session.client;
-    final actions = [...widget.actions, ..._workloadActions()];
+    final actions = [
+      ...widget.actions,
+      ..._workloadActions(),
+      if (widget.runner case final runner? when deleteOffered(type))
+        DeleteButton(
+          runner: runner,
+          session: widget.session,
+          type: type,
+          object: widget.object,
+          deleted: widget.deleted,
+          onRefreshed: widget.onRefreshed,
+        ),
+    ];
+    final deleting = widget.deleted ? null : deletingOf(widget.object);
     return ResourceDetailFrame(
       type: type,
       namespace: _metaText(_shown, 'namespace'),
@@ -154,6 +174,8 @@ class _ResourceDetailState extends State<ResourceDetail> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (widget.deleted || widget.replaced) _band(),
+                    if (deleting != null && !widget.replaced)
+                      _deletingBand(deleting),
                     if (actions.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
@@ -336,6 +358,39 @@ class _ResourceDetailState extends State<ResourceDetail> {
     }
     return out;
   }
+
+  /// Objek masih ada tetapi sedang dihapus (finalizer, masa tenggang pod).
+  /// Tidak ada tombol hapus paksa atau lepas finalizer.
+  Widget _deletingBand(Deleting d) => Container(
+    key: const Key('kube.detail.deleting'),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+    decoration: BoxDecoration(
+      color: AppTheme.warning.withValues(alpha: 0.10),
+      border: Border(
+        bottom: BorderSide(color: AppTheme.warning.withValues(alpha: 0.3)),
+      ),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(
+            Icons.hourglass_top_rounded,
+            size: 15,
+            color: AppTheme.warning,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            deletingText(widget.type, d),
+            style: TextStyle(color: AppTheme.textPrimary, fontSize: 12),
+          ),
+        ),
+      ],
+    ),
+  );
 
   Widget _band() => Container(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),

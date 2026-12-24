@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
+import '../../kube/delete_action.dart' show deleteOffered;
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
 import '../../kube/kubeconfig.dart' show isUnencrypted;
@@ -23,6 +24,7 @@ import '../../theme/ui.dart';
 import 'cluster_dock.dart';
 import 'cluster_overview.dart';
 import 'cluster_settings_dialog.dart' show kubeServerLabel;
+import 'delete_flow.dart' show runDelete;
 import 'exec_launcher.dart';
 import 'forward_launcher.dart';
 import 'kubectl_terminal.dart';
@@ -584,6 +586,21 @@ class _ClusterViewState extends State<ClusterView> {
     });
   }
 
+  /// Isi [d] yang dibaca ulang setelah hapus (null = sudah tidak ada),
+  /// tanpa menunggu watch.
+  void _refreshed(_OpenDetail d, Map<String, dynamic>? latest) {
+    if (!mounted || !identical(d, _detail)) return;
+    setState(() {
+      if (latest != null) {
+        d.update(latest);
+      } else {
+        d
+          ..replacement = null
+          ..deleted = true;
+      }
+    });
+  }
+
   void _reopen() {
     final d = _detail;
     final o = d?.replacement;
@@ -631,6 +648,7 @@ class _ClusterViewState extends State<ClusterView> {
       onReopen: d.replacement == null ? null : _reopen,
       paused: _paused,
       runner: widget.runner,
+      onRefreshed: (latest) => _refreshed(d, latest),
       actions: [
         if (widget.logs case final logs? when LogSession.supports(d.entry.type))
           LogButton(
@@ -1536,6 +1554,25 @@ class _ClusterViewState extends State<ClusterView> {
             session: _session,
             type: type,
             object: o,
+          ),
+        ),
+        _ => null,
+      },
+      onDelete: switch (widget.runner) {
+        final runner? when deleteOffered(type) => (o) => unawaited(
+          runDelete(
+            context,
+            runner: runner,
+            session: _session,
+            type: type,
+            object: o,
+            checkFirst: true,
+            onRefreshed: (latest) {
+              final d = _detail;
+              if (d != null && d.key == objectKey(o) && d.entry.type == type) {
+                _refreshed(d, latest);
+              }
+            },
           ),
         ),
         _ => null,
