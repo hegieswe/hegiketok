@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1329,8 +1330,12 @@ class _ClusterViewState extends State<ClusterView> {
   /// Lebar tombol Terminal di toolbar, dibulatkan ke atas.
   static const _terminalWidth = 120.0;
 
-  /// Ruang paling sempit untuk nama jenis di judul toolbar.
+  /// Ruang paling sempit untuk nama jenis di judul toolbar satu baris.
   static const _minTitleWidth = 90.0;
+
+  /// Sisa judul (beberapa huruf dan elipsis) sebelum jumlah dan status
+  /// pantauan diringkas.
+  static const _stubTitleWidth = 12.0;
 
   Widget _toolbar(NavEntry entry, ResourceStore store) {
     final type = entry.type;
@@ -1359,9 +1364,17 @@ class _ClusterViewState extends State<ClusterView> {
         10 +
         textWidth(count, countStyle) +
         12 +
-        _LiveChip.leadWidth +
+        _LiveChip.leadWidth(store) +
         textWidth(live.label, _LiveChip.labelStyle) +
         (store.polled ? _refreshWidth : 0);
+    // Judul satu baris boleh dipotong, tetapi tidak lebih sempit dari ini.
+    final title = math.min(
+      textWidth(
+        entry.label,
+        const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+      ),
+      _minTitleWidth,
+    );
     // [compact]: ruangnya kurang untuk semuanya; jumlah dipotong dan status
     // pantauan tinggal titiknya (labelnya tetap di tooltip).
     Widget heading({required bool compact}) => Row(
@@ -1448,14 +1461,17 @@ class _ClusterViewState extends State<ClusterView> {
           // Sempit, atau judul tidak muat di samping pemilih dan saringan:
           // dua baris (judul, lalu namespace + saringan).
           if (c.maxWidth < (terminal == null ? 640 : 740) ||
-              c.maxWidth - right < tail + _minTitleWidth) {
+              c.maxWidth - right < tail + title) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 SizedBox(
                   height: 32,
+                  // Di sini judul boleh menyusut sampai beberapa huruf
+                  // dulu; baru bila itu pun tidak cukup, jumlah dan status
+                  // diringkas.
                   child: heading(
-                    compact: c.maxWidth < tail + _minTitleWidth,
+                    compact: c.maxWidth < tail + _stubTitleWidth,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -1680,8 +1696,9 @@ class _LiveChip extends StatelessWidget {
     fontWeight: FontWeight.w600,
   );
 
-  /// Lebar titik (atau putaran) dan jaraknya ke label.
-  static const leadWidth = 10.0 + 6;
+  /// Lebar titik (atau putaran saat memuat) dan jaraknya ke label.
+  static double leadWidth(ResourceStore store) =>
+      (store.loading ? 10.0 : 7.0) + 6;
 
   static ({Color color, String label, String tip, bool loading}) describe(
     ResourceStore store,
