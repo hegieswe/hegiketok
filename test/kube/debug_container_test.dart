@@ -177,6 +177,26 @@ void main() {
     });
   });
 
+  test('image dengan nama pengguna atau sandi ditolak; digest boleh', () {
+    for (final bad in [
+      'user:pass@registry.local/alat:1',
+      'user@registry.local/alat',
+      'busybox@latest',
+    ]) {
+      final why = checkDebugImage(bad);
+      expect(why, contains('nama pengguna atau sandi'), reason: bad);
+      expect(why, isNot(contains('pass')), reason: bad);
+    }
+    expect(
+      checkDebugImage('busybox@sha256:${'a' * 64}'),
+      isNull,
+    );
+    expect(
+      checkDebugImage('registry.local:5000/alat/debug:1@sha256:${'0' * 64}'),
+      isNull,
+    );
+  });
+
   group('nama container debug', () {
     test('debugger-<5 huruf>, unik terhadap semua container pod', () {
       final pod = _pod(
@@ -503,6 +523,27 @@ void main() {
         interval: const Duration(milliseconds: 20),
       );
       expect((gone as DebugStopped).reason, contains('sudah tidak ada'));
+    });
+
+    test('menunggu: 403 atau 401 → langsung berhenti, menyebut container '
+        'tetap ada', () async {
+      api.forbid('/api/v1/namespaces/shop/pods/api-0');
+      final watch = Stopwatch()..start();
+      final r = await waitForDebugContainer(
+        client,
+        namespace: 'shop',
+        pod: 'api-0',
+        uid: 'uid-1',
+        container: 'debugger-a',
+        limit: const Duration(seconds: 20),
+        interval: const Duration(milliseconds: 20),
+      );
+      api.unforbid('/api/v1/namespaces/shop/pods/api-0');
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      final stopped = r as DebugStopped;
+      expect(stopped.reason, contains('tidak bisa dibaca lagi'));
+      expect(stopped.reason, contains('tetap ada'));
+      expect(stopped.mentionsKept, isTrue);
     });
 
     test('menunggu: dibatalkan → berhenti tanpa membaca lagi', () async {

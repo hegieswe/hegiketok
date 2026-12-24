@@ -107,8 +107,18 @@ String? checkDebugImage(String image) {
     return 'Nama image tidak sah: tanpa spasi, contoh busybox:1.36 atau '
         'registry.contoh.id/alat/debug:1.';
   }
+  // @ hanya untuk digest di ujung. `pengguna:sandi@registry/...` bukan
+  // nama image, dan sandinya akan ikut tercatat di catatan aksi.
+  if (image.contains('@') && !_digestSuffix.hasMatch(image)) {
+    return 'Nama image tidak boleh memuat nama pengguna atau sandi. Tanda @ '
+        'hanya untuk digest di ujung, contoh busybox@sha256:….';
+  }
   return null;
 }
+
+final _digestSuffix = RegExp(
+  r'^[^@]+@[A-Za-z][A-Za-z0-9+._-]*:[0-9a-fA-F]{32,}$',
+);
 
 /// Tambahkan container debug [name] dari [image] ke [pod] (objek mentah).
 /// [targetContainer]: container yang prosesnya ikut terlihat (berbagi
@@ -201,8 +211,11 @@ class DebugRunning extends DebugWait {
 
 /// Tidak akan berjalan, atau batasnya habis; [reason] layak ditampilkan.
 class DebugStopped extends DebugWait {
-  const DebugStopped(this.reason);
+  const DebugStopped(this.reason, {this.mentionsKept = false});
   final String reason;
+
+  /// [reason] sudah menyebut bahwa container-nya tetap ada di pod.
+  final bool mentionsKept;
 }
 
 /// Pemanggil berhenti menunggu.
@@ -271,6 +284,7 @@ DebugWait? debugStateOf(Map<String, dynamic> pod, String container) {
       '${message.isEmpty ? '' : ': $message'}. Periksa nama image '
       '${image.isEmpty ? 'nya' : image}, atau pakai image yang bisa ditarik '
       'node ini. Container-nya tetap ada di pod.',
+      mentionsKept: true,
     );
   }
   return null;
@@ -314,6 +328,15 @@ Future<DebugWait> waitForDebugContainer(
           'Pod $pod sudah tidak ada, jadi shell debug tidak dibuka.',
         );
       }
+      if (f.kind == KubeFailureKind.auth ||
+          f.kind == KubeFailureKind.forbidden) {
+        // Tidak akan pulih dengan menunggu.
+        return DebugStopped(
+          'Status pod $pod tidak bisa dibaca lagi: ${f.message} Container '
+          'debug $container tetap ada di pod sampai pod dihapus.',
+          mentionsKept: true,
+        );
+      }
       // Galat sesaat: coba lagi sampai batasnya.
       last = f.message;
     }
@@ -323,6 +346,7 @@ Future<DebugWait> waitForDebugContainer(
         '${_duration(limit)}'
         '${last.isEmpty ? '' : ' (status terakhir: ${_clip(last)})'}. '
         'Container-nya tetap ada di pod; periksa event pod ini.',
+        mentionsKept: true,
       );
     }
     await Future<void>.delayed(interval);

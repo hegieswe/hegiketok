@@ -36,9 +36,19 @@ import 'pod_permission.dart';
 import 'resource_summary.dart' show kubeToast;
 
 /// Tidak jadi dibuka; [message] untuk pengguna.
+/// [pod] (mentah) sudah memuat container ephemeral [name].
+bool _hasEphemeral(Map<String, dynamic> pod, String name) {
+  final spec = pod['spec'];
+  final list = spec is Map ? spec['ephemeralContainers'] : null;
+  return list is List && list.any((c) => c is Map && c['name'] == name);
+}
+
 class _Refused implements Exception {
-  const _Refused(this.message);
+  const _Refused(this.message, {this.mentionsKept = false});
   final String message;
+
+  /// [message] sudah menyebut bahwa container debug-nya tetap ada di pod.
+  final bool mentionsKept;
 }
 
 /// Pendengar diberi tahu saat jawaban izin tiba atau [isOpening] berubah.
@@ -400,10 +410,12 @@ class ShellLauncher extends ChangeNotifier {
     notifyListeners();
     bool current() => !_disposed && identical(_debugRuns[id], run);
     String? message;
+    var mentionsKept = false;
     try {
       await _debug(context, runner, pod, target, current, from, run);
     } on _Refused catch (e) {
       message = e.message;
+      mentionsKept = e.mentionsKept;
     } finally {
       if (current()) {
         _debugRuns.remove(id);
@@ -415,7 +427,7 @@ class ShellLauncher extends ChangeNotifier {
           'Container debug $c tetap ada di pod ${run.pod} sampai pod '
           'dihapus.';
       message = message != null
-          ? '$message${message.contains('tetap ada') ? '' : ' $kept'}'
+          ? '$message${mentionsKept ? '' : ' $kept'}'
           : run.running
           ? 'Container debug $c sudah berjalan di pod ${run.pod}, tetapi '
                 'shell-nya tidak dibuka. $kept'
@@ -486,7 +498,19 @@ class ShellLauncher extends ChangeNotifier {
       name: container,
     );
     final result = await runner.run(context, spec);
-    if (result is ActionDone) {
+    if (result case ActionUncertain(:final current)) {
+      // Patch-nya mungkin sudah diterapkan, dan container debug tidak bisa
+      // dilepas lagi: cari di pod yang dibaca ulang.
+      if (current == null || !_hasEphemeral(current, container)) {
+        throw _Refused(
+          'Container debug $container mungkin sudah ditambahkan ke pod '
+          '$name; bila ada, ia tetap ada sampai pod dihapus.',
+          mentionsKept: true,
+        );
+      }
+    }
+    if (result is ActionDone ||
+        (result is ActionUncertain && result.current != null)) {
       // Dari sini container-nya sudah ada di pod: [debug] melaporkan setiap
       // akhir yang tidak membuka shell, juga bila tab ditutup sekarang.
       run
@@ -506,7 +530,8 @@ class ShellLauncher extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (result is! ActionDone) return; // sudah ditampilkan runner
+    // Tidak pasti tetapi container-nya ada di pod: lanjut menunggu.
+    if (result is! ActionDone && result is! ActionUncertain) return;
 
     final client = session.client;
     if (client == null) throw const _Refused(_offline);
@@ -531,8 +556,8 @@ class ShellLauncher extends ChangeNotifier {
     switch (wait) {
       case DebugCancelled():
         return;
-      case DebugStopped(:final reason):
-        throw _Refused(reason);
+      case DebugStopped(:final reason, :final mentionsKept):
+        throw _Refused(reason, mentionsKept: mentionsKept);
       case DebugRunning():
         break;
     }

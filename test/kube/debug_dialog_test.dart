@@ -492,6 +492,89 @@ void main() {
       await finish(tester);
     });
 
+    /// Debug lewat tombol detail sampai permintaan nyata dikirim.
+    Future<void> debugToReal(WidgetTester tester) async {
+      await openDetail(tester);
+      await tester.tap(find.byKey(const Key('kube.detail.debug')));
+      await until(tester, find.byKey(const Key('kube.debug.dialog')), 'dialog');
+      await tester.tap(find.byKey(const Key('kube.debug.submit')));
+      await until(tester, find.byKey(const Key('kube.action.dialog')), 'izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(
+        tester,
+        find.byKey(const Key('kube.action.dryRunOk')),
+        'dry-run',
+      );
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+    }
+
+    testWidgets('patch nyata tidak pasti dan container tidak terlihat di pod: '
+        'disebut mungkin sudah ditambahkan dan tetap ada', (tester) async {
+      await start(tester);
+      await pumpTab(tester);
+      api.dropMutationWhen = (m) => !m.dryRun;
+      await debugToReal(tester);
+      await until(tester, find.byKey(const Key('kube.action.result')), 'hasil');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await until(
+        tester,
+        find.textContaining('mungkin sudah ditambahkan ke pod web-1-a'),
+        'pesan',
+      );
+      expect(find.textContaining('tetap ada sampai pod dihapus'), findsOneWidget);
+      expect(
+        api.channels.where((c) => c.uri.path.endsWith('/attach')),
+        isEmpty,
+      );
+      await finish(tester);
+    });
+
+    testWidgets('patch nyata tidak pasti tetapi container ada di pod: lanjut '
+        'menunggu lalu shell debug terbuka', (tester) async {
+      await start(tester);
+      await pumpTab(tester);
+      api.dropMutationWhen = (m) {
+        if (m.dryRun) return false;
+        // Server sempat menerapkannya sebelum sambungan putus.
+        final name =
+            ((jsonDecode(m.body) as Map)['spec']['ephemeralContainers']
+                    as List)
+                .single['name'];
+        // Salinan JSON: peta bertipe dinamis.
+        final pod = jsonDecode(jsonEncode(_pod())) as Map<String, dynamic>;
+        api.emit(
+          FakeKubeApi.pods,
+          pod
+            ..['spec']['ephemeralContainers'] = [
+              {'name': name, 'image': 'busybox:1.36'},
+            ]
+            ..['status']['ephemeralContainerStatuses'] = [
+              {
+                'name': name,
+                'state': {'running': <String, dynamic>{}},
+              },
+            ],
+        );
+        return true;
+      };
+      await debugToReal(tester);
+      bool docked() =>
+          tab.dock.items.whereType<ShellDockItem>().any((i) => i.debug);
+      await pumpUntil(
+        tester,
+        () =>
+            docked() ||
+            find.byKey(const Key('kube.action.result')).evaluate().isNotEmpty,
+        reason: 'hasil atau shell',
+      );
+      if (!docked()) {
+        await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      }
+      await pumpUntil(tester, docked, reason: 'shell debug di dock');
+      expect(find.textContaining('mungkin sudah ditambahkan'), findsNothing);
+      await finish(tester);
+    });
+
     testWidgets('image gagal ditarik: pesan status tampil, shell tidak '
         'dibuka', (tester) async {
       await start(tester);
