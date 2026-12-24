@@ -138,15 +138,22 @@ Future<void> openYamlEditorChecked(
     name: m is Map ? '${m['name'] ?? ''}' : '',
   );
   if (runner.busy) {
-    kubeToast(context, 'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
-        'selesai.');
+    kubeToast(
+      context,
+      'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
+      'selesai.',
+    );
     return;
   }
-  final reason = runner.blockedReason(probe) ?? await runner.deniedReason(probe);
+  final reason =
+      runner.blockedReason(probe) ?? await runner.deniedReason(probe);
   if (!context.mounted) return;
   if (reason != null) {
-    kubeToast(context, 'Tidak bisa mengedit: $reason',
-        duration: const Duration(seconds: 4));
+    kubeToast(
+      context,
+      'Tidak bisa mengedit: $reason',
+      duration: const Duration(seconds: 4),
+    );
     return;
   }
   await openYamlEditor(
@@ -181,12 +188,8 @@ Future<bool> openYamlEditor(
     // Esc dan klik di luar sama-sama lewat PopScope editor: perubahan yang
     // belum disimpan selalu ditanyakan dulu.
     barrierDismissible: true,
-    builder: (_) => YamlEditor(
-      runner: runner,
-      session: session,
-      type: type,
-      base: base,
-    ),
+    builder: (_) =>
+        YamlEditor(runner: runner, session: session, type: type, base: base),
   );
   return saved ?? false;
 }
@@ -224,6 +227,9 @@ class _YamlEditorState extends State<YamlEditor> {
 
   /// Keterangan bahwa dasar edit diganti versi server terbaru.
   String? _refreshedNote;
+
+  /// Hasil simpan sebelumnya tidak pasti; dasar edit dibaca ulang.
+  String? _uncertainNote;
   bool _saving = false;
 
   bool get _dirty => _text.text != widget.base.text && _text.text != _base.text;
@@ -233,11 +239,13 @@ class _YamlEditorState extends State<YamlEditor> {
     super.initState();
     _text.addListener(_onText);
     widget.runner.addListener(_onRunner);
+    widget.runner.decisionChanges.addListener(_onRunner);
   }
 
   @override
   void dispose() {
     widget.runner.removeListener(_onRunner);
+    widget.runner.decisionChanges.removeListener(_onRunner);
     _text.dispose();
     _focus.dispose();
     super.dispose();
@@ -303,12 +311,17 @@ class _YamlEditorState extends State<YamlEditor> {
         return;
       case EditOk():
     }
-    final spec = editSpec(
-      widget.type,
-      _base,
-      c,
-      refreshed: _refreshedNote != null,
-    );
+    // Konflik dijelaskan pita editor sesudah dibandingkan ulang.
+    final spec =
+        editSpec(
+          widget.type,
+          _base,
+          c,
+          refreshed: _refreshedNote != null,
+        ).shownBy(
+          (r) =>
+              r is ActionFailed && r.failure.kind == KubeFailureKind.conflict,
+        );
     setState(() => _saving = true);
     final ActionResult r;
     try {
@@ -331,7 +344,9 @@ class _YamlEditorState extends State<YamlEditor> {
         _useBase(
           current,
           'Hasil penyimpanan tidak bisa dipastikan. Diff di bawah '
-          'dibandingkan dengan keadaan objek yang dibaca ulang dari server.',
+          'dibandingkan dengan keadaan objek yang dibaca ulang dari server; '
+          'periksa sebelum menyimpan lagi.',
+          uncertain: true,
         );
       case ActionUncertain(gone: true):
         _setProblem('Objeknya sudah tidak ada di server.');
@@ -344,8 +359,10 @@ class _YamlEditorState extends State<YamlEditor> {
   Future<void> _rebase(String note) async {
     final client = widget.session.client;
     if (client == null) {
-      _setProblem('$note\nVersi terbarunya belum bisa dibaca: cluster tidak '
-          'tersambung.');
+      _setProblem(
+        '$note\nVersi terbarunya belum bisa dibaca: cluster tidak '
+        'tersambung.',
+      );
       return;
     }
     try {
@@ -367,14 +384,19 @@ class _YamlEditorState extends State<YamlEditor> {
     }
   }
 
-  void _useBase(Map<String, dynamic> raw, String note) {
+  void _useBase(
+    Map<String, dynamic> raw,
+    String note, {
+    bool uncertain = false,
+  }) {
     setState(() {
       _base = EditBase.fromRaw(
         raw,
         apiVersion: widget.type.apiVersion,
         kind: widget.type.kind,
       );
-      _refreshedNote = note;
+      _refreshedNote = uncertain ? null : note;
+      _uncertainNote = uncertain ? note : null;
       _problem = null;
       _problemLine = null;
       _view = _View.diff;
@@ -475,6 +497,14 @@ class _YamlEditorState extends State<YamlEditor> {
                   title: 'Objek berubah di server',
                   text: note,
                 ),
+              if (_uncertainNote case final note?)
+                _Band(
+                  key: const Key('kube.yaml.uncertain'),
+                  color: AppTheme.warning,
+                  icon: Icons.help_outline_rounded,
+                  title: 'Hasilnya tidak pasti',
+                  text: note,
+                ),
               if (_problem case final p?)
                 _Band(
                   key: const Key('kube.yaml.problem'),
@@ -483,7 +513,10 @@ class _YamlEditorState extends State<YamlEditor> {
                   text: _problemLine == null ? p : 'Baris $_problemLine: $p',
                   action: _problemLine == null
                       ? null
-                      : ('Ke baris $_problemLine', () => _goToLine(_problemLine!)),
+                      : (
+                          'Ke baris $_problemLine',
+                          () => _goToLine(_problemLine!),
+                        ),
                 ),
               Expanded(
                 child: switch (_view) {
@@ -553,6 +586,26 @@ class _YamlEditorState extends State<YamlEditor> {
     ),
   );
 
+  (String, String, List<DiffLine>)? _diffMemo;
+
+  /// Diff dasar → [display], diingat sampai salah satunya berubah (diff
+  /// YAML besar mahal dihitung tiap gambar ulang).
+  List<DiffLine> _diffOf(String display) {
+    final memo = _diffMemo;
+    if (memo != null && memo.$1 == _base.text && memo.$2 == display) {
+      return memo.$3;
+    }
+    final d = diffLines(_base.text, display);
+    _diffMemo = (_base.text, display, d);
+    return d;
+  }
+
+  /// Alasan menyimpan tidak bisa sekarang (tingkat, mode hanya-baca global,
+  /// sambungan), yang bisa berubah selagi editor terbuka.
+  String? get _blocked => widget.runner.blockedReason(
+    editProbeSpec(widget.type, namespace: _base.namespace, name: _base.name),
+  );
+
   Widget _diffBody() {
     final c = _check();
     return switch (c) {
@@ -560,7 +613,7 @@ class _YamlEditorState extends State<YamlEditor> {
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
         child: DiffView(
           key: const Key('kube.yaml.diff'),
-          lines: diffLines(_base.text, c.display),
+          lines: _diffOf(c.display),
         ),
       ),
       EditUnchanged() => const PanelMessage(
@@ -580,41 +633,52 @@ class _YamlEditorState extends State<YamlEditor> {
     };
   }
 
-  Widget _footer(bool busy) => Container(
-    padding: const EdgeInsets.fromLTRB(20, 10, 16, 12),
-    decoration: BoxDecoration(
-      border: Border(top: BorderSide(color: AppTheme.border)),
-    ),
-    child: Row(
-      children: [
-        Expanded(
-          child: Text(
-            busy
-                ? 'Menyimpan: ikuti dialognya…'
-                : _dirty
-                ? 'Ada perubahan yang belum disimpan · Esc untuk menutup'
-                : 'Belum ada perubahan · Esc untuk menutup',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: AppTheme.textFaint, fontSize: 11.5),
+  Widget _footer(bool busy) {
+    final blocked = busy ? null : _blocked;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(20, 10, 16, 12),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: AppTheme.border)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              busy
+                  ? 'Menyimpan: ikuti dialognya…'
+                  : blocked != null
+                  ? 'Tidak bisa disimpan: $blocked'
+                  : _dirty
+                  ? 'Ada perubahan yang belum disimpan · Esc untuk menutup'
+                  : 'Belum ada perubahan · Esc untuk menutup',
+              key: const Key('kube.yaml.status'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: blocked != null ? AppTheme.warning : AppTheme.textFaint,
+                fontSize: 11.5,
+              ),
+            ),
           ),
-        ),
-        TextButton(
-          key: const Key('kube.yaml.cancel'),
-          onPressed: busy ? null : () => unawaited(_close()),
-          style: withFocusRing(const ButtonStyle()),
-          child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
-        ),
-        const SizedBox(width: 8),
-        FilledButton(
-          key: const Key('kube.yaml.save'),
-          onPressed: busy ? null : () => unawaited(_save()),
-          style: withFocusRing(const ButtonStyle()),
-          child: Text(_refreshedNote == null ? 'Simpan…' : 'Simpan lagi…'),
-        ),
-      ],
-    ),
-  );
+          TextButton(
+            key: const Key('kube.yaml.cancel'),
+            onPressed: busy ? null : () => unawaited(_close()),
+            style: withFocusRing(const ButtonStyle()),
+            child: Text('Batal', style: TextStyle(color: AppTheme.textMuted)),
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            key: const Key('kube.yaml.save'),
+            onPressed: busy || blocked != null
+                ? null
+                : () => unawaited(_save()),
+            style: withFocusRing(const ButtonStyle()),
+            child: Text(_refreshedNote == null ? 'Simpan…' : 'Simpan lagi…'),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Pita keterangan di bawah kepala editor.
@@ -920,10 +984,7 @@ class _DiffViewState extends State<DiffView> {
                 ),
               ],
             ),
-            style: const TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-            ),
+            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
           ),
         ),
         if (maxHeight == null)

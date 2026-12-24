@@ -244,6 +244,25 @@ void main() {
       );
     });
 
+    test('generation lama di teks (sesudah dibandingkan ulang) tidak '
+        'terkirim dan bukan selisih', () {
+      final raw = _deployment()..['metadata']['generation'] = 4;
+      final old = EditBase.fromRaw(raw);
+      raw['metadata']
+        ..['generation'] = 5
+        ..['resourceVersion'] = '42';
+      final latest = EditBase.fromRaw(raw);
+      // Teks pengguna masih dari versi lama (generation 4).
+      final ok = _ok(
+        checkEdit(latest, _replace(old.text, 'replicas: 2', 'replicas: 3')),
+      );
+      expect((ok.patch['metadata'] as Map).containsKey('generation'), isFalse);
+      expect(
+        checkEdit(latest, old.text),
+        isA<EditUnchanged>(),
+      );
+    });
+
     test('resourceVersion dihapus dari teks: tetap dikirim', () {
       final ok = _ok(
         checkEdit(

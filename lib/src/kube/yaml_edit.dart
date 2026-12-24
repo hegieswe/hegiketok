@@ -287,6 +287,14 @@ EditCheck checkEdit(EditBase base, String edited) {
   } else {
     meta['resourceVersion'] = base.resourceVersion;
   }
+  // generation juga milik server: yang lama di teks (setelah dibandingkan
+  // ulang) tidak boleh menjadi selisih atau ikut terkirim.
+  final generation = (shown['metadata'] as Map?)?['generation'];
+  if (generation == null) {
+    meta.remove('generation');
+  } else {
+    meta['generation'] = generation;
+  }
   if (obj.containsKey('status')) return const EditForbidden('status');
   if (meta.containsKey('managedFields')) {
     return const EditForbidden('metadata.managedFields');

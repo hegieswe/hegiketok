@@ -378,10 +378,10 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.yaml.save')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
-      await waitFor(tester, const Key('kube.action.result'), 'dry-run ditolak');
-      expect(real(), isEmpty);
-      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
       await waitFor(tester, const Key('kube.yaml.conflict'), 'konflik');
+      expect(real(), isEmpty);
+      // Konflik dijelaskan oleh pita editor saja, tanpa dialog hasil ganda.
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
       expect(
         find.descendant(
           of: find.byKey(const Key('kube.yaml.conflict')),
@@ -415,6 +415,69 @@ void main() {
       expect((body['metadata'] as Map)['resourceVersion'], newRv);
       expect(api.mutations.where((m) => m.dryRun), hasLength(2));
       await tester.pump(const Duration(seconds: 5));
+      await stop(tester);
+    });
+  });
+
+  group('simpan: keadaan lain', () {
+    testWidgets('hasil tidak pasti: pita "Hasilnya tidak pasti", bukan '
+        'pita konflik', (tester) async {
+      await start(tester);
+      await host(tester);
+      await openEditor(tester);
+      await type(
+        tester,
+        text(tester).text.replaceFirst('replicas: 2', 'replicas: 3'),
+      );
+      await saveToStep2(tester);
+      api.dropNextMutationAfterBody = true;
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.result'), 'tidak pasti');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await waitFor(tester, const Key('kube.yaml.uncertain'), 'pita');
+      expect(find.byKey(const Key('kube.yaml.conflict')), findsNothing);
+      expect(find.byKey(const Key('kube.yaml.editor')), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await stop(tester);
+    });
+
+    testWidgets('hanya-baca dinyalakan selagi editor terbuka: Simpan '
+        'nonaktif dengan alasan', (tester) async {
+      await start(tester);
+      await host(tester);
+      await openEditor(tester);
+      await type(
+        tester,
+        text(tester).text.replaceFirst('replicas: 2', 'replicas: 3'),
+      );
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('kube.yaml.save')))
+            .onPressed,
+        isNotNull,
+      );
+      globalReadOnly = true;
+      access.refresh();
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('kube.yaml.save')))
+            .onPressed,
+        isNull,
+      );
+      final status = tester.widget<Text>(
+        find.byKey(const Key('kube.yaml.status')),
+      );
+      expect(status.data, startsWith('Tidak bisa disimpan: '));
+      globalReadOnly = false;
+      access.refresh();
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('kube.yaml.save')))
+            .onPressed,
+        isNotNull,
+      );
       await stop(tester);
     });
   });
