@@ -571,6 +571,27 @@ void main() {
       expect(c, isA<EditInvalid>());
     });
 
+    test('penanda di ConfigMap (bukan Secret) ditolak, tidak dikirim', () {
+      final b = EditBase.fromRaw({
+        'apiVersion': 'v1',
+        'kind': 'ConfigMap',
+        'metadata': {
+          'name': 'pengaturan',
+          'namespace': 'shop',
+          'uid': 'c-1',
+          'resourceVersion': '3',
+        },
+        'data': {'mode': 'cepat'},
+      });
+      expect(b.text, isNot(contains(kMaskedValue)));
+      final c = checkEdit(
+        b,
+        _replace(b.text, 'mode: cepat', 'mode: $kMaskedValue'),
+      );
+      expect(c, isA<EditInvalid>());
+      expect((c as EditInvalid).message, contains(kMaskedValue));
+    });
+
     test('nilai bukan teks → tidak sah', () {
       final edited = _replace(
         base.text,

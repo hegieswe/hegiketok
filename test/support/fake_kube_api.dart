@@ -1276,9 +1276,14 @@ class FakeKubeApi {
       return _status(res, 400, 'BadRequest', 'body must be an object');
     }
     // uid tidak bisa diubah: patch yang membawa uid lain (objeknya sudah
-    // diganti objek baru bernama sama) ditolak 422 seperti API server.
+    // diganti objek baru bernama sama) ditolak 422 seperti API server. Hanya
+    // PATCH: jawaban PUT untuk uid lain tidak ditiru di sini (app tidak
+    // mengirim PUT).
     final wantedUid = (next['metadata'] as Map?)?['uid'];
-    if (!scale && wantedUid != null && wantedUid != meta['uid']) {
+    if (!scale &&
+        req.method == 'PATCH' &&
+        wantedUid != null &&
+        wantedUid != meta['uid']) {
       final cause = {
         'reason': 'FieldValueInvalid',
         'message': 'Invalid value: "$wantedUid": field is immutable',

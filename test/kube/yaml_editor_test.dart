@@ -542,6 +542,52 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
       await stop(tester);
     });
+
+    testWidgets('409 lalu dibandingkan ulang: nilai Secret di server tetap '
+        'tersamar, simpan lagi hanya mengirim nilai yang diubah', (
+      tester,
+    ) async {
+      await start(tester);
+      await host(tester);
+      await openEditor(tester, type: _secrets, name: 'kredensial');
+      final edited = text(tester).text
+          .replaceFirst('password: $kMaskedValue', 'password: $_newB64');
+      await type(tester, edited);
+      // Orang lain menambah kunci baru sesudah editor dibuka.
+      final other = api.object(_secrets, 'shop', 'kredensial')!;
+      (other['data'] as Map)['token'] = base64.encode(utf8.encode('tok-rhs'));
+      api.emit(_secrets, other);
+      await tester.tap(find.byKey(const Key('kube.yaml.save')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.yaml.conflict'), 'konflik');
+      // Nilai server (lama dan baru) tidak tampil di mana pun.
+      for (final leak in [
+        _pw,
+        _pwB64,
+        'tok-rhs',
+        base64.encode(utf8.encode('tok-rhs')),
+      ]) {
+        expect(screenText(tester), isNot(contains(leak)), reason: leak);
+      }
+      await tester.tap(find.byKey(const Key('kube.yaml.view.editor')));
+      await tester.pumpAndSettle();
+      expect(text(tester).text, edited);
+      await saveToStep2(tester);
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('kube.yaml.editor')).evaluate().isEmpty,
+        reason: 'tersimpan',
+      );
+      final body = real().single.body;
+      // Tanpa penanda dan tanpa nilai lama; nilai baru apa adanya.
+      expect(body, isNot(contains(kMaskedValue)));
+      expect(body, isNot(contains(_pwB64)));
+      expect((jsonDecode(body)['data'] as Map)['password'], _newB64);
+      await tester.pump(const Duration(seconds: 5));
+      await stop(tester);
+    });
   });
 
   group('tombol Edit', () {
