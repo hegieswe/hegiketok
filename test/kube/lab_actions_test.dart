@@ -362,12 +362,157 @@ Future<ClusterSession> _connected(ClusterSession s) async {
   return s;
 }
 
+/// CronJob [name]: suspend dan lanjutkan, lalu "jalankan sekarang": Job-nya
+/// punya pemilik dan anotasi manual, dan log-nya terbaca lewat [rig].
+Future<void> _cronJob(_Rig rig, String name) async {
+  await labApply('''
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: $name, namespace: $_ns}
+spec:
+  schedule: "0 0 1 1 *"
+  suspend: false
+  jobTemplate:
+    metadata: {labels: {app: $name}}
+    spec:
+      backoffLimit: 0
+      template:
+        metadata: {labels: {app: $name}}
+        spec:
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 1
+          containers:
+            - name: kerja
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c", "echo HALO-UJI-CRON-\$((40+2))"]
+''');
+  final t = rig.type('batch', 'cronjobs');
+  Future<Object?> suspended() async =>
+      ((await _kget('cronjob', name))!['spec'] as Map)['suspend'];
+  for (final on in [true, false]) {
+    final r = await rig.run(
+      suspendSpec(await rig.get(t, name), suspend: on, type: t),
+      probe: _probe('cronjob', name),
+    );
+    expect(r, isA<ActionDone>(), reason: _why(r));
+    expect(await suspended(), on);
+  }
+
+  final cj = await rig.get(t, name);
+  final spec = runNowSpec(cj, manualJobSuffix(), cronJobType: t);
+  final r = await rig.run(spec, probe: _probe('job', spec.name));
+  expect(r, isA<ActionDone>(), reason: _why(r));
+  final job = await _kget('job', spec.name);
+  final owner = (_meta(job)['ownerReferences'] as List).single as Map;
+  expect(
+    (owner['kind'], owner['name'], owner['uid'], owner['controller']),
+    ('CronJob', name, _uid(cj), true),
+  );
+  expect(
+    _meta(job)['annotations'],
+    containsPair(kInstantiateAnnotation, 'manual'),
+  );
+  await labKubectl([
+    'wait', '--for=condition=complete', 'job/${spec.name}', '-n', _ns, //
+    '--timeout=120s',
+  ], timeout: const Duration(seconds: 130));
+  final pod = (await _pods('job-name=${spec.name}')).single;
+  final text = utf8.decode(
+    await rig.client
+        .openLog(_ns, '${_meta(pod)['name']}', const LogQuery())
+        .expand((c) => c)
+        .toList(),
+  );
+  expect(text, contains('HALO-UJI-CRON-42'));
+}
+
+/// Pod `pause` [podName] tanpa shell: shell biasa menawarkan container debug,
+/// container debug ditambahkan lewat [rig], lalu attach dan `echo`.
+Future<void> _debug(_Rig rig, String podName) async {
+  await labApply(_pod(podName, container: 'pause'));
+  await labKubectl([
+    'wait', '--for=condition=Ready', 'pod/$podName', '-n', _ns, //
+    '--timeout=90s',
+  ], timeout: const Duration(seconds: 100));
+  final t = rig.type('', 'pods');
+  var pod = await rig.get(t, podName);
+  final uid = _uid(pod);
+
+  // Shell biasa: image tanpa shell → tawaran container debug.
+  final plain = rig.shell(
+    podName,
+    'pause',
+    uid,
+    await rig.shellGrant(podName, 'pause'),
+  );
+  await _until(() async => plain.ended.value != null, 'shell berakhir');
+  expect(plain.ended.value!.noShell, isTrue, reason: plain.ended.value!.reason);
+
+  pod = await rig.get(t, podName);
+  final name = newDebugContainerName(pod);
+  final spec = debugSpec(
+    pod,
+    image: kDebugDefaultImage,
+    targetContainer: 'pause',
+    name: name,
+  );
+  final r = await rig.run(spec, probe: _probe('pod', podName));
+  expect(r, isA<ActionDone>(), reason: _why(r));
+  final wait = await waitForDebugContainer(
+    rig.client,
+    namespace: _ns,
+    pod: podName,
+    uid: uid,
+    container: name,
+  );
+  expect(wait, isA<DebugRunning>());
+
+  final s = rig.shell(
+    podName,
+    name,
+    uid,
+    await rig.shellGrant(podName, name),
+    attach: true,
+  );
+  await _until(
+    () async => s.connected.value || s.ended.value != null,
+    'attach',
+  );
+  expect(s.ended.value?.reason, isNull);
+  // busybox membuang ketikan yang tiba bersama jawaban posisi kursor;
+  // ulangi sampai jawabannya tampil.
+  final sw = Stopwatch()..start();
+  while (!_screen(s).contains('DEBUG-42')) {
+    if (sw.elapsed > const Duration(seconds: 30)) {
+      fail('echo di container debug: ${_screen(s)}');
+    }
+    s.writeInput('echo DEBUG-\$((40+2))\r');
+    await Future<void>.delayed(const Duration(seconds: 1));
+  }
+  expect(s.ended.value, isNull);
+}
+
 Future<void> main() async {
   final skip = await kubeLabSkipReason();
   final bastionSkip = skip ?? await kubeLabBastionSkipReason();
 
   late Directory logDir;
   late ActionLog log;
+
+  // Tes aksi yang terdaftar dan yang benar-benar berjalan di proses ini:
+  // "catatan aksi" memeriksa catatan dari tes-tes itu, jadi hanya bermakna
+  // bila semuanya berjalan (bukan saat dipilih sendiri dengan --plain-name).
+  var declared = 0;
+  var ran = 0;
+  void actionTest(
+    String description,
+    Future<void> Function() body, {
+    bool counted = true,
+  }) {
+    if (counted) declared++;
+    test(description, body);
+  }
 
   group('lab aksi', () {
     setUpAll(() async {
@@ -391,11 +536,12 @@ Future<void> main() async {
     group('admin', () {
       late _Rig rig;
       setUp(() async {
+        ran++;
         rig = _Rig(await _connected(labSession()), log);
       });
       tearDown(() => rig.dispose());
 
-      test('edit YAML: merge patch tersimpan tanpa menimpa bagian tersembunyi; '
+      actionTest('edit YAML: merge patch tersimpan tanpa menimpa bagian tersembunyi; '
           '409 bila objek berubah di antaranya, lalu simpan lagi', () async {
         await labApply(_deployment('edit-web'));
         await _rollout('edit-web');
@@ -476,57 +622,66 @@ Future<void> main() async {
         expect(_meta(now)['annotations'], containsPair('orang-lain', 'ubah'));
       });
 
-      test('edit Secret: penanda tidak terkirim, nilai baru tersimpan, dan '
-          'tidak ada nilai di diff maupun catatan', () async {
-        await labApply('''
+      actionTest(
+        'edit Secret: penanda tidak terkirim, nilai baru tersimpan, dan '
+        'tidak ada nilai di diff maupun catatan',
+        () async {
+          await labApply('''
 apiVersion: v1
 kind: Secret
 metadata: {name: uji-rahasia, namespace: $_ns}
 type: Opaque
 data: {kunci: ${_b64(_fakeOld)}}
 ''');
-        final t = rig.type('', 'secrets');
-        final base = EditBase.fromRaw(
-          await rig.get(t, 'uji-rahasia'),
-          apiVersion: t.apiVersion,
-          kind: t.kind,
-        );
-        expect(base.secret, isTrue);
-        for (final v in [_fakeOld, _b64(_fakeOld)]) {
-          expect(base.text.contains(v), isFalse);
-        }
-        final o = jsonDecode(jsonEncode(base.shown)) as Map<String, dynamic>;
-        (o['data'] as Map)['baru'] = _b64(_fakeNew);
-        ((o['metadata'] as Map)['labels'] ??= <String, dynamic>{}) as Map;
-        ((o['metadata'] as Map)['labels'] as Map)['diubah'] = 'ya';
-        final ok = checkEdit(base, toYaml(o));
-        expect(ok, isA<EditOk>(), reason: '$ok');
-        final spec = editSpec(t, base, ok as EditOk);
-        final shownText = [
-          spec.title,
-          spec.summary,
-          spec.logNote ?? '',
-          ...spec.details,
-          for (final l in spec.diff!) l.text,
-        ].join('\n');
-        for (final v in [_fakeOld, _fakeNew, _b64(_fakeOld), _b64(_fakeNew)]) {
-          expect(shownText.contains(v), isFalse);
-        }
-        expect(spec.logNote, contains('data.baru: kunci baru'));
-        final r = await rig.run(spec, probe: _probe('secret', 'uji-rahasia'));
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        final now = await _kget('secret', 'uji-rahasia');
-        expect(now!['data'], {
-          'kunci': _b64(_fakeOld), // penanda tidak menimpa nilai lama
-          'baru': _b64(_fakeNew),
-        });
-        expect(_meta(now)['labels'], containsPair('diubah', 'ya'));
-      });
+          final t = rig.type('', 'secrets');
+          final base = EditBase.fromRaw(
+            await rig.get(t, 'uji-rahasia'),
+            apiVersion: t.apiVersion,
+            kind: t.kind,
+          );
+          expect(base.secret, isTrue);
+          for (final v in [_fakeOld, _b64(_fakeOld)]) {
+            expect(base.text.contains(v), isFalse);
+          }
+          final o = jsonDecode(jsonEncode(base.shown)) as Map<String, dynamic>;
+          (o['data'] as Map)['baru'] = _b64(_fakeNew);
+          ((o['metadata'] as Map)['labels'] ??= <String, dynamic>{}) as Map;
+          ((o['metadata'] as Map)['labels'] as Map)['diubah'] = 'ya';
+          final ok = checkEdit(base, toYaml(o));
+          expect(ok, isA<EditOk>(), reason: '$ok');
+          final spec = editSpec(t, base, ok as EditOk);
+          final shownText = [
+            spec.title,
+            spec.summary,
+            spec.logNote ?? '',
+            ...spec.details,
+            for (final l in spec.diff!) l.text,
+          ].join('\n');
+          for (final v in [
+            _fakeOld,
+            _fakeNew,
+            _b64(_fakeOld),
+            _b64(_fakeNew),
+          ]) {
+            expect(shownText.contains(v), isFalse);
+          }
+          expect(spec.logNote, contains('data.baru: kunci baru'));
+          final r = await rig.run(spec, probe: _probe('secret', 'uji-rahasia'));
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          final now = await _kget('secret', 'uji-rahasia');
+          expect(now!['data'], {
+            'kunci': _b64(_fakeOld), // penanda tidak menimpa nilai lama
+            'baru': _b64(_fakeNew),
+          });
+          expect(_meta(now)['labels'], containsPair('diubah', 'ya'));
+        },
+      );
 
-      test('restart memicu rollout baru; objek pengganti bernama sama '
+      actionTest('restart memicu rollout baru; objek pengganti bernama sama '
           'ditolak (uid)', () async {
         await labApply(_deployment('restart-web'));
         await _rollout('restart-web');
+        await _settled('deployment', 'restart-web');
         final t = rig.type('apps', 'deployments');
         final obj = await rig.get(t, 'restart-web');
         expect(
@@ -574,6 +729,7 @@ data: {kunci: ${_b64(_fakeOld)}}
           '--wait=true',
         ]);
         await labApply(_deployment('restart-web'));
+        await _settled('deployment', 'restart-web');
         final r2 = await rig.run(
           restartSpec(t, stale, DateTime.now()),
           probe: _probe('deployment', 'restart-web'),
@@ -591,132 +747,144 @@ data: {kunci: ${_b64(_fakeOld)}}
         );
       });
 
-      test('scale 3 → 1 → 0 → 2; resourceVersion lama ditolak 409', () async {
-        await labApply(_deployment('scale-web', replicas: 3));
-        await _rollout('scale-web');
-        final t = rig.type('apps', 'deployments');
-        Future<Object?> replicas() async =>
-            ((await _kget('deployment', 'scale-web'))!['spec']
-                as Map)['replicas'];
-        for (final (n, level) in [
-          (1, ProtectionLevel.careful),
-          (0, ProtectionLevel.production),
-          (2, ProtectionLevel.careful),
-        ]) {
-          rig.level = level;
-          final asked = rig.ui.decisions.length;
-          final spec = scaleSpec(t, await rig.get(t, 'scale-web'), n);
-          expect(
-            spec.action,
-            n == 0 ? KubeAction.destructive : KubeAction.mutate,
-          );
-          final r = await rig.run(spec, probe: replicas);
-          expect(r, isA<ActionDone>(), reason: 'ke $n: ${_why(r)}');
-          expect(await replicas(), n);
-          final d = rig.ui.decisions[asked];
-          if (level == ProtectionLevel.production) {
-            expect(d, isA<NeedsTypedName>());
-            expect((d as NeedsTypedName).expected, 'scale-web');
-          } else {
-            expect(d, isA<NeedsClick>());
+      actionTest(
+        'scale 3 → 1 → 0 → 2; resourceVersion lama ditolak 409',
+        () async {
+          await labApply(_deployment('scale-web', replicas: 3));
+          await _rollout('scale-web');
+          final t = rig.type('apps', 'deployments');
+          Future<Object?> replicas() async =>
+              ((await _kget('deployment', 'scale-web'))!['spec']
+                  as Map)['replicas'];
+          for (final (n, level) in [
+            (1, ProtectionLevel.careful),
+            (0, ProtectionLevel.production),
+            (2, ProtectionLevel.careful),
+          ]) {
+            rig.level = level;
+            final asked = rig.ui.decisions.length;
+            final spec = scaleSpec(t, await rig.get(t, 'scale-web'), n);
+            expect(
+              spec.action,
+              n == 0 ? KubeAction.destructive : KubeAction.mutate,
+            );
+            final r = await rig.run(spec, probe: replicas);
+            expect(r, isA<ActionDone>(), reason: 'ke $n: ${_why(r)}');
+            expect(await replicas(), n);
+            final d = rig.ui.decisions[asked];
+            if (level == ProtectionLevel.production) {
+              expect(d, isA<NeedsTypedName>());
+              expect((d as NeedsTypedName).expected, 'scale-web');
+            } else {
+              expect(d, isA<NeedsClick>());
+            }
+            await _until(
+              () async =>
+                  (await _pods('app=scale-web'))
+                      .where((p) => _meta(p)['deletionTimestamp'] == null)
+                      .length ==
+                  n,
+              '$n pod',
+            );
           }
+          rig.level = ProtectionLevel.careful;
+          await _rollout('scale-web');
+
+          final seen = await rig.get(t, 'scale-web');
+          await labKubectl([
+            'scale',
+            'deployment/scale-web',
+            '-n',
+            _ns,
+            '--replicas=3',
+          ]);
+          final r = await rig.run(scaleSpec(t, seen, 1), probe: replicas);
+          expect(r, isA<ActionFailed>(), reason: _why(r));
+          expect(((r as ActionFailed).failure.status, r.dryRun), (409, true));
+          expect(await replicas(), 3);
+        },
+      );
+
+      actionTest(
+        'rollback ke revisi 1; rollback dari Deployment yang sudah berubah '
+        '→ 422 umum, dikenali dengan membaca ulang',
+        () async {
+          await labApply(_deployment('rollback-web'));
+          await _rollout('rollback-web');
+          await labKubectl([
+            'set',
+            'env',
+            'deployment/rollback-web',
+            '-n',
+            _ns,
+            'VERSI=dua',
+          ]);
+          await _rollout('rollback-web');
+          await _settled('deployment', 'rollback-web');
+          final t = rig.type('apps', 'deployments');
+          final rsType = rig.type('apps', 'replicasets');
+          Future<List<Map<String, dynamic>>> replicaSets() async => [
+            await for (final p in rig.client.listPages(rsType, namespace: _ns))
+              ...p.items,
+          ];
+
+          var dep = await rig.get(t, 'rollback-web');
+          var revs = revisionsOf(dep, await replicaSets());
+          expect(revs.map((r) => (r.number, r.current)), [
+            (2, true),
+            (1, false),
+          ]);
+          final to = revs.last;
+          expect(rollbackRefusal(to), isNull);
+          final spec = rollbackSpec(dep, to, type: t);
+          expect(spec.action, KubeAction.destructive);
+          final r = await rig.run(
+            spec,
+            probe: _probe('deployment', 'rollback-web'),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          expect(rig.ui.decisions.last, isA<NeedsClick>());
+          expect((rig.ui.decisions.last as NeedsClick).strict, isTrue);
           await _until(
             () async =>
-                (await _pods('app=scale-web'))
-                    .where((p) => _meta(p)['deletionTimestamp'] == null)
-                    .length ==
-                n,
-            '$n pod',
+                _meta(
+                  await _kget('deployment', 'rollback-web'),
+                )['annotations']?[kRevisionAnnotation] ==
+                '3',
+            'revisi 3',
           );
-        }
-        rig.level = ProtectionLevel.careful;
-        await _rollout('scale-web');
+          await _rollout('rollback-web');
+          expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
+          await _settled('deployment', 'rollback-web');
 
-        final seen = await rig.get(t, 'scale-web');
-        await labKubectl([
-          'scale',
-          'deployment/scale-web',
-          '-n',
-          _ns,
-          '--replicas=3',
-        ]);
-        final r = await rig.run(scaleSpec(t, seen, 1), probe: replicas);
-        expect(r, isA<ActionFailed>(), reason: _why(r));
-        expect(((r as ActionFailed).failure.status, r.dryRun), (409, true));
-        expect(await replicas(), 3);
-      });
+          // Rollback dari dialog yang dibuka sebelum orang lain mengubahnya.
+          dep = await rig.get(t, 'rollback-web');
+          revs = revisionsOf(dep, await replicaSets());
+          final back = revs.singleWhere((r) => !r.current);
+          expect(back.number, 2);
+          await labKubectl([
+            'annotate',
+            'deployment',
+            'rollback-web',
+            '-n',
+            _ns,
+            'orang-lain=ubah',
+          ]);
+          await _settled('deployment', 'rollback-web');
+          final r2 = await rig.run(
+            rollbackSpec(dep, back, type: t),
+            probe: _probe('deployment', 'rollback-web'),
+          );
+          expect(r2, isA<ActionFailed>(), reason: _why(r2));
+          final f = (r2 as ActionFailed).failure;
+          expect((f.status, r2.dryRun), (422, true));
+          final latest = await rig.get(t, 'rollback-web');
+          expect(rollbackStale(f, _rvOf(dep), latest), isTrue);
+          expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
+        },
+      );
 
-      test('rollback ke revisi 1; rollback dari Deployment yang sudah berubah '
-          '→ 422 umum, dikenali dengan membaca ulang', () async {
-        await labApply(_deployment('rollback-web'));
-        await _rollout('rollback-web');
-        await labKubectl([
-          'set',
-          'env',
-          'deployment/rollback-web',
-          '-n',
-          _ns,
-          'VERSI=dua',
-        ]);
-        await _rollout('rollback-web');
-        final t = rig.type('apps', 'deployments');
-        final rsType = rig.type('apps', 'replicasets');
-        Future<List<Map<String, dynamic>>> replicaSets() async => [
-          await for (final p in rig.client.listPages(rsType, namespace: _ns))
-            ...p.items,
-        ];
-
-        var dep = await rig.get(t, 'rollback-web');
-        var revs = revisionsOf(dep, await replicaSets());
-        expect(revs.map((r) => (r.number, r.current)), [(2, true), (1, false)]);
-        final to = revs.last;
-        expect(rollbackRefusal(to), isNull);
-        final spec = rollbackSpec(dep, to, type: t);
-        expect(spec.action, KubeAction.destructive);
-        final r = await rig.run(
-          spec,
-          probe: _probe('deployment', 'rollback-web'),
-        );
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        expect(rig.ui.decisions.last, isA<NeedsClick>());
-        expect((rig.ui.decisions.last as NeedsClick).strict, isTrue);
-        await _until(
-          () async =>
-              _meta(
-                await _kget('deployment', 'rollback-web'),
-              )['annotations']?[kRevisionAnnotation] ==
-              '3',
-          'revisi 3',
-        );
-        await _rollout('rollback-web');
-        expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
-
-        // Rollback dari dialog yang dibuka sebelum orang lain mengubahnya.
-        dep = await rig.get(t, 'rollback-web');
-        revs = revisionsOf(dep, await replicaSets());
-        final back = revs.singleWhere((r) => !r.current);
-        expect(back.number, 2);
-        await labKubectl([
-          'annotate',
-          'deployment',
-          'rollback-web',
-          '-n',
-          _ns,
-          'orang-lain=ubah',
-        ]);
-        final r2 = await rig.run(
-          rollbackSpec(dep, back, type: t),
-          probe: _probe('deployment', 'rollback-web'),
-        );
-        expect(r2, isA<ActionFailed>(), reason: _why(r2));
-        final f = (r2 as ActionFailed).failure;
-        expect((f.status, r2.dryRun), (422, true));
-        final latest = await rig.get(t, 'rollback-web');
-        expect(rollbackStale(f, _rvOf(dep), latest), isTrue);
-        expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
-      });
-
-      test('hapus Pod berprasyarat uid: pod pengganti bernama sama tidak '
+      actionTest('hapus Pod berprasyarat uid: pod pengganti bernama sama tidak '
           'terhapus (409); pod yang dilihat terhapus', () async {
         await labApply(_pod('hapus-pod'));
         final t = rig.type('', 'pods');
@@ -761,7 +929,7 @@ data: {kunci: ${_b64(_fakeOld)}}
         );
       });
 
-      test(
+      actionTest(
         'drain $_node: hanya pod $_ns; PDB menahan satu pod (429 juga saat '
         'dry-run), ditunggu, lalu dilepas; node di-uncordon lewat app',
         () async {
@@ -921,212 +1089,119 @@ spec:
         },
       );
 
-      test('CronJob: suspend dan lanjutkan; Job dari CronJob punya pemilik dan '
-          'anotasi manual, dan log-nya terbaca', () async {
-        await labApply('''
-apiVersion: batch/v1
-kind: CronJob
-metadata: {name: uji-cron, namespace: $_ns}
-spec:
-  schedule: "0 0 1 1 *"
-  suspend: false
-  jobTemplate:
-    metadata: {labels: {app: uji-cron}}
-    spec:
-      backoffLimit: 0
-      template:
-        metadata: {labels: {app: uji-cron}}
-        spec:
-          restartPolicy: Never
-          terminationGracePeriodSeconds: 1
-          containers:
-            - name: kerja
-              image: busybox:1.36
-              imagePullPolicy: IfNotPresent
-              command: ["sh", "-c", "echo HALO-UJI-CRON-\$((40+2))"]
-''');
-        final t = rig.type('batch', 'cronjobs');
-        Future<Object?> suspended() async =>
-            ((await _kget('cronjob', 'uji-cron'))!['spec'] as Map)['suspend'];
-        for (final on in [true, false]) {
-          final r = await rig.run(
-            suspendSpec(await rig.get(t, 'uji-cron'), suspend: on, type: t),
-            probe: _probe('cronjob', 'uji-cron'),
-          );
-          expect(r, isA<ActionDone>(), reason: _why(r));
-          expect(await suspended(), on);
-        }
+      actionTest(
+        'CronJob: suspend dan lanjutkan; Job dari CronJob punya pemilik dan '
+        'anotasi manual, dan log-nya terbaca',
+        () async {
+          await _cronJob(rig, 'uji-cron');
+        },
+      );
 
-        final cj = await rig.get(t, 'uji-cron');
-        final spec = runNowSpec(cj, manualJobSuffix(), cronJobType: t);
-        final r = await rig.run(spec, probe: _probe('job', spec.name));
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        final job = await _kget('job', spec.name);
-        final owner = (_meta(job)['ownerReferences'] as List).single as Map;
-        expect(
-          (owner['kind'], owner['name'], owner['uid'], owner['controller']),
-          ('CronJob', 'uji-cron', _uid(cj), true),
-        );
-        expect(
-          _meta(job)['annotations'],
-          containsPair(kInstantiateAnnotation, 'manual'),
-        );
-        await labKubectl([
-          'wait', '--for=condition=complete', 'job/${spec.name}', '-n', _ns, //
-          '--timeout=120s',
-        ], timeout: const Duration(seconds: 130));
-        final pod = (await _pods('job-name=${spec.name}')).single;
-        final text = utf8.decode(
-          await rig.client
-              .openLog(_ns, '${_meta(pod)['name']}', const LogQuery())
-              .expand((c) => c)
-              .toList(),
-        );
-        expect(text, contains('HALO-UJI-CRON-42'));
-      });
-
-      test('container debug di pod pause: tanpa shell → debug, lalu attach '
-          'dan echo', () async {
-        await labApply(_pod('debug-pause', container: 'pause'));
-        await labKubectl([
-          'wait', '--for=condition=Ready', 'pod/debug-pause', '-n', _ns, //
-          '--timeout=90s',
-        ], timeout: const Duration(seconds: 100));
-        final t = rig.type('', 'pods');
-        var pod = await rig.get(t, 'debug-pause');
-        final uid = _uid(pod);
-
-        // Shell biasa: image tanpa shell → tawaran container debug.
-        final plain = rig.shell(
-          'debug-pause',
-          'pause',
-          uid,
-          await rig.shellGrant('debug-pause', 'pause'),
-        );
-        await _until(() async => plain.ended.value != null, 'shell berakhir');
-        expect(
-          plain.ended.value!.noShell,
-          isTrue,
-          reason: plain.ended.value!.reason,
-        );
-
-        pod = await rig.get(t, 'debug-pause');
-        final name = newDebugContainerName(pod);
-        final spec = debugSpec(
-          pod,
-          image: kDebugDefaultImage,
-          targetContainer: 'pause',
-          name: name,
-        );
-        final r = await rig.run(spec, probe: _probe('pod', 'debug-pause'));
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        final wait = await waitForDebugContainer(
-          rig.client,
-          namespace: _ns,
-          pod: 'debug-pause',
-          uid: uid,
-          container: name,
-        );
-        expect(wait, isA<DebugRunning>());
-
-        final s = rig.shell(
-          'debug-pause',
-          name,
-          uid,
-          await rig.shellGrant('debug-pause', name),
-          attach: true,
-        );
-        await _until(
-          () async => s.connected.value || s.ended.value != null,
-          'attach',
-        );
-        expect(s.ended.value?.reason, isNull);
-        // busybox membuang ketikan yang tiba bersama jawaban posisi kursor;
-        // ulangi sampai jawabannya tampil.
-        final sw = Stopwatch()..start();
-        while (!_screen(s).contains('DEBUG-42')) {
-          if (sw.elapsed > const Duration(seconds: 30)) {
-            fail('echo di container debug: ${_screen(s)}');
-          }
-          s.writeInput('echo DEBUG-\$((40+2))\r');
-          await Future<void>.delayed(const Duration(seconds: 1));
-        }
-        expect(s.ended.value, isNull);
-      });
+      actionTest(
+        'container debug di pod pause: tanpa shell → debug, lalu attach '
+        'dan echo',
+        () async {
+          await _debug(rig, 'debug-pause');
+        },
+      );
     });
 
     group('lewat bastion', () {
       late _Rig rig;
       setUp(() async {
+        ran++;
         rig = _Rig(await _connected(labBastionSession()), log);
       });
       tearDown(() => rig.dispose());
 
-      test('edit, scale, hapus pod, dan satu eviction', () async {
-        await labApply(_deployment('bastion-web', replicas: 2));
-        await labApply(_pod('bastion-pod'));
-        await _rollout('bastion-web');
-        await _settled('deployment', 'bastion-web');
-        await _settled('pod', 'bastion-pod');
-        final t = rig.type('apps', 'deployments');
-        final podType = rig.type('', 'pods');
+      final counted = bastionSkip == null;
+      actionTest(
+        'edit, scale, hapus pod, dan satu eviction',
+        counted: counted,
+        () async {
+          await labApply(_deployment('bastion-web', replicas: 2));
+          await labApply(_pod('bastion-pod'));
+          await _rollout('bastion-web');
+          await _settled('deployment', 'bastion-web');
+          await _settled('pod', 'bastion-pod');
+          final t = rig.type('apps', 'deployments');
+          final podType = rig.type('', 'pods');
 
-        final base = EditBase.fromRaw(
-          await rig.get(t, 'bastion-web'),
-          apiVersion: t.apiVersion,
-          kind: t.kind,
-        );
-        final ok = checkEdit(base, _withLabel(base, 'lewat', 'bastion'));
-        var r = await rig.run(
-          editSpec(t, base, ok as EditOk),
-          probe: _probe('deployment', 'bastion-web'),
-        );
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        expect(
-          _meta(await _kget('deployment', 'bastion-web'))['labels'],
-          containsPair('lewat', 'bastion'),
-        );
+          final base = EditBase.fromRaw(
+            await rig.get(t, 'bastion-web'),
+            apiVersion: t.apiVersion,
+            kind: t.kind,
+          );
+          final ok = checkEdit(base, _withLabel(base, 'lewat', 'bastion'));
+          var r = await rig.run(
+            editSpec(t, base, ok as EditOk),
+            probe: _probe('deployment', 'bastion-web'),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          expect(
+            _meta(await _kget('deployment', 'bastion-web'))['labels'],
+            containsPair('lewat', 'bastion'),
+          );
 
-        r = await rig.run(
-          scaleSpec(t, await rig.get(t, 'bastion-web'), 1),
-          probe: _probe('deployment', 'bastion-web'),
-        );
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        expect(
-          ((await _kget('deployment', 'bastion-web'))!['spec']
-              as Map)['replicas'],
-          1,
-        );
+          r = await rig.run(
+            scaleSpec(t, await rig.get(t, 'bastion-web'), 1),
+            probe: _probe('deployment', 'bastion-web'),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          expect(
+            ((await _kget('deployment', 'bastion-web'))!['spec']
+                as Map)['replicas'],
+            1,
+          );
 
-        final pod = await rig.get(podType, 'bastion-pod');
-        r = await rig.run(
-          deleteSpec(podType, pod),
-          probe: _probe('pod', 'bastion-pod'),
-        );
-        expect(r, isA<ActionDone>(), reason: _why(r));
+          final pod = await rig.get(podType, 'bastion-pod');
+          r = await rig.run(
+            deleteSpec(podType, pod),
+            probe: _probe('pod', 'bastion-pod'),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
 
-        await _rollout('bastion-web');
-        final victim = (await _pods('app=bastion-web'))
-            .firstWhere((p) => _meta(p)['deletionTimestamp'] == null);
-        final ref = PodRef(
-          namespace: _ns,
-          name: '${_meta(victim)['name']}',
-          uid: _uid(victim),
-        );
-        r = await rig.run(
-          evictionSpec(ref, node: '${(victim['spec'] as Map)['nodeName']}'),
-          probe: _probe('pod', ref.name),
-        );
-        expect(r, isA<ActionDone>(), reason: _why(r));
-        await _until(() async {
-          final now = await _kget('pod', ref.name);
-          return now == null || _meta(now)['deletionTimestamp'] != null;
-        }, 'pod dievakuasi');
-        await _until(
-          () async => (await _kget('pod', 'bastion-pod')) == null,
-          'bastion-pod terhapus',
-        );
-      });
+          await _rollout('bastion-web');
+          final victim = (await _pods('app=bastion-web'))
+              .firstWhere((p) => _meta(p)['deletionTimestamp'] == null);
+          final ref = PodRef(
+            namespace: _ns,
+            name: '${_meta(victim)['name']}',
+            uid: _uid(victim),
+          );
+          r = await rig.run(
+            evictionSpec(ref, node: '${(victim['spec'] as Map)['nodeName']}'),
+            probe: _probe('pod', ref.name),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          await _until(() async {
+            final now = await _kget('pod', ref.name);
+            return now == null || _meta(now)['deletionTimestamp'] != null;
+          }, 'pod dievakuasi');
+          await _until(
+            () async => (await _kget('pod', 'bastion-pod')) == null,
+            'bastion-pod terhapus',
+          );
+        },
+      );
+
+      actionTest(
+        'CronJob: suspend, lanjutkan, dan jalankan sekarang lewat '
+        'terowongan',
+        counted: counted,
+        () async {
+          await _cronJob(rig, 'bastion-cron');
+        },
+      );
+
+      actionTest(
+        'container debug di pod pause, lalu attach (websocket lewat '
+        'terowongan) dan echo',
+        counted: counted,
+        () async {
+          await _debug(rig, 'bastion-debug');
+        },
+      );
     }, skip: bastionSkip);
 
     group('akun terbatas', () {
@@ -1255,6 +1330,13 @@ spec:
     group('catatan aksi', () {
       test('memuat semua aksi (dry-run dan nyata) dan tidak memuat nilai '
           'Secret', () async {
+        if (ran < declared) {
+          return markTestSkipped(
+            'Hanya $ran dari $declared tes aksi berjalan di proses ini; '
+            'catatan aksi memeriksa catatan semuanya. Jalankan seluruh '
+            'berkas tanpa --plain-name/--name.',
+          );
+        }
         final text = File(log.path).readAsStringSync();
         for (final v in [_fakeOld, _fakeNew, _b64(_fakeOld), _b64(_fakeNew)]) {
           expect(text.contains(v), isFalse, reason: 'nilai Secret di catatan');
@@ -1305,6 +1387,12 @@ spec:
           expect(has('Deployment', 'bastion-web', 'patch'), isTrue);
           expect(has('Pod', 'bastion-pod', 'delete'), isTrue);
           expect(has('Pod', 'bastion-web-', 'create', prefix: true), isTrue);
+          expect(has('CronJob', 'bastion-cron', 'patch'), isTrue);
+          expect(
+            has('Job', 'bastion-cron-manual-', 'create', prefix: true),
+            isTrue,
+          );
+          expect(has('Pod', 'bastion-debug', 'patch'), isTrue);
         }
         // Penolakan konflik tercatat sebagai dry-run gagal, tanpa yang nyata.
         expect(
