@@ -9,6 +9,7 @@ import '../../kube/action_runner.dart';
 import '../../kube/cronjob_actions.dart';
 import '../../kube/kube_client.dart';
 import 'kube_action_button.dart';
+import 'resource_summary.dart' show kubeToast;
 
 /// Tombol CronJob [object] (mentah). [deleted]: objeknya sudah dihapus,
 /// tombolnya nonaktif dengan alasan. [onOpenLogs]: buka log Job yang baru
@@ -139,32 +140,30 @@ Future<void> _runNow(
   Map<String, dynamic> cronJob,
   void Function(KubeResourceType type, Map<String, dynamic> object)? onOpenLogs,
 ) async {
-  final spec = runNowSpec(cronJob, manualJobSuffix(), cronJobType: type);
+  // Selesai tanpa catatan bermasalah atau peringatan: pemberitahuan dari
+  // sini (dengan "Buka log"), bukan toast runner lalu toast ini.
+  final spec = runNowSpec(cronJob, manualJobSuffix(), cronJobType: type)
+      .shownBy(
+        (r) =>
+            r is ActionDone &&
+            r.logProblem == null &&
+            r.result.warnings.isEmpty,
+      );
   final result = await runner.run(context, spec);
   if (result is! ActionDone || !context.mounted) return;
   final job = result.result.object;
   final meta = cronJob['metadata'];
   final name = meta is Map ? '${meta['name'] ?? ''}' : '';
-  // Menggantikan toast "selesai" dari runner. Peringatan server sudah
-  // tampil di dialog hasil runner.
-  ScaffoldMessenger.maybeOf(context)
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(
-        content: Text('Job ${spec.name} dibuat dari CronJob $name.'),
-        duration: const Duration(seconds: 8),
-        behavior: SnackBarBehavior.floating,
-        // Dengan tombol aksi, SnackBar bawaannya menetap sampai disentuh;
-        // pemberitahuan ini harus hilang sendiri.
-        persist: false,
-        showCloseIcon: true,
-        action: onOpenLogs == null || job == null
-            ? null
-            : SnackBarAction(
-                key: const Key('kube.cronjob.openLogs'),
-                label: 'Buka log',
-                onPressed: () => onOpenLogs(kJobType, job),
-              ),
-      ),
-    );
+  kubeToast(
+    context,
+    'Job ${spec.name} dibuat dari CronJob $name.',
+    duration: const Duration(seconds: 8),
+    action: onOpenLogs == null || job == null
+        ? null
+        : SnackBarAction(
+            key: const Key('kube.cronjob.openLogs'),
+            label: 'Buka log',
+            onPressed: () => onOpenLogs(kJobType, job),
+          ),
+  );
 }

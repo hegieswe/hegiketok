@@ -22,21 +22,66 @@ const _annotationChars = 120;
 /// Potongan nilai Secret yang digambar; menyalin tetap utuh.
 const _secretChars = 4000;
 
-/// Pemberitahuan singkat di bawah layar.
+/// Pemberitahuan singkat di bawah layar. Menggantikan pemberitahuan
+/// [kubeToast] sebelumnya saja, bukan pemberitahuan lain app.
 void kubeToast(
   BuildContext context,
   String message, {
   Duration duration = const Duration(seconds: 2),
+  SnackBarAction? action,
 }) {
-  ScaffoldMessenger.maybeOf(context)
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(
+  final m = ScaffoldMessenger.maybeOf(context);
+  if (m == null) return;
+  _kubeToasts.show(m, message, duration, action: action);
+}
+
+final _kubeToasts = OwnSnack();
+
+/// Pemberitahuan milik satu sumber: menampilkan yang baru hanya menutup
+/// miliknya sendiri yang sedang tampil, bukan pemberitahuan lain di layar.
+class OwnSnack {
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _current;
+  bool _visible = false;
+
+  void show(
+    ScaffoldMessengerState m,
+    String message,
+    Duration duration, {
+    SnackBarAction? action,
+  }) {
+    hide(m);
+    late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason> c;
+    c = m.showSnackBar(
       SnackBar(
         content: Text(message),
         duration: duration,
         behavior: SnackBarBehavior.floating,
+        action: action,
+        // Dengan tombol aksi, SnackBar bawaannya menetap sampai disentuh;
+        // pemberitahuan ini harus hilang sendiri.
+        persist: action == null ? null : false,
+        showCloseIcon: action != null,
+        onVisible: () {
+          if (identical(_current, c)) _visible = true;
+        },
       ),
     );
+    _current = c;
+    _visible = false;
+    c.closed.then((_) {
+      if (identical(_current, c)) {
+        _current = null;
+        _visible = false;
+      }
+    });
+  }
+
+  /// Tutup milik sendiri bila sedang tampil (yang masih antre dibiarkan).
+  void hide(ScaffoldMessengerState m) {
+    if (_current != null && _visible && m.mounted) m.hideCurrentSnackBar();
+    _current = null;
+    _visible = false;
+  }
 }
 
 Map<String, dynamic> _map(Object? v) =>

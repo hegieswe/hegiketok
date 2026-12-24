@@ -33,7 +33,7 @@ import 'debug_dialog.dart';
 import 'exec_view.dart';
 import 'kube_action_button.dart';
 import 'pod_permission.dart';
-import 'resource_summary.dart' show kubeToast;
+import 'resource_summary.dart' show OwnSnack, kubeToast;
 
 /// Tidak jadi dibuka; [message] untuk pengguna.
 /// [pod] (mentah) sudah memuat container ephemeral [name].
@@ -658,23 +658,18 @@ class _DebugRun {
   /// Shell-nya sudah masuk dock.
   bool opened = false;
 
+  /// Pemberitahuan debug ini saja; yang lain di layar tidak ditutup.
+  final _snack = OwnSnack();
+
   void say(String message, Duration duration) {
     final m = _messenger;
     if (m == null || !m.mounted) return;
-    m
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          duration: duration,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+    _snack.show(m, message, duration);
   }
 
   void hide() {
     final m = _messenger;
-    if (m != null && m.mounted) m.hideCurrentSnackBar();
+    if (m != null) _snack.hide(m);
   }
 }
 
