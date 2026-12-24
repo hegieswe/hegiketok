@@ -218,6 +218,7 @@ class ClusterTab implements WorkspaceTab {
           shells: shells,
           forwards: forwarding,
           kubectl: kubectl,
+          runner: actions,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
         ),

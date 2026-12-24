@@ -720,6 +720,7 @@ void main() {
     bool waitRows = true,
     double width = 1280,
     double height = 800,
+    List<Override> extraOverrides = const [],
   }) async {
     final session = fakeSession(
       api,
@@ -733,7 +734,10 @@ void main() {
         width: width,
         height: height,
         prefs: prefs,
-        overrides: _kubeOverrides(const KubeconfigLoad()),
+        overrides: [
+          ..._kubeOverrides(const KubeconfigLoad()),
+          ...extraOverrides,
+        ],
         tabs: [InitialWorkspaceTab(ClusterTab(session))]);
     if (waitRows) {
       await pumpUntil(tester, () => find.text('worker-crash').evaluate().isNotEmpty,
@@ -948,6 +952,176 @@ void main() {
     await shoot(tester, 'kube-detail-min-$theme');
     await closeCluster(tester, api);
   });
+
+  // Edit YAML: editor, diff, dialog dengan diff, konflik, dan Secret.
+  for (final (size, w, h) in [('', 1440.0, 900.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube edit yaml$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      final api = await labApi(tester);
+      api.addObjects(FakeKubeApi.deployments, [
+        {
+          'metadata': {
+            'name': 'checkout',
+            'namespace': 'default',
+            'labels': {'app': 'checkout', 'tier': 'web'},
+            'annotations': {
+              'kubectl.kubernetes.io/last-applied-configuration': '{}',
+              'deployment.kubernetes.io/revision': '7',
+            },
+            'managedFields': [
+              {'manager': 'kubectl', 'operation': 'Update'},
+            ],
+          },
+          'spec': {
+            'replicas': 3,
+            'selector': {
+              'matchLabels': {'app': 'checkout'},
+            },
+            'template': {
+              'metadata': {
+                'labels': {'app': 'checkout'},
+              },
+              'spec': {
+                'containers': [
+                  {
+                    'name': 'app',
+                    'image': 'registry.example.com/shop/checkout:2.14.1',
+                    'ports': [
+                      {'containerPort': 8080, 'name': 'http'},
+                    ],
+                    'env': [
+                      {'name': 'LOG_LEVEL', 'value': 'info'},
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+          'status': {'replicas': 3, 'readyReplicas': 3},
+        },
+      ]);
+      api.addObjects(FakeKubeApi.secrets, [fakeSecret()]);
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-yamledit-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+      });
+      await pumpCluster(tester, theme, api,
+          namespace: 'default',
+          width: w,
+          height: h,
+          waitRows: false,
+          extraOverrides: [actionLogProvider.overrideWith((ref) async => log)]);
+      Future<void> until(Key key, String reason) => pumpUntil(
+          tester, () => find.byKey(key).evaluate().isNotEmpty,
+          reason: reason);
+      await until(const Key('kube.nav.apps/deployments'), 'navigasi');
+      await tester.tap(find.byKey(const Key('kube.nav.apps/deployments')));
+      await pumpUntil(tester, () => find.text('checkout').evaluate().isNotEmpty,
+          reason: 'deployment');
+      await tester.tap(find.text('checkout'));
+      await pumpReal(tester, 12);
+      await tester.tap(find.byKey(const Key('kube.detail.tab.yaml')));
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-yaml-tab$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.yaml.edit')));
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-yaml-editor$tag-$theme');
+
+      final field = find.byKey(const Key('kube.yaml.text'));
+      String text() => tester.widget<TextField>(field).controller!.text;
+      await tester.enterText(
+          field,
+          text()
+              .replaceFirst('replicas: 3', 'replicas: 5')
+              .replaceFirst('checkout:2.14.1', 'checkout:2.15.0')
+              .replaceFirst('    tier: web\n', ''));
+      await pumpReal(tester, 5);
+      await tester.tap(find.byKey(const Key('kube.yaml.view.diff')));
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-diff$tag-$theme');
+
+      // Langkah 1 dan 2 (hasil dry-run), keduanya dengan diff.
+      await tester.tap(find.byKey(const Key('kube.yaml.save')));
+      await until(const Key('kube.action.dialog'), 'dialog izin');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-step1$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.action.dryRunOk'), 'dry-run');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-step2$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.cancel')));
+      await pumpReal(tester, 10);
+
+      // Konflik: objeknya berubah di server sebelum disimpan.
+      final other =
+          api.object(FakeKubeApi.deployments, 'default', 'checkout')!;
+      (other['metadata']['labels'] as Map)['rilis'] = 'kanari';
+      api.emit(FakeKubeApi.deployments, other);
+      await tester.tap(find.byKey(const Key('kube.yaml.save')));
+      await until(const Key('kube.action.dialog'), 'dialog izin 2');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.action.result'), 'dry-run ditolak');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-409$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await until(const Key('kube.yaml.conflict'), 'konflik');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-conflict$tag-$theme');
+
+      // YAML tidak sah.
+      await tester.tap(find.byKey(const Key('kube.yaml.view.editor')));
+      await pumpReal(tester, 5);
+      await tester.enterText(
+          field, text().replaceFirst('replicas: 5', 'replicas: [5'));
+      await pumpReal(tester, 5);
+      await tester.tap(find.byKey(const Key('kube.yaml.save')));
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-invalid$tag-$theme');
+
+      // Esc dengan perubahan: ditanya dulu, lalu dibuang.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-discard$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.yaml.discardConfirm')));
+      await pumpReal(tester, 10);
+
+      // Secret: nilai tersamar; nilai baru tampil sebagai "nilai diubah".
+      // Di jendela terkecil navigasinya terlipat; cukup di ukuran biasa.
+      if (tag.isNotEmpty) {
+        await closeCluster(tester, api);
+        await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+        return;
+      }
+      await tester.tap(find.byKey(const Key('kube.nav./secrets')));
+      await pumpUntil(
+          tester, () => find.text('kredensial').evaluate().isNotEmpty,
+          reason: 'secret');
+      await tester.tap(find.text('kredensial'));
+      await pumpReal(tester, 12);
+      await tester.tap(find.byKey(const Key('kube.detail.tab.yaml')));
+      await pumpReal(tester, 10);
+      await tester.tap(find.byKey(const Key('kube.yaml.edit')));
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-yaml-secret$tag-$theme');
+      await tester.enterText(
+          field,
+          text().replaceFirst('password: ••••••',
+              'password: ${base64.encode(utf8.encode('baru-sekali'))}'));
+      await pumpReal(tester, 5);
+      await tester.tap(find.byKey(const Key('kube.yaml.view.diff')));
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-yaml-secret-diff$tag-$theme');
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await pumpReal(tester, 10);
+      await tester.tap(find.byKey(const Key('kube.yaml.discardConfirm')));
+      await pumpReal(tester, 10);
+
+      await closeCluster(tester, api);
+      await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+    });
+  }
 
   Future<void> openOverview(WidgetTester tester) async {
     await tester.tap(find.byKey(const Key('kube.nav.overview')));

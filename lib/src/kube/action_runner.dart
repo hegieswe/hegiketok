@@ -20,6 +20,7 @@ import 'cluster_session.dart';
 import 'kube_access.dart';
 import 'kube_client.dart';
 import 'kube_errors.dart';
+import 'line_diff.dart';
 import 'protection.dart';
 
 /// Satu aksi pengubah atas satu objek.
@@ -36,6 +37,9 @@ class KubeActionSpec {
     required this.build,
     this.rbacVerb,
     this.rbacSubresource,
+    this.diff,
+    this.logNote,
+    this.redact,
   });
 
   /// [KubeAction.mutate] atau [KubeAction.destructive] (hapus, drain, scale
@@ -69,6 +73,18 @@ class KubeActionSpec {
 
   /// Pengganti subresource permintaan untuk pemeriksaan RBAC.
   final String? rbacSubresource;
+
+  /// Diff baris perubahannya (edit YAML), tampil di dialog. Sudah aman
+  /// ditampilkan: nilai Secret tersamar.
+  final List<DiffLine>? diff;
+
+  /// Keterangan tambahan untuk catatan aksi, sesudah [title]. Tanpa nilai
+  /// Secret atau isi YAML.
+  final String? logNote;
+
+  /// Penyamar teks dari server (pesan galat, webhook, peringatan) sebelum
+  /// ditampilkan, mis. nilai Secret yang dikirim; null = apa adanya.
+  final String Function(String text)? redact;
 }
 
 /// Hasil [ActionRunner.run].
@@ -541,7 +557,9 @@ class ActionRunner extends ChangeNotifier {
         name: spec.name,
         verb: spec.verb,
         dryRun: dryRun,
-        detail: spec.title,
+        detail: spec.logNote == null
+            ? spec.title
+            : '${spec.title} · ${spec.logNote}',
       );
 
   /// Catat hasil; pesan galatnya bila gagal.

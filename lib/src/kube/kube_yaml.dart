@@ -151,9 +151,11 @@ Map<String, dynamic> displayObject(
   );
 }
 
-/// Secret bawaan Kubernetes (bukan CRD yang kebetulan bernama sama).
+/// Objek yang nilainya disamarkan: jenis `Secret` dari grup API mana pun.
+/// CRD bernama Secret (mis. milik operator vault) hampir pasti juga berisi
+/// rahasia, jadi diputuskan dari jenisnya saja.
 bool isSecret({required String apiVersion, required String kind}) =>
-    apiVersion == 'v1' && kind == 'Secret';
+    kind == 'Secret';
 
 // ---------------------------------------------------------------- emitter
 

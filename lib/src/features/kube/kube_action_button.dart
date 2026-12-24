@@ -129,6 +129,7 @@ class KubeRunnerButton extends StatefulWidget {
     required this.label,
     required this.tooltip,
     this.onResult,
+    this.onPressed,
   });
 
   final ActionRunner runner;
@@ -141,6 +142,11 @@ class KubeRunnerButton extends StatefulWidget {
 
   /// Hasil [ActionRunner.run]; sudah ditampilkan ke pengguna.
   final void Function(ActionResult result)? onResult;
+
+  /// Pengganti menjalankan [spec] saat diklik, mis. membuka editor YAML yang
+  /// nanti menjalankan aksinya sendiri lewat [runner]. [spec] tetap dipakai
+  /// untuk alasan penolakan.
+  final VoidCallback? onPressed;
 
   @override
   State<KubeRunnerButton> createState() => _KubeRunnerButtonState();
@@ -226,6 +232,10 @@ class _KubeRunnerButtonState extends State<KubeRunnerButton> {
   }
 
   Future<void> _run() async {
+    if (widget.onPressed case final open?) {
+      open();
+      return;
+    }
     final r = await widget.runner.run(context, widget.spec);
     widget.onResult?.call(r);
     if (mounted) _recheck();

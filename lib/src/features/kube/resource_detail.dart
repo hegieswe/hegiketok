@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
@@ -16,6 +17,7 @@ import '../../theme/ui.dart';
 import 'protection_banner.dart' show KubeInlineButton;
 import 'resource_summary.dart';
 import 'resource_table.dart' show severityColor;
+import 'yaml_editor.dart';
 
 enum _Tab {
   summary('ringkasan', 'Ringkasan'),
@@ -57,6 +59,7 @@ class ResourceDetail extends StatefulWidget {
     this.onReopen,
     this.paused,
     this.actions = const [],
+    this.runner,
   });
 
   final ClusterSession session;
@@ -86,6 +89,9 @@ class ResourceDetail extends StatefulWidget {
 
   /// Tombol aksi objek ini (log, shell, port-forward), di atas tab-tabnya.
   final List<Widget> actions;
+
+  /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML; null = tanpa.
+  final ActionRunner? runner;
 
   @override
   State<ResourceDetail> createState() => _ResourceDetailState();
@@ -188,6 +194,16 @@ class _ResourceDetailState extends State<ResourceDetail> {
                   key: ValueKey('yaml|$id'),
                   object: _shown,
                   secret: secret,
+                  edit: switch (widget.runner) {
+                    final runner? => YamlEditButton(
+                      runner: runner,
+                      session: widget.session,
+                      type: type,
+                      object: widget.object,
+                      deleted: widget.deleted,
+                    ),
+                    _ => null,
+                  },
                 ),
                 _ => const PanelMessage(
                   icon: Icons.link_off_rounded,
@@ -999,10 +1015,18 @@ final _yamlKey = RegExp(r'^(\s*(?:- )*)([^\s:#"][^:]*:)(?=\s|$)');
 
 /// YAML hanya-baca dari objek yang sudah aman ditampilkan.
 class _YamlTab extends StatefulWidget {
-  const _YamlTab({super.key, required this.object, required this.secret});
+  const _YamlTab({
+    super.key,
+    required this.object,
+    required this.secret,
+    this.edit,
+  });
 
   final Map<String, dynamic> object;
   final bool secret;
+
+  /// Tombol "Edit"; null = tanpa aksi pengubah.
+  final Widget? edit;
 
   @override
   State<_YamlTab> createState() => _YamlTabState();
@@ -1059,6 +1083,10 @@ class _YamlTabState extends State<_YamlTab> {
                 color: AppTheme.textMuted,
                 onTap: _copy,
               ),
+              if (widget.edit case final edit?) ...[
+                const SizedBox(width: 6),
+                edit,
+              ],
             ],
           ),
         ),

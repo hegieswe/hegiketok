@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_client.dart';
@@ -32,6 +33,7 @@ import 'protection_banner.dart';
 import 'resource_detail.dart';
 import 'resource_table.dart';
 import 'server_text.dart';
+import 'yaml_editor.dart' show openYamlEditorChecked;
 
 /// Lama tab boleh tersembunyi sebelum watch-nya dijeda (spec §7.2.1).
 const kHiddenPauseAfter = Duration(minutes: 3);
@@ -129,6 +131,7 @@ class ClusterView extends StatefulWidget {
     this.shells,
     this.forwards,
     this.kubectl,
+    this.runner,
   });
 
   final ClusterSession session;
@@ -149,6 +152,9 @@ class ClusterView extends StatefulWidget {
   final ShellLauncher? shells;
   final ForwardLauncher? forwards;
   final KubectlLauncher? kubectl;
+
+  /// Jalur aksi pengubah tab (edit YAML); null = tanpa aksi pengubah.
+  final ActionRunner? runner;
 
   @override
   State<ClusterView> createState() => _ClusterViewState();
@@ -624,6 +630,7 @@ class _ClusterViewState extends State<ClusterView> {
       replaced: d.replaced,
       onReopen: d.replacement == null ? null : _reopen,
       paused: _paused,
+      runner: widget.runner,
       actions: [
         if (widget.logs case final logs? when LogSession.supports(d.entry.type))
           LogButton(
@@ -1519,6 +1526,18 @@ class _ClusterViewState extends State<ClusterView> {
       onForward: switch (widget.forwards) {
         final forwards? when ForwardTarget.supports(type) =>
           (o) => unawaited(forwards.open(context, type, o)),
+        _ => null,
+      },
+      onEdit: switch (widget.runner) {
+        final runner? => (o) => unawaited(
+          openYamlEditorChecked(
+            context,
+            runner: runner,
+            session: _session,
+            type: type,
+            object: o,
+          ),
+        ),
         _ => null,
       },
       focusNode: _tableFocus,

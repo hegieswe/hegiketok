@@ -385,15 +385,23 @@ void main() {
       expect(jsonEncode(s), before);
     });
 
-    test('displayObject: ConfigMap and a CRD kind Secret keep their data', () {
-      for (final (api, kind) in [('v1', 'ConfigMap'), ('x.io/v1', 'Secret')]) {
-        final o = displayObject(
-          {'data': {'a': 'b'}},
-          apiVersion: api,
-          kind: kind,
-        );
-        expect(o['data'], {'a': 'b'});
-      }
+    test('displayObject: ConfigMap keeps its data', () {
+      final o = displayObject(
+        {'data': {'a': 'b'}},
+        apiVersion: 'v1',
+        kind: 'ConfigMap',
+      );
+      expect(o['data'], {'a': 'b'});
+    });
+
+    test('displayObject: a CRD of kind Secret is masked too', () {
+      final o = displayObject(
+        {'data': {'a': 'b'}, 'stringData': {'c': 'd'}},
+        apiVersion: 'x.io/v1',
+        kind: 'Secret',
+      );
+      expect(o['data'], {'a': kMaskedValue});
+      expect(o['stringData'], {'c': kMaskedValue});
     });
 
     test('secret without data', () {

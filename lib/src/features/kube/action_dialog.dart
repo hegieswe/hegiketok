@@ -20,6 +20,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'access_dialog.dart';
 import 'resource_summary.dart' show kubeToast;
+import 'yaml_editor.dart' show DiffView;
 
 /// [ActionUi] untuk app: [confirmAction] dan [showActionResult].
 class DialogActionUi implements ActionUi {
@@ -216,7 +217,7 @@ class _ActionDialogState extends State<_ActionDialog> {
         ],
       ),
       content: SizedBox(
-        width: 460,
+        width: spec.diff == null ? 460 : 640,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -228,7 +229,7 @@ class _ActionDialogState extends State<_ActionDialog> {
             ),
             if (dryRun != null) ...[
               const SizedBox(height: 10),
-              _DryRunOk(dryRun),
+              _DryRunOk(dryRun, redact: spec.redact),
             ],
             const SizedBox(height: 12),
             Text(spec.summary, style: _body()),
@@ -243,6 +244,14 @@ class _ActionDialogState extends State<_ActionDialog> {
                   ],
                 ),
               ),
+            if (spec.diff case final diff?) ...[
+              const SizedBox(height: 10),
+              DiffView(
+                key: const Key('kube.action.diff'),
+                lines: diff,
+                maxHeight: 240,
+              ),
+            ],
             if (strict && dryRun == null) ...[
               const SizedBox(height: 10),
               Text(
@@ -344,8 +353,9 @@ class _ActionDialogState extends State<_ActionDialog> {
 
 /// Hasil dry-run yang berhasil, berikut peringatan server.
 class _DryRunOk extends StatelessWidget {
-  const _DryRunOk(this.result);
+  const _DryRunOk(this.result, {this.redact});
   final MutationResult result;
+  final String Function(String)? redact;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -361,7 +371,7 @@ class _DryRunOk extends StatelessWidget {
       ),
       if (result.warnings.isNotEmpty) ...[
         const SizedBox(height: 8),
-        _Warnings(result.warnings),
+        _Warnings([for (final w in result.warnings) redact?.call(w) ?? w]),
       ],
     ],
   );
@@ -454,7 +464,9 @@ Future<void> showActionResult(
     case ActionCancelled():
       return;
     case ActionDone(:final result, logProblem: null):
-      final w = result.warnings;
+      final w = [
+        for (final x in result.warnings) spec.redact?.call(x) ?? x,
+      ];
       kubeToast(
         c,
         '${spec.title}: selesai.'
@@ -602,7 +614,7 @@ class _ResultDialog extends StatelessWidget {
       :final rereadFailure,
     ) =>
       [
-        SelectableText(failure.full, style: _bodyStyle()),
+        SelectableText(_r(failure.full), style: _bodyStyle()),
         const SizedBox(height: 12),
         if (gone)
           Text(
@@ -623,7 +635,7 @@ class _ResultDialog extends StatelessWidget {
           ),
         ] else if (rereadFailure != null)
           Text(
-            'Objeknya tidak bisa dibaca ulang: ${rereadFailure.message}',
+            'Objeknya tidak bisa dibaca ulang: ${_r(rereadFailure.message)}',
             style: _bodyStyle(),
           ),
       ],
@@ -632,15 +644,18 @@ class _ResultDialog extends StatelessWidget {
 
   static TextStyle _bodyStyle() => _body();
 
+  /// Teks dari server, disamarkan bila aksinya membawa nilai Secret.
+  String _r(String text) => spec.redact?.call(text) ?? text;
+
   List<Widget> _failure(KubeFailure f) => [
-    SelectableText(f.message, style: _bodyStyle()),
+    SelectableText(_r(f.message), style: _bodyStyle()),
     if (f.causes.isNotEmpty) ...[
       const SizedBox(height: 8),
       for (final c in f.causes)
         Padding(
           padding: const EdgeInsets.only(top: 3),
           child: SelectableText(
-            '•  $c',
+            '•  ${_r('$c')}',
             style: TextStyle(
               color: AppTheme.textPrimary,
               fontSize: 12,
@@ -652,11 +667,11 @@ class _ResultDialog extends StatelessWidget {
     ],
     if (f.hint case final hint?) ...[
       const SizedBox(height: 8),
-      Text(hint, style: _muted()),
+      Text(_r(hint), style: _muted()),
     ],
     if (f.warnings.isNotEmpty) ...[
       const SizedBox(height: 10),
-      _Warnings(f.warnings),
+      _Warnings([for (final w in f.warnings) _r(w)]),
     ],
   ];
 }
