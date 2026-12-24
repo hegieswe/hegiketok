@@ -161,7 +161,7 @@ const _filterLabels = {
   _OutcomeFilter.failed: 'Gagal',
   _OutcomeFilter.uncertain: 'Tidak pasti',
   _OutcomeFilter.cancelled: 'Dibatalkan',
-  _OutcomeFilter.unknown: 'Tanpa hasil',
+  _OutcomeFilter.unknown: 'Belum ada hasil',
 };
 
 bool _matches(_OutcomeFilter f, ActionOutcome o) => switch (f) {

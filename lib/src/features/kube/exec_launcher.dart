@@ -731,7 +731,7 @@ class _DebugButtonState extends State<DebugButton> {
           ? 'Menyiapkan…'
           : widget.label;
       final why = widget.deleted
-          ? 'Objek ini sudah dihapus dari cluster.'
+          ? kObjectGoneReason
           : l.debugDenied(widget.pod);
       if (runner == null || why != null || l.isDebugging(widget.pod)) {
         return KubeActionButton(

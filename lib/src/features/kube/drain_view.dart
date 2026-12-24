@@ -37,7 +37,7 @@ String _nodeName(Map<String, dynamic> node) {
   return n is String ? n : '';
 }
 
-const _gone = 'Objek ini sudah dihapus dari cluster, jadi tidak bisa diubah.';
+const _gone = kObjectGoneReason;
 
 /// Tombol aksi node di panel detail: Cordon atau Uncordon (menurut
 /// `spec.unschedulable`), dan Drain. Yang tidak bisa tetap terlihat,
@@ -167,7 +167,7 @@ Future<void> _openDrain(
   if (runner.busy) {
     kubeToast(
       context,
-      'Aksi lain sedang berjalan di tab ini. Tunggu sampai selesai.',
+      kTabBusyMessage,
     );
     return;
   }

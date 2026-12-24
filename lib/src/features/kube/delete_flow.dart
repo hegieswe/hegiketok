@@ -23,7 +23,7 @@ String _meta(Map<String, dynamic>? o, String field) {
   return v is String ? v : '';
 }
 
-const _gone = 'Objek ini sudah dihapus dari cluster, jadi tidak bisa diubah.';
+const _gone = kObjectGoneReason;
 
 /// Tombol "Hapus" di panel detail. Tetap terlihat bila tidak bisa, nonaktif
 /// dengan alasan (sudah dihapus, sedang dihapus, tingkat, RBAC).
@@ -137,8 +137,7 @@ Future<void> _runDelete(
   if (runner.busy) {
     kubeToast(
       context,
-      'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
-      'selesai.',
+      kTabBusyMessage,
     );
     return;
   }

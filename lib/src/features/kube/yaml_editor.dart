@@ -90,7 +90,7 @@ class YamlEditButton extends StatelessWidget {
     final name = m is Map ? '${m['name'] ?? ''}' : '';
     final ns = m is Map ? m['namespace'] as String? : null;
     final refusal = deleted
-        ? 'Objek ini sudah dihapus dari cluster, jadi tidak bisa diedit.'
+        ? kObjectGoneReason
         : _refusalOf(object, type);
     if (refusal != null) {
       return KubeActionButton(
@@ -166,8 +166,7 @@ Future<void> _openYamlEditorChecked(
   if (runner.busy) {
     kubeToast(
       context,
-      'Aksi lain sedang berjalan di tab ini. Tunggu sampai '
-      'selesai.',
+      kTabBusyMessage,
     );
     return;
   }

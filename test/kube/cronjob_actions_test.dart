@@ -276,7 +276,7 @@ void main() {
     test('resume: keadaan di-suspend, jadwal berikutnya bila dilanjutkan, '
         'dan jadwal terlewat yang bisa langsung jalan', () {
       final s = suspendSpec(_cronJob(suspend: true), suspend: false, now: now);
-      expect(s.title, 'Lanjutkan CronJob backup');
+      expect(s.title, 'Resume CronJob backup');
       final all = [s.summary, ...s.details].join('\n');
       expect(all, contains('Sekarang: di-suspend'));
       expect(all, contains('2026-12-25 02:30 UTC'));
@@ -556,10 +556,14 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('CronJob di-suspend: tombolnya "Lanjutkan"', (tester) async {
+    testWidgets('CronJob di-suspend: tombolnya "Resume", tooltip tidak '
+        'menyebut jadwal berikutnya seolah aktif', (tester) async {
       await start(tester, suspend: true);
       await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
-      expect(find.text('Lanjutkan'), findsOneWidget);
+      expect(find.text('Resume'), findsOneWidget);
+      final tip = tipOf(tester, const Key('kube.cronjob.suspend'));
+      expect(tip, contains('Bila di-resume, jadwal berikutnya'));
+      expect(tip, isNot(contains('\nJadwal berikutnya')));
       await stop(tester);
     });
 

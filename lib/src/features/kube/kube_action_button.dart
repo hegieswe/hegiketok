@@ -6,6 +6,15 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/action_runner.dart';
 import '../../theme/app_theme.dart';
 
+
+/// Alasan tombol aksi nonaktif untuk objek yang sudah dihapus.
+const kObjectGoneReason =
+    'Objek ini sudah dihapus dari cluster, jadi tidak bisa diubah.';
+
+/// Pesan saat aksi lain di tab yang sama masih berjalan.
+const kTabBusyMessage =
+    'Ada aksi yang sedang berjalan di tab ini. Tunggu sampai selesai.';
+
 /// Tombol aksi di panel detail. Yang tidak boleh tetap terlihat, nonaktif,
 /// dengan [deniedReason] sebagai penjelasan.
 ///
@@ -57,7 +66,7 @@ class _KubeActionButtonState extends State<KubeActionButton> {
     final color = denied || busy ? AppTheme.textFaint : AppTheme.textPrimary;
     return Tooltip(
       message: busy
-          ? 'Aksi sedang berjalan di tab ini. Tunggu sampai selesai.'
+          ? kTabBusyMessage
           : !denied
           ? tooltip
           : canRecheck

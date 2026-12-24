@@ -201,7 +201,7 @@ KubeActionSpec suspendSpec(
     type: type,
     namespace: ns,
     name: name,
-    title: suspend ? 'Suspend $what' : 'Lanjutkan $what',
+    title: suspend ? 'Suspend $what' : 'Resume $what',
     summary: suspend
         ? '$what berhenti membuat Job terjadwal sampai dilanjutkan. Job yang '
               'sedang berjalan tidak dihentikan.'
