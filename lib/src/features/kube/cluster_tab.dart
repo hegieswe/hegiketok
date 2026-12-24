@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/action_log.dart';
+import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
@@ -12,6 +14,7 @@ import '../../kube/port_forwarder.dart';
 import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import '../../util/open_external.dart';
+import 'action_dialog.dart';
 import 'cluster_dock.dart';
 import 'cluster_settings_dialog.dart';
 import 'cluster_view.dart';
@@ -45,6 +48,28 @@ class ClusterTab implements WorkspaceTab {
 
   /// Log, shell, port-forward, dan terminal tab ini; hidup selama tab.
   final dock = DockController();
+
+  /// Satu-satunya jalur aksi pengubah tab ini, satu aksi pada satu waktu.
+  late final actions = ActionRunner(
+    session,
+    access,
+    () async {
+      final container = _container;
+      if (container == null) {
+        throw const ActionLogUnavailable(
+          'Catatan aksi belum bisa dibuka, jadi aksinya tidak dijalankan. '
+          'Coba lagi sebentar.',
+        );
+      }
+      return container.read(actionLogProvider.future);
+    },
+    ui: const DialogActionUi(),
+  );
+
+  /// Menutup tab ini perlu ditanyakan dulu: ada aksi pengubah yang sedang
+  /// berjalan, atau isi dock yang akan terputus.
+  bool get closeNeedsConfirm =>
+      actions.busy || dock.items.any((i) => i.needsCloseConfirm);
 
   late final logs = LogLauncher(
     session: session,
@@ -211,6 +236,9 @@ class ClusterTab implements WorkspaceTab {
     logs.dispose();
     shells.dispose();
     kubectl.dispose();
+    // Aksi yang masih berjalan selesai sendiri: sesinya ditutup di bawah,
+    // jadi permintaannya gagal atau dilaporkan tidak pasti.
+    actions.dispose();
     dock.dispose(); // isinya memakai sesi
     _link.dispose(); // lepas pendengar sebelum sesi (dan progresnya) dibuang
     session.removeListener(access.refresh);

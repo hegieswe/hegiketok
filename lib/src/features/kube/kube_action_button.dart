@@ -1,6 +1,9 @@
-// Tombol aksi bersama untuk log, shell, dan port-forward.
+// Tombol aksi bersama untuk log, shell, port-forward, dan aksi pengubah.
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/action_runner.dart';
 import '../../theme/app_theme.dart';
 
 /// Tombol aksi di panel detail. Yang tidak boleh tetap terlihat, nonaktif,
@@ -17,6 +20,7 @@ class KubeActionButton extends StatefulWidget {
     required this.onTap,
     this.deniedReason,
     this.canRecheck = false,
+    this.busy = false,
   });
 
   final IconData icon;
@@ -25,6 +29,10 @@ class KubeActionButton extends StatefulWidget {
   final VoidCallback onTap;
   final String? deniedReason;
   final bool canRecheck;
+
+  /// Aksi (ini atau yang lain di tab yang sama) sedang berjalan: nonaktif
+  /// sementara, tanpa alasan penolakan.
+  final bool busy;
 
   @override
   State<KubeActionButton> createState() => _KubeActionButtonState();
@@ -42,12 +50,15 @@ class _KubeActionButtonState extends State<KubeActionButton> {
       :onTap,
       :deniedReason,
       :canRecheck,
+      :busy,
     ) = widget;
-    final denied = deniedReason != null;
-    final enabled = !denied || canRecheck;
-    final color = denied ? AppTheme.textFaint : AppTheme.textPrimary;
+    final denied = deniedReason != null && !busy;
+    final enabled = !busy && (!denied || canRecheck);
+    final color = denied || busy ? AppTheme.textFaint : AppTheme.textPrimary;
     return Tooltip(
-      message: !denied
+      message: busy
+          ? 'Aksi sedang berjalan di tab ini. Tunggu sampai selesai.'
+          : !denied
           ? tooltip
           : canRecheck
           ? '$deniedReason\nKlik untuk memeriksa izinnya lagi.'
@@ -79,11 +90,20 @@ class _KubeActionButtonState extends State<KubeActionButton> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    denied ? Icons.lock_outline_rounded : icon,
-                    size: 14,
-                    color: denied ? color : AppTheme.textMuted,
-                  ),
+                  if (busy)
+                    SizedBox.square(
+                      dimension: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: AppTheme.textMuted,
+                      ),
+                    )
+                  else
+                    Icon(
+                      denied ? Icons.lock_outline_rounded : icon,
+                      size: 14,
+                      color: denied ? color : AppTheme.textMuted,
+                    ),
                   const SizedBox(width: 6),
                   Text(label, style: TextStyle(color: color, fontSize: 12)),
                 ],
@@ -94,4 +114,131 @@ class _KubeActionButtonState extends State<KubeActionButton> {
       ),
     );
   }
+}
+
+/// [KubeActionButton] untuk aksi pengubah lewat [runner]: alasan penolakan
+/// dari tingkat perlindungan, mode hanya-baca global, dan RBAC
+/// ([ActionRunner.deniedReason]), nonaktif selagi aksi tab ini berjalan.
+/// Penolakan RBAC tetap bisa diklik: izinnya diperiksa lagi saat dijalankan.
+class KubeRunnerButton extends StatefulWidget {
+  const KubeRunnerButton({
+    super.key,
+    required this.runner,
+    required this.spec,
+    required this.icon,
+    required this.label,
+    required this.tooltip,
+    this.onResult,
+  });
+
+  final ActionRunner runner;
+
+  /// Dibuat ulang tiap build dari objek yang sedang dilihat.
+  final KubeActionSpec spec;
+  final IconData icon;
+  final String label;
+  final String tooltip;
+
+  /// Hasil [ActionRunner.run]; sudah ditampilkan ke pengguna.
+  final void Function(ActionResult result)? onResult;
+
+  @override
+  State<KubeRunnerButton> createState() => _KubeRunnerButtonState();
+}
+
+class _KubeRunnerButtonState extends State<KubeRunnerButton> {
+  String? _denied;
+  bool _blocked = false;
+  int _asked = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.runner.addListener(_rebuild);
+    widget.runner.decisionChanges.addListener(_recheck);
+    _recheck();
+    _started = true;
+  }
+
+  @override
+  void didUpdateWidget(KubeRunnerButton old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.runner, widget.runner)) {
+      old.runner.removeListener(_rebuild);
+      old.runner.decisionChanges.removeListener(_recheck);
+      widget.runner.addListener(_rebuild);
+      widget.runner.decisionChanges.addListener(_recheck);
+    }
+    final a = old.spec, b = widget.spec;
+    if (!identical(old.runner, widget.runner) ||
+        a.action != b.action ||
+        a.verb != b.verb ||
+        a.type != b.type ||
+        a.namespace != b.namespace ||
+        a.name != b.name ||
+        a.rbacVerb != b.rbacVerb ||
+        a.rbacSubresource != b.rbacSubresource) {
+      _recheck();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.runner.removeListener(_rebuild);
+    widget.runner.decisionChanges.removeListener(_recheck);
+    super.dispose();
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  /// Hitung ulang alasannya; jawaban yang terlambat dari pertanyaan lama
+  /// diabaikan.
+  void _recheck() {
+    final n = ++_asked;
+    final spec = widget.spec;
+    final blocked = widget.runner.blockedReason(spec);
+    if (blocked != null) {
+      _set(blocked, blocked: true);
+      return;
+    }
+    unawaited(
+      widget.runner.deniedReason(spec).then((reason) {
+        if (mounted && n == _asked) _set(reason, blocked: false);
+      }),
+    );
+  }
+
+  bool _started = false;
+
+  void _set(String? reason, {required bool blocked}) {
+    if (!_started) {
+      // Dari initState: build pertama memakainya langsung.
+      _denied = reason;
+      _blocked = blocked;
+      return;
+    }
+    setState(() {
+      _denied = reason;
+      _blocked = blocked;
+    });
+  }
+
+  Future<void> _run() async {
+    final r = await widget.runner.run(context, widget.spec);
+    widget.onResult?.call(r);
+    if (mounted) _recheck();
+  }
+
+  @override
+  Widget build(BuildContext context) => KubeActionButton(
+    icon: widget.icon,
+    label: widget.label,
+    tooltip: widget.tooltip,
+    deniedReason: _denied,
+    canRecheck: !_blocked,
+    busy: widget.runner.busy,
+    onTap: () => unawaited(_run()),
+  );
 }

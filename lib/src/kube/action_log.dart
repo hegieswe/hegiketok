@@ -141,7 +141,16 @@ class ActionLog {
   }
 
   /// Catat hasil aksi [id]. Melempar [ActionLogUnavailable] bila gagal.
-  Future<void> finish(String id, ActionOutcome o, {String? detail}) async {
+  ///
+  /// [sent]: permintaan nyata sudah dikirim ke cluster. false untuk dry-run
+  /// dan aksi yang batal sebelum dikirim, supaya pesan gagalnya tidak
+  /// menyebut aksinya sudah dijalankan.
+  Future<void> finish(
+    String id,
+    ActionOutcome o, {
+    String? detail,
+    bool sent = true,
+  }) async {
     final line = <String, Object?>{
       't': 'finish',
       'id': id,
@@ -150,14 +159,18 @@ class ActionLog {
       if (detail != null) 'detail': _cap(detail),
     };
     try {
-      // Dipanggil SETELAH aksinya dikirim: pesannya tidak boleh menyiratkan
-      // aksinya batal, agar pengguna tidak mengulangnya.
+      // Setelah aksinya dikirim, pesannya tidak boleh menyiratkan aksinya
+      // batal, agar pengguna tidak mengulangnya.
       await _append(
         line,
-        failure: (where) =>
-            'Aksinya sudah dijalankan, tetapi hasilnya tidak bisa dicatat ke '
-            '$where. Periksa keadaan objeknya di cluster sebelum mencoba '
-            'lagi, lalu periksa ruang disk dan izin folder itu.',
+        failure: (where) => sent
+            ? 'Aksinya sudah dijalankan, tetapi hasilnya tidak bisa dicatat '
+                  'ke $where. Periksa keadaan objeknya di cluster sebelum '
+                  'mencoba lagi, lalu periksa ruang disk dan izin folder itu.'
+            : 'Hasilnya tidak bisa dicatat ke $where. Belum ada perubahan '
+                  'nyata yang dikirim ke cluster, dan aksinya tidak '
+                  'dilanjutkan. Periksa ruang disk dan izin folder itu, lalu '
+                  'coba lagi.',
       );
     } finally {
       _running.remove(id);

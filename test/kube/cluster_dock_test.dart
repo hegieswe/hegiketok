@@ -255,6 +255,36 @@ void main() {
     dock.dispose();
   });
 
+  testWidgets('aksi yang berjalan di luar dock ikut ditanyakan, walau '
+      'dock-nya kosong', (tester) async {
+    await show(tester);
+    Future<bool>? answer;
+    final context = tester.element(find.text('tabel'));
+    answer = confirmEndDockItems(
+      context,
+      dock,
+      title: 'Tutup tab "lab"?',
+      action: 'Tutup tab',
+      running: const [('Hapus pod api-0', 'Aksi pengubah sedang berjalan.')],
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('•  Hapus pod api-0'), findsOneWidget);
+    expect(find.text('Aksi pengubah sedang berjalan.'), findsOneWidget);
+    await tester.tap(find.text('Batal'));
+    await tester.pumpAndSettle();
+    expect(await answer, isFalse);
+    expect(
+      await confirmEndDockItems(
+        context,
+        dock,
+        title: 'Tutup tab "lab"?',
+        action: 'Tutup tab',
+      ),
+      isTrue,
+    );
+    dock.dispose();
+  });
+
   testWidgets('Enter dua kali di konfirmasi tutup: layar di bawahnya tidak '
       'ikut tertutup', (tester) async {
     await show(tester);

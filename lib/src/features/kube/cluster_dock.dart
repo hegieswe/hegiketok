@@ -233,6 +233,8 @@ Future<void> confirmCloseDockItem(
 /// [where]: yang benar-benar diakhiri tindakan itu. [note]: keterangan
 /// tambahan, bila pertanyaannya jadi tampil. [warning] menggantikan
 /// [DockItem.closeWarning] bila tindakannya bukan menutup item itu.
+/// [running]: yang berjalan di luar dock (mis. aksi pengubah), sebagai
+/// `(judul, peringatan)`; ikut ditanyakan walau dock-nya kosong.
 Future<bool> confirmEndDockItems(
   BuildContext context,
   DockController dock, {
@@ -242,15 +244,16 @@ Future<bool> confirmEndDockItems(
   bool Function(DockItem item)? where,
   String? note,
   String Function(DockItem item)? warning,
+  List<(String, String)> running = const [],
 }) async {
   final live = [
     for (final i in items ?? dock.items)
       if (i.needsCloseConfirm && (where?.call(i) ?? true)) i,
   ];
-  if (live.isEmpty) return true;
+  if (live.isEmpty && running.isEmpty) return true;
   if (dock._asking) return false; // ditekan dua kali
   dock._asking = true;
-  final danger = live.any((i) => i.danger);
+  final danger = running.isNotEmpty || live.any((i) => i.danger);
   TextStyle muted() => TextStyle(color: AppTheme.textMuted, fontSize: 13);
   try {
     final ok = await showDialog<bool>(
@@ -272,11 +275,14 @@ Future<bool> confirmEndDockItems(
               if (items == null) ...[
                 Text('Masih berjalan di tab ini:', style: muted()),
                 const SizedBox(height: 6),
-                for (final i in live)
+                for (final t in [
+                  for (final (t, _) in running) t,
+                  for (final i in live) i.title,
+                ])
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
-                      '•  ${i.title}',
+                      '•  $t',
                       style: TextStyle(
                         color: AppTheme.textPrimary,
                         fontSize: 13,
@@ -287,6 +293,7 @@ Future<bool> confirmEndDockItems(
               ],
               // Beberapa shell cukup satu penjelasan.
               for (final (n, w) in {
+                for (final (_, w) in running) w,
                 for (final i in live) warning?.call(i) ?? i.closeWarning,
               }.indexed) ...[
                 if (n > 0) const SizedBox(height: 8),

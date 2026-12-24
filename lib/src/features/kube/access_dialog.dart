@@ -13,7 +13,8 @@ import '../../theme/ui.dart';
 /// [note]: akibatnya, bila tidak jelas dengan sendirinya.
 ///
 /// [Allowed] → [Clicked] tanpa dialog. [Denied] dan [NeedsTypedName] → null
-/// tanpa dialog (dialog ketik nama untuk aksi pengubah terpisah). Batal →
+/// tanpa dialog: aksi pengubah (ketik nama, konfirmasi tegas) memakai
+/// `confirmAction` di `action_dialog.dart`. Batal →
 /// null. Dipakai sebagai `confirm` untuk `KubeAccess.request`, yang
 /// menghitung ulang keputusannya setelah dialog ditutup.
 Future<Confirmation?> confirmAccess(
@@ -107,30 +108,69 @@ class _AccessDialog extends StatelessWidget {
     );
   }
 
-  Widget _facts() => Container(
+  Widget _facts() => AccessFacts(
+    cluster: cluster,
+    color: AppTheme.danger,
+    rows: [
+      for (final line in target.split('\n'))
+        switch (line.indexOf(': ')) {
+          -1 => ('', line),
+          final at => (line.substring(0, at), line.substring(at + 2)),
+        },
+    ],
+  );
+}
+
+/// Kotak fakta di dialog izin dan dialog aksi: cluster (dengan tanda
+/// Produksi bila [production]) lalu [rows] (`(label, nilai)`), selalu utuh.
+class AccessFacts extends StatelessWidget {
+  const AccessFacts({
+    super.key,
+    required this.cluster,
+    required this.rows,
+    required this.color,
+    this.production = false,
+  });
+
+  final String cluster;
+  final List<(String, String)> rows;
+
+  /// Warna bingkai dan latarnya.
+  final Color color;
+  final bool production;
+
+  @override
+  Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
     decoration: BoxDecoration(
-      color: AppTheme.danger.withValues(alpha: 0.08),
+      color: color.withValues(alpha: 0.08),
       borderRadius: BorderRadius.circular(AppTheme.rSm),
-      border: Border.all(color: AppTheme.danger.withValues(alpha: 0.5)),
+      border: Border.all(color: color.withValues(alpha: 0.5)),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _row('Cluster', cluster),
-        for (final line in target.split('\n'))
-          switch (line.indexOf(': ')) {
-            -1 => _row('', line),
-            final at => _row(
-              line.substring(0, at),
-              line.substring(at + 2),
-            ),
-          },
+        _row(
+          'Cluster',
+          cluster,
+          mark: production
+              ? Padding(
+                  key: const Key('kube.action.production'),
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Pill(
+                    ProtectionLevel.production.label,
+                    color: AppTheme.danger,
+                    icon: Icons.shield_outlined,
+                  ),
+                )
+              : null,
+        ),
+        for (final (label, value) in rows) _row(label, value),
       ],
     ),
   );
 
-  Widget _row(String label, String value) => Padding(
+  Widget _row(String label, String value, {Widget? mark}) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -143,13 +183,19 @@ class _AccessDialog extends StatelessWidget {
           ),
         ),
         Expanded(
-          child: Text(
-            value,
-            style: TextStyle(
-              color: AppTheme.textPrimary,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
+          child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                value,
+                style: TextStyle(
+                  color: AppTheme.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              ?mark,
+            ],
           ),
         ),
       ],

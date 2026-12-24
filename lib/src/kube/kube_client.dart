@@ -1079,6 +1079,7 @@ class KubeClient {
               'Perubahan tidak dikirim ulang. Muat ulang objeknya untuk '
               'melihat keadaannya sekarang sebelum mencoba lagi.',
           status: f.status,
+          warnings: f.warnings,
         ),
       );
     }
@@ -1911,6 +1912,7 @@ class KubeClient {
       request: info,
       location: res.headers.value(HttpHeaders.locationHeader),
       retryAfter: _retryAfter(res.headers),
+      warnings: _warningsOf(res.headers),
     );
   }
 }

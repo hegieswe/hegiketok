@@ -17,6 +17,7 @@ import 'dart:convert';
 import 'dart:io' show Directory, ServerSocket, Socket;
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:nexus_term/src/features/kube/action_dialog.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart'
     show ShellDockItem, ShellPhase, ShellView;
@@ -26,6 +27,7 @@ import 'package:nexus_term/src/features/terminal/terminal_tab.dart';
 import 'package:nexus_term/src/features/workspace/split_tab.dart';
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/action_log.dart';
+import 'package:nexus_term/src/kube/action_runner.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_client.dart';
@@ -35,7 +37,7 @@ import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
 import 'package:nexus_term/src/kube/port_forwarder.dart';
-import 'package:nexus_term/src/kube/protection.dart' show Clicked, KubeAction;
+import 'package:nexus_term/src/kube/protection.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
@@ -558,6 +560,132 @@ void main() {
     await tester.pumpAndSettle();
     await shoot(tester, 'kube-files-$theme');
   });
+
+  // Dialog aksi pengubah: tiga tingkat, hasil dry-run, dan laporannya.
+  for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube dialog aksi$size', (tester, theme) async {
+      await pumpApp(tester, theme: theme, width: w, height: h);
+      final tag = size.isEmpty ? '' : '-min';
+      final ctx = tester.element(find.byType(Scaffold).first);
+      KubeActionSpec spec(KubeAction action, String title, String summary,
+              {List<String> details = const []}) =>
+          KubeActionSpec(
+            action: action,
+            verb: 'delete',
+            type: FakeKubeApi.pods,
+            namespace: 'payments',
+            name: 'checkout-7f9c5d-x2kq',
+            title: title,
+            summary: summary,
+            details: details,
+            build: () => MutationRequest.delete(FakeKubeApi.pods,
+                namespace: 'payments', name: 'checkout-7f9c5d-x2kq', uid: 'u'),
+          );
+      final restart = spec(
+          KubeAction.mutate,
+          'Restart pod checkout-7f9c5d-x2kq',
+          'Container di pod ini dimulai ulang satu per satu.');
+      final delete = spec(
+          KubeAction.destructive,
+          'Hapus pod checkout-7f9c5d-x2kq',
+          'Pod ini dihapus; ReplicaSet-nya membuat pod pengganti dengan nama '
+              'baru.',
+          details: const [
+            'Koneksi yang sedang berjalan ke pod ini terputus.',
+            'Log pod ini tidak bisa dibaca lagi setelah dihapus.',
+          ]);
+      Future<void> close() async {
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> open(AccessDecision d, KubeActionSpec s, String name,
+          {String cluster = 'staging-onprem',
+          bool production = false,
+          MutationResult? dryRun,
+          String? typed}) async {
+        unawaited(confirmAction(ctx, d, s,
+            cluster: cluster, production: production, dryRun: dryRun));
+        await tester.pumpAndSettle();
+        if (typed != null) {
+          await tester.enterText(
+              find.byKey(const Key('kube.action.typedName')), typed);
+          await tester.pumpAndSettle();
+        }
+        await shoot(tester, 'kube-action-$name$tag-$theme');
+        await close();
+      }
+
+      await open(
+          const NeedsClick(message: 'Terapkan perubahan ini ke cluster?'),
+          restart,
+          'careful');
+      await open(
+          const NeedsClick(
+              strict: true,
+              message: 'Tindakan ini menghapus atau menghentikan workload dan '
+                  'tidak bisa dibatalkan. Yakin ingin melanjutkan?'),
+          delete,
+          'strict');
+      await open(const NeedsTypedName(expected: 'checkout-7f9c5d-x2kq'), delete,
+          'production',
+          cluster: 'acme-prod', production: true, typed: 'checkout-7f9c');
+      await open(const NeedsTypedName(expected: 'checkout-7f9c5d-x2kq'), delete,
+          'production-dryrun',
+          cluster: 'acme-prod',
+          production: true,
+          dryRun: const MutationResult(
+              object: {},
+              warnings: [
+                'policy/v1beta1 PodDisruptionBudget sudah usang; pakai policy/v1',
+              ],
+              dryRun: true));
+      unawaited(showActionResult(
+          ctx,
+          delete,
+          ActionFailed(
+              KubeFailure(
+                KubeFailureKind.other,
+                'Perubahan ditolak kebijakan cluster: admission webhook '
+                '"guard.acme.example.com" denied the request: pod di namespace '
+                'payments hanya boleh dihapus lewat rollout.',
+                hint: 'Sesuaikan perubahan dengan kebijakan itu, atau '
+                    'tanyakan admin cluster.',
+                status: 403,
+                warnings: const ['namespace payments dibekukan sampai 26 Des'],
+              ),
+              dryRun: true),
+          cluster: 'acme-prod',
+          production: true));
+      await tester.pumpAndSettle();
+      await shoot(tester, 'kube-action-failed$tag-$theme');
+      await close();
+      unawaited(showActionResult(
+          ctx,
+          delete,
+          ActionUncertain(
+            KubeFailure(
+                KubeFailureKind.unreachable,
+                'Sambungan ke cluster putus. Permintaannya sudah terkirim, '
+                'jadi tidak bisa dipastikan apakah perubahan sudah diterapkan.',
+                hint: 'Perubahan tidak dikirim ulang.'),
+            current: const {
+              'metadata': {
+                'name': 'checkout-7f9c5d-x2kq',
+                'namespace': 'payments',
+                'resourceVersion': '81234',
+                'deletionTimestamp': '2026-12-24T10:02:11Z',
+              },
+              'status': {'phase': 'Running'},
+            },
+          ),
+          cluster: 'staging-onprem',
+          production: false));
+      await tester.pumpAndSettle();
+      await shoot(tester, 'kube-action-uncertain$tag-$theme');
+      await close();
+    });
+  }
 
   scene('kube kosong', (tester, theme) async {
     await pumpApp(tester,

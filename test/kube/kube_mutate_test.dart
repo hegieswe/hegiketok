@@ -1147,6 +1147,24 @@ void main() {
       final real = await c.mutate(r, grant: g, dryRun: false);
       expect(real.warnings, hasLength(3));
     });
+
+    test('header Warning pada penolakan ikut di KubeFailure.warnings', () async {
+      final c = client();
+      api.mutationWarnings.add('299 - "field lama sudah usang"');
+      api.rejectNextMutation(422, 'Invalid', 'spec.replicas: Invalid value');
+      final r = labelPod('api-0');
+      final g = await grant(r);
+      await expectLater(
+        c.mutate(r, grant: g, dryRun: true),
+        throwsA(
+          isA<KubeFailure>()
+              .having((f) => f.status, 'status', 422)
+              .having((f) => f.warnings, 'warnings', [
+                'field lama sudah usang',
+              ]),
+        ),
+      );
+    });
   });
 
   test('token tidak pernah ada di URL, pesan, atau galat', () async {

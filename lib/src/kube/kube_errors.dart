@@ -50,6 +50,7 @@ class KubeFailure implements Exception {
     this.status,
     this.causes = const [],
     this.retryAfter,
+    this.warnings = const [],
   });
 
   final KubeFailureKind kind;
@@ -69,6 +70,11 @@ class KubeFailure implements Exception {
   /// Saran server kapan boleh dicoba lagi (429/503: header `Retry-After`
   /// atau `details.retryAfterSeconds`).
   final Duration? retryAfter;
+
+  /// Header `Warning` dari jawaban yang menolak (mis. dry-run yang ditolak
+  /// webhook), berurutan; teks server, tampil utuh di dialog tetapi tidak
+  /// pernah masuk catatan aksi.
+  final List<String> warnings;
 
   /// Pesan + saran dalam satu baris.
   String get full => hint == null ? message : '$message $hint';
@@ -137,6 +143,7 @@ class KubeApiException implements Exception {
     this.request,
     this.location,
     this.retryAfter,
+    this.warnings = const [],
   });
 
   final int statusCode;
@@ -154,6 +161,9 @@ class KubeApiException implements Exception {
 
   /// Header `Retry-After` (detik), bila ada.
   final Duration? retryAfter;
+
+  /// Teks header `Warning` jawaban ini, berurutan.
+  final List<String> warnings;
 
   String? get reason => status?['reason'] as String?;
 
@@ -313,6 +323,20 @@ final _cannotVerb = RegExp(r'cannot (\S+) resource');
 final _inNamespace = RegExp(r'in the namespace "([^"]*)"');
 
 KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
+  final f = _describeApi(e, context);
+  if (e.warnings.isEmpty) return f;
+  return KubeFailure(
+    f.kind,
+    f.message,
+    hint: f.hint,
+    status: f.status,
+    causes: f.causes,
+    retryAfter: f.retryAfter,
+    warnings: e.warnings,
+  );
+}
+
+KubeFailure _describeApi(KubeApiException e, KubeContext? context) {
   final code = e.statusCode;
   final req = e.request;
   final details = e.status?['details'];

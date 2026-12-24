@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../data/host_credentials.dart';
 import '../../data/host_providers.dart';
+import '../../kube/action_runner.dart' show ActionRunner;
 import '../../kube/cluster_session.dart';
 import '../../kube/cluster_settings.dart';
 import '../../kube/kube_errors.dart';
@@ -540,7 +541,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   /// menjalankan sesuatu bertanya dulu, satu kali untuk semuanya.
   void _close(int index) {
     final tab = _tabs[index];
-    if (tab is ClusterTab && tab.dock.items.any((i) => i.needsCloseConfirm)) {
+    if (tab is ClusterTab && tab.closeNeedsConfirm) {
       unawaited(_confirmClose(tab));
     } else {
       _closeNow(index);
@@ -553,6 +554,10 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
       tab.dock,
       title: 'Tutup tab "${tab.title}"?',
       action: 'Tutup tab',
+      running: [
+        if (tab.actions.runningTitle case final title?)
+          (title, ActionRunner.closeWarning),
+      ],
     );
     if (!ok || !mounted) return;
     final index = _tabs.indexOf(tab);

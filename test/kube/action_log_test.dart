@@ -174,6 +174,19 @@ void main() {
     expect(f.message, contains('sebelum mencoba lagi'));
   });
 
+  test('finish dengan sent: false (dry-run, batal) tidak menyebut aksinya '
+      'sudah dijalankan', () async {
+    File('${dir.path}/bukan-folder').writeAsStringSync('x');
+    final log = ActionLog('${dir.path}/bukan-folder/kube-actions.jsonl');
+    try {
+      await log.finish('x', ActionOutcome.failed, sent: false);
+      fail('finish harus melempar');
+    } on ActionLogUnavailable catch (e) {
+      expect(e.message, isNot(contains('sudah dijalankan')));
+      expect(e.message, contains('Belum ada perubahan nyata'));
+    }
+  });
+
   test('di atas 5 MB diputar ke .1; paling banyak dua berkas', () async {
     Directory(File(path).parent.path).createSync(recursive: true);
     // Isi lama (baris rusak juga dilewati saat dibaca) sedikit di atas 5 MB.

@@ -1,0 +1,598 @@
+// Satu jalur untuk setiap aksi pengubah dari tab cluster (spec 7.2, 7.3):
+//
+//   RBAC (`can`) → izin `KubeAccess` (dialog sesuai tingkat) → catatan
+//   `begin` → dry-run server → dialog hasil dry-run dan peringatannya →
+//   catatan `begin` permintaan nyata → permintaan nyata → catatan `finish`.
+//
+// Permintaan nyata tidak pernah dikirim sebelum pengguna melihat hasil
+// dry-run, dan tidak pernah dikirim bila tingkat, mode hanya-baca global,
+// atau server tab berubah di titik mana pun sebelumnya: izinnya diperiksa
+// ulang oleh `KubeClient.mutate` tepat sebelum dikirim.
+//
+// Catatan aksi hanya memuat kategori galat (kode HTTP, jenis, nama field),
+// tidak pernah pesan server atau webhook: pesan itu bisa memantulkan nilai
+// yang dikirim, mis. isi Secret. Pesan utuhnya hanya tampil di dialog.
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show BuildContext;
+
+import 'action_log.dart';
+import 'cluster_session.dart';
+import 'kube_access.dart';
+import 'kube_client.dart';
+import 'kube_errors.dart';
+import 'protection.dart';
+
+/// Satu aksi pengubah atas satu objek.
+class KubeActionSpec {
+  const KubeActionSpec({
+    required this.action,
+    required this.verb,
+    required this.type,
+    this.namespace,
+    required this.name,
+    required this.title,
+    required this.summary,
+    this.details = const [],
+    required this.build,
+    this.rbacVerb,
+    this.rbacSubresource,
+  });
+
+  /// [KubeAction.mutate] atau [KubeAction.destructive] (hapus, drain, scale
+  /// ke 0, rollback).
+  final KubeAction action;
+
+  /// Verb RBAC permintaannya (`patch`, `update`, `create`, `delete`); harus
+  /// sama dengan `build().verb`. Ikut dicatat.
+  final String verb;
+  final KubeResourceType type;
+
+  /// null untuk resource tanpa namespace.
+  final String? namespace;
+  final String name;
+
+  /// Nama aksinya, juga label tombol konfirmasi: "Hapus pod api-0".
+  final String title;
+
+  /// Akibatnya dalam satu atau dua kalimat; selalu tampil di dialog.
+  final String summary;
+
+  /// Akibat tambahan, satu butir per baris.
+  final List<String> details;
+
+  /// Permintaannya. Dipanggil sekali per [ActionRunner.run], dan permintaan
+  /// yang sama dipakai untuk dry-run dan permintaan nyata.
+  final MutationRequest Function() build;
+
+  /// Pengganti [verb] untuk pemeriksaan RBAC.
+  final String? rbacVerb;
+
+  /// Pengganti subresource permintaan untuk pemeriksaan RBAC.
+  final String? rbacSubresource;
+}
+
+/// Hasil [ActionRunner.run].
+sealed class ActionResult {
+  const ActionResult({this.logProblem});
+
+  /// Hasilnya tidak bisa dicatat (pesan [ActionLogUnavailable]); null bila
+  /// tercatat atau tidak ada yang perlu dicatat.
+  final String? logProblem;
+}
+
+/// Perubahan diterapkan.
+class ActionDone extends ActionResult {
+  const ActionDone(this.result, {super.logProblem});
+  final MutationResult result;
+}
+
+/// Tidak dijalankan; [reason] layak ditampilkan.
+class ActionDenied extends ActionResult {
+  const ActionDenied(this.reason);
+  final String reason;
+}
+
+/// Pengguna membatalkan sebelum ada perubahan.
+class ActionCancelled extends ActionResult {
+  const ActionCancelled();
+}
+
+/// Ditolak server: tidak ada yang berubah. [dryRun]: penolakannya saat
+/// dry-run, jadi permintaan nyata tidak pernah dikirim.
+class ActionFailed extends ActionResult {
+  const ActionFailed(this.failure, {this.dryRun = false, super.logProblem});
+  final KubeFailure failure;
+  final bool dryRun;
+}
+
+/// Permintaan nyata sudah terkirim tetapi hasilnya tidak diketahui. Tidak
+/// dikirim ulang. Objeknya dibaca ulang sesudahnya: [current] keadaannya
+/// kini, [gone] objeknya sudah tidak ada, [rereadFailure] tidak terbaca.
+class ActionUncertain extends ActionResult {
+  const ActionUncertain(
+    this.failure, {
+    this.current,
+    this.gone = false,
+    this.rereadFailure,
+    super.logProblem,
+  });
+  final KubeFailure failure;
+  final Map<String, dynamic>? current;
+  final bool gone;
+  final KubeFailure? rereadFailure;
+}
+
+/// Dialog yang dipakai [ActionRunner]; di app `DialogActionUi`
+/// (`features/kube/action_dialog.dart`).
+abstract interface class ActionUi {
+  /// Tanyakan [d] untuk [spec]. Tanpa [dryRun]: konfirmasi sesuai tingkat
+  /// (jawabannya untuk `KubeAccess.request`). Dengan [dryRun]: hasil dry-run
+  /// sudah ada, dan jawaban non-null berarti terapkan. null = batal.
+  Future<Confirmation?> confirm(
+    BuildContext c,
+    AccessDecision d,
+    KubeActionSpec spec, {
+    required String cluster,
+    required bool production,
+    MutationResult? dryRun,
+  });
+
+  /// Tampilkan [result] (selain [ActionCancelled]).
+  Future<void> show(
+    BuildContext c,
+    KubeActionSpec spec,
+    ActionResult result, {
+    required String cluster,
+    required bool production,
+  });
+}
+
+/// Kategori [f] untuk catatan aksi: kode HTTP, jenis, dan nama field yang
+/// ditolak. Tanpa pesan server: bisa memantulkan nilai yang dikirim.
+String failureCategory(KubeFailure f) {
+  final fields = {
+    for (final c in f.causes)
+      ?c.field,
+  }.take(5).toList();
+  return [
+    if (f.status != null) 'HTTP ${f.status}',
+    f.kind.name,
+    if (fields.isNotEmpty) 'field: ${fields.join(', ')}',
+  ].join(', ');
+}
+
+/// Menjalankan aksi pengubah satu tab cluster, satu aksi pada satu waktu.
+/// Pendengar diberi tahu saat [busy] berubah.
+class ActionRunner extends ChangeNotifier {
+  ActionRunner(
+    this._session,
+    this._access,
+    this._log, {
+    required this._ui,
+  });
+
+  final ClusterSession _session;
+  final KubeAccess _access;
+
+  /// Catatan aksi. Galat darinya = catatan tidak tersedia: aksi tidak
+  /// dijalankan.
+  final Future<ActionLog> Function() _log;
+  final ActionUi _ui;
+
+  bool _disposed = false;
+  String? _running;
+
+  /// Ada aksi yang sedang berjalan (dari klik sampai hasilnya dilaporkan).
+  bool get busy => _running != null;
+
+  /// Judul aksi yang sedang berjalan.
+  String? get runningTitle => _running;
+
+  /// Pesan untuk konfirmasi menutup tab selagi [busy].
+  static const closeWarning =
+      'Aksi pengubah sedang berjalan. Menutup tab memutus sambungannya: bila '
+      'permintaannya sudah terkirim, hasilnya tidak bisa dipastikan dari sini.';
+
+  /// Jawaban RBAC yang mengizinkan, per koneksi.
+  final _allowed = <String>{};
+  KubeClient? _allowedFor;
+
+  /// Alasan [spec] tidak bisa dijalankan sekarang, untuk tombol nonaktif;
+  /// null = boleh dicoba. Dari tingkat perlindungan dan mode hanya-baca
+  /// global dulu, lalu RBAC (`SelfSubjectAccessReview`). Galat saat
+  /// bertanya ke server dianggap boleh: penolakannya tampil saat dijalankan.
+  Future<String?> deniedReason(KubeActionSpec spec) async {
+    if (blockedReason(spec) case final reason?) return reason;
+    final client = _session.client;
+    final (r, _) = _prepare(spec);
+    if (client == null) return _notConnected;
+    if (!identical(client, _allowedFor)) {
+      _allowedFor = client;
+      _allowed.clear();
+    }
+    final key = _rbacKey(spec, r);
+    if (_allowed.contains(key)) return null;
+    try {
+      if (await _can(client, spec, r)) {
+        if (identical(client, _allowedFor)) _allowed.add(key);
+        return null;
+      }
+      return _rbacReason(spec, r);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Bagian [deniedReason] yang tidak bertanya ke server: tingkat
+  /// perlindungan, mode hanya-baca global, sambungan, dan permintaan yang
+  /// tidak bisa dibuat. Tidak berubah sebelum [decisionChanges] berbunyi.
+  String? blockedReason(KubeActionSpec spec) {
+    final String target;
+    try {
+      (_, target) = _prepare(spec);
+    } on KubeFailure catch (f) {
+      return f.message;
+    }
+    if (_access.check(spec.action, target: target) case Denied(:final reason)) {
+      return reason;
+    }
+    return _session.client == null ? _notConnected : null;
+  }
+
+  /// Berbunyi saat keputusan untuk tombol mungkin berubah: tingkat, mode
+  /// global, server, atau sambungan.
+  late final Listenable decisionChanges = Listenable.merge([_access, _session]);
+
+  /// Jalankan [spec]. Klik kedua selagi aksi lain berjalan langsung
+  /// [ActionDenied], tanpa bertanya dan tanpa mengirim apa-apa. Semua hasil
+  /// selain [ActionCancelled] sudah ditampilkan lewat [ActionUi.show].
+  Future<ActionResult> run(BuildContext c, KubeActionSpec spec) async {
+    if (_running != null) {
+      return const ActionDenied(
+        'Aksi lain sedang berjalan di tab ini. Tunggu sampai selesai.',
+      );
+    }
+    _running = spec.title;
+    _notify();
+    try {
+      final result = await _run(c, spec);
+      // Tab yang sudah ditutup tidak menampilkan apa-apa lagi.
+      if (result is! ActionCancelled && c.mounted) {
+        await _ui.show(
+          c,
+          spec,
+          result,
+          cluster: _session.context.name,
+          production: _access.production,
+        );
+      }
+      return result;
+    } finally {
+      _running = null;
+      _notify();
+    }
+  }
+
+  Future<ActionResult> _run(BuildContext c, KubeActionSpec spec) async {
+    final MutationRequest request;
+    final String target;
+    try {
+      (request, target) = _prepare(spec);
+    } on KubeFailure catch (f) {
+      return ActionFailed(f);
+    }
+    if (_access.check(spec.action, target: target) case Denied(:final reason)) {
+      return ActionDenied(reason);
+    }
+    final client = _session.client;
+    if (client == null) return const ActionDenied(_notConnected);
+
+    // 1. RBAC. Galat bertanya dianggap boleh: servernya tetap menolak saat
+    //    dry-run, dengan pesan yang jelas.
+    try {
+      if (!await _can(client, spec, request)) {
+        return ActionDenied(_rbacReason(spec, request));
+      }
+    } catch (_) {}
+
+    // Catatan dibuka sebelum bertanya, supaya pengguna tidak mengetik nama
+    // untuk aksi yang toh tidak bisa dicatat.
+    final ActionLog log;
+    try {
+      log = await _log();
+    } catch (e) {
+      return ActionDenied(_logReason(e));
+    }
+
+    // 2. Izin sesuai tingkat.
+    Confirmation? answer;
+    final grant = await _access.request(
+      spec.action,
+      target: target,
+      typedName: spec.name,
+      confirm: (d) async => answer = await _confirm(c, d, spec),
+    );
+    if (grant == null) {
+      if (answer case TypedName(:final text) when text != spec.name) {
+        return const ActionDenied(
+          'Nama yang diketik tidak sama dengan nama objeknya, jadi tidak ada '
+          'yang dikirim.',
+        );
+      }
+      if (answer == null) {
+        return switch (_access.check(spec.action, target: target)) {
+          Denied(:final reason) => ActionDenied(reason),
+          _ => const ActionCancelled(),
+        };
+      }
+      return ActionDenied(switch (_access.check(spec.action, target: target)) {
+        Denied(:final reason) => reason,
+        _ => _changed,
+      });
+    }
+
+    // 3. Dry-run, tercatat.
+    final String dryId;
+    try {
+      dryId = await log.begin(_record(spec, dryRun: true));
+    } on ActionLogUnavailable catch (e) {
+      return ActionDenied(e.message);
+    }
+    final MutationResult dry;
+    try {
+      dry = await client.mutate(request, grant: grant, dryRun: true);
+    } on AccessDenied catch (e) {
+      final problem = await _finish(
+        log,
+        dryId,
+        ActionOutcome.cancelled,
+        'izin tidak berlaku lagi sebelum dry-run dikirim',
+        sent: false,
+      );
+      return problem == null ? ActionDenied(e.reason) : ActionDenied(problem);
+    } catch (e) {
+      final f = _failureOf(e);
+      final problem = await _finish(
+        log,
+        dryId,
+        ActionOutcome.failed,
+        failureCategory(f),
+        sent: false,
+      );
+      return ActionFailed(f, dryRun: true, logProblem: problem);
+    }
+    final dryProblem = await _finish(
+      log,
+      dryId,
+      ActionOutcome.succeeded,
+      null,
+      sent: false,
+    );
+    if (dryProblem != null) return ActionDenied(dryProblem);
+
+    // 4. Hasil dry-run dilihat pengguna, dengan keputusan saat ini.
+    final now = _access.check(spec.action, target: target);
+    if (now case Denied(:final reason)) return ActionDenied(reason);
+    if (!c.mounted) return const ActionCancelled();
+    final go = await _confirm(c, now, spec, dryRun: dry);
+    if (go == null) return const ActionCancelled();
+    try {
+      grant.recheck();
+    } on AccessDenied catch (e) {
+      return ActionDenied(e.reason);
+    }
+
+    // 5. Permintaan nyata, tercatat sebelum dikirim.
+    final String realId;
+    try {
+      realId = await log.begin(_record(spec, dryRun: false));
+    } on ActionLogUnavailable catch (e) {
+      return ActionDenied(e.message);
+    }
+    try {
+      final done = await client.mutate(request, grant: grant, dryRun: false);
+      final problem = await _finish(
+        log,
+        realId,
+        ActionOutcome.succeeded,
+        null,
+      );
+      return ActionDone(done, logProblem: problem);
+    } on AccessDenied catch (e) {
+      // Ditolak gerbang sebelum ada byte terkirim.
+      final problem = await _finish(
+        log,
+        realId,
+        ActionOutcome.cancelled,
+        'tidak dikirim: izin tidak berlaku lagi',
+        sent: false,
+      );
+      return ActionDenied(problem ?? e.reason);
+    } on MutationUncertain catch (u) {
+      final problem = await _finish(
+        log,
+        realId,
+        ActionOutcome.uncertain,
+        failureCategory(u.failure),
+      );
+      return _reread(client, spec, u.failure, problem);
+    } catch (e) {
+      final f = _failureOf(e);
+      final problem = await _finish(
+        log,
+        realId,
+        ActionOutcome.failed,
+        failureCategory(f),
+      );
+      return ActionFailed(f, logProblem: problem);
+    }
+  }
+
+  /// Permintaan [spec] dan targetnya; [KubeFailure] bila tidak bisa dibuat
+  /// atau bukan untuk objek [spec].
+  (MutationRequest, String) _prepare(KubeActionSpec spec) {
+    final MutationRequest r;
+    try {
+      r = spec.build();
+      if (r.verb != spec.verb ||
+          r.type != spec.type ||
+          r.namespace != spec.namespace ||
+          r.name != spec.name) {
+        throw ArgumentError('permintaannya untuk objek atau verb lain');
+      }
+      return (
+        r,
+        mutationTarget(
+          r.verb,
+          r.type,
+          namespace: r.namespace,
+          name: r.name,
+          subresource: r.subresource,
+        ),
+      );
+    } on ArgumentError catch (e) {
+      throw KubeFailure(
+        KubeFailureKind.other,
+        'Aksi "${spec.title}" tidak bisa disiapkan: ${e.message}.',
+        hint: 'Muat ulang objeknya, lalu coba lagi.',
+      );
+    }
+  }
+
+  /// Tab yang sudah ditutup (atau [c] yang sudah dilepas) = batal.
+  Future<Confirmation?> _confirm(
+    BuildContext c,
+    AccessDecision d,
+    KubeActionSpec spec, {
+    MutationResult? dryRun,
+  }) {
+    if (_disposed || !c.mounted) return Future.value();
+    return _ui.confirm(
+      c,
+      d,
+      spec,
+      cluster: _session.context.name,
+      production: _access.production,
+      dryRun: dryRun,
+    );
+  }
+
+  static String? _rbacSub(KubeActionSpec spec, MutationRequest r) =>
+      spec.rbacSubresource ?? r.subresource;
+
+  static String _rbacVerb(KubeActionSpec spec) => spec.rbacVerb ?? spec.verb;
+
+  /// Objek baru belum bernama saat diotorisasi: RBAC per nama tidak berlaku
+  /// untuk `create` ke koleksi.
+  static String? _rbacName(KubeActionSpec spec, MutationRequest r) =>
+      _rbacVerb(spec) == 'create' && _rbacSub(spec, r) == null
+      ? null
+      : spec.name;
+
+  static String _rbacKey(KubeActionSpec spec, MutationRequest r) => [
+    _rbacVerb(spec),
+    spec.type.group,
+    spec.type.plural,
+    _rbacSub(spec, r) ?? '',
+    spec.namespace ?? '',
+    _rbacName(spec, r) ?? '',
+  ].join('\u0000');
+
+  Future<bool> _can(KubeClient client, KubeActionSpec spec, MutationRequest r) =>
+      client.can(
+        _rbacVerb(spec),
+        spec.type,
+        subresource: _rbacSub(spec, r),
+        namespace: spec.namespace,
+        name: _rbacName(spec, r),
+      );
+
+  static String _rbacReason(KubeActionSpec spec, MutationRequest r) {
+    final sub = _rbacSub(spec, r);
+    final resource = '${spec.type.plural}${sub == null ? '' : '/$sub'}';
+    final group = spec.type.group.isEmpty
+        ? ''
+        : ' (grup ${spec.type.group})';
+    final scope = spec.namespace == null
+        ? 'di tingkat cluster'
+        : 'di namespace ${spec.namespace}';
+    return 'Butuh izin ${_rbacVerb(spec)} $resource$group $scope.';
+  }
+
+  static const _notConnected =
+      'Cluster belum tersambung. Tunggu sampai tersambung, lalu coba lagi.';
+
+  static const _changed =
+      'Tingkat perlindungan, mode hanya-baca, atau server tab ini berubah '
+      'selagi dialog terbuka, jadi tidak ada yang dikirim. Ulangi dari awal.';
+
+  static String _logReason(Object e) => e is ActionLogUnavailable
+      ? e.message
+      : 'Catatan aksi tidak bisa dibuka ($e), jadi aksinya tidak dijalankan.';
+
+  ActionRecord _record(KubeActionSpec spec, {required bool dryRun}) =>
+      ActionRecord(
+        time: DateTime.now(),
+        contextName: _session.context.name,
+        contextFile: _session.context.sourcePath,
+        server: _session.context.cluster.server.toString(),
+        namespace: spec.namespace,
+        kind: spec.type.kind,
+        name: spec.name,
+        verb: spec.verb,
+        dryRun: dryRun,
+        detail: spec.title,
+      );
+
+  /// Catat hasil; pesan galatnya bila gagal.
+  static Future<String?> _finish(
+    ActionLog log,
+    String id,
+    ActionOutcome o,
+    String? detail, {
+    bool sent = true,
+  }) async {
+    try {
+      await log.finish(id, o, detail: detail, sent: sent);
+      return null;
+    } on ActionLogUnavailable catch (e) {
+      return e.message;
+    }
+  }
+
+  static KubeFailure _failureOf(Object e) => switch (e) {
+    KubeFailure() => e,
+    _ => describeKubeError(e),
+  };
+
+  /// Baca ulang objeknya setelah hasil yang tidak pasti (GET, tanpa izin
+  /// pengubah).
+  Future<ActionUncertain> _reread(
+    KubeClient client,
+    KubeActionSpec spec,
+    KubeFailure failure,
+    String? logProblem,
+  ) async {
+    try {
+      final o = await client.getJson(
+        spec.type.path(namespace: spec.namespace, name: spec.name),
+      );
+      return ActionUncertain(failure, current: o, logProblem: logProblem);
+    } catch (e) {
+      final f = _failureOf(e);
+      return f.kind == KubeFailureKind.notFound
+          ? ActionUncertain(failure, gone: true, logProblem: logProblem)
+          : ActionUncertain(failure, rereadFailure: f, logProblem: logProblem);
+    }
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
