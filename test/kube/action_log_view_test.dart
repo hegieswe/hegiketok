@@ -204,6 +204,54 @@ void main() {
     expect(find.text('sedang berjalan'), findsOneWidget);
   });
 
+  testWidgets('berkas catatan tidak terbaca → pesan, bukan memuat terus', (
+    tester,
+  ) async {
+    late Directory dir;
+    late ActionLog log;
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('hegi-actionlog-ui-');
+      log = ActionLog('${dir.path}/kube-actions.jsonl');
+      await log.begin(r('', 'api-0'));
+      Process.runSync('/bin/chmod', ['000', log.path]);
+    });
+    addTearDown(() {
+      Process.runSync('/bin/chmod', ['-R', 'u+rwx', dir.path]);
+      deleteTemp(dir, quiet: true);
+    });
+
+    await pumpWorkspace(
+      tester,
+      height: 900,
+      overrides: [actionLogProvider.overrideWith((ref) async => log)],
+    );
+    await pressChord(tester, LogicalKeyboardKey.comma);
+    await tester.pumpAndSettle();
+    final entry = find.byKey(const Key('settings.actionLog'));
+    await tester.scrollUntilVisible(
+      entry,
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(Drawer),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.tap(entry);
+    for (var i = 0;
+        i < 100 && find.textContaining('tidak terbaca').evaluate().isEmpty;
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Catatan aksi tidak terbaca'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
   testWidgets('catatan tidak bisa dibuka → pesan, bukan layar rusak', (
     tester,
   ) async {

@@ -9,6 +9,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -223,9 +224,14 @@ class ActionLog {
       try {
         do {
           dirty = false;
-          final list = await _read();
-          if (closed) return;
-          out.add(list);
+          try {
+            final list = await _read();
+            if (closed) return;
+            out.add(list);
+          } on ActionLogUnavailable catch (e) {
+            if (closed) return;
+            out.addError(e);
+          }
         } while (dirty);
       } finally {
         reading = false;
@@ -283,6 +289,8 @@ class ActionLog {
       }
       if (!_ready) {
         await _restrict(path);
+        // `.1` lama yang longgar (mis. dari cadangan) ikut dikunci.
+        if (await File(_rotated).exists()) await _restrict(_rotated);
         // Ekor terpotong (app mati di tengah tulis) ditutup dulu, supaya
         // baris baru tidak ikut rusak.
         if (size > 0 && !await _endsWithNewline(file)) text = '\n$text';
@@ -323,16 +331,33 @@ class ActionLog {
     _ => '$e',
   };
 
+  /// Di atas ukuran ini, catatan diurai di isolate lain supaya tampilan
+  /// tidak tersendat (drain menulis ratusan baris selagi dialognya terbuka).
+  static const _isolateParseBytes = 256 * 1024;
+
   Future<List<ActionRecord>> _read() async {
+    final files = <Uint8List>[];
+    for (final p in [_rotated, path]) {
+      try {
+        files.add(await File(p).readAsBytes());
+      } on PathNotFoundException {
+        continue; // belum ada
+      } on FileSystemException catch (e) {
+        throw ActionLogUnavailable(
+          'Catatan aksi tidak terbaca: $p (${_reason(e)}). Periksa izin '
+          'berkas itu.',
+        );
+      }
+    }
+    final size = files.fold(0, (n, b) => n + b.length);
+    if (size < _isolateParseBytes) return _parse(files);
+    return Isolate.run(() => _parse(files));
+  }
+
+  static List<ActionRecord> _parse(List<Uint8List> files) {
     final begins = <String, ActionRecord>{};
     final order = <String>[];
-    for (final p in [_rotated, path]) {
-      final Uint8List bytes;
-      try {
-        bytes = await File(p).readAsBytes();
-      } on FileSystemException {
-        continue; // belum ada, atau tidak terbaca: tampilkan yang ada
-      }
+    for (final bytes in files) {
       final text = utf8.decode(bytes, allowMalformed: true);
       for (final raw in const LineSplitter().convert(text)) {
         final Object? m;

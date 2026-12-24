@@ -394,6 +394,46 @@ void main() {
     expect(events.last.last.outcome, ActionOutcome.started);
   });
 
+  test('berkas tidak terbaca (bukan belum ada) → watch memancarkan galat, '
+      'bukan daftar kosong', () async {
+    final log = ActionLog(path);
+    await log.begin(rec());
+    Process.runSync('/bin/chmod', ['000', path]);
+    await expectLater(
+      log.watch().first,
+      throwsA(
+        isA<ActionLogUnavailable>().having(
+          (e) => e.message,
+          'message',
+          contains('tidak terbaca'),
+        ),
+      ),
+    );
+  });
+
+  test('.1 lama yang longgar ikut dikunci 0600 saat tulis pertama', () async {
+    Directory(File(path).parent.path).createSync(recursive: true);
+    File('$path.1').writeAsStringSync('');
+    Process.runSync('/bin/chmod', ['644', '$path.1']);
+    await ActionLog(path).begin(rec());
+    expect(mode('$path.1'), 0x180);
+  });
+
+  test('catatan besar diurai di isolate lain, hasilnya sama', () async {
+    final log = ActionLog(path);
+    final first = await log.begin(rec(name: 'pertama', detail: 'x' * 400));
+    for (var i = 0; i < 800; i++) {
+      await log.begin(rec(name: 'p$i', detail: 'x' * 400));
+    }
+    await log.finish(first, ActionOutcome.succeeded);
+    expect(File(path).lengthSync(), greaterThan(256 * 1024));
+    final view = await log.watch().first;
+    expect(view, hasLength(801));
+    expect(view.first.name, 'p799');
+    expect(view.last.name, 'pertama');
+    expect(view.last.outcome, ActionOutcome.succeeded);
+  });
+
   test('berkas belum ada → watch memancarkan daftar kosong', () async {
     expect(await ActionLog(path).watch().first, isEmpty);
     expect(File(path).existsSync(), isFalse);

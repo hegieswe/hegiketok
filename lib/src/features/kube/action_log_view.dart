@@ -110,11 +110,22 @@ class _LiveList extends StatefulWidget {
 class _LiveListState extends State<_LiveList> {
   StreamSubscription<List<ActionRecord>>? _sub;
   List<ActionRecord>? _records;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    _sub = widget.log.watch().listen((v) => setState(() => _records = v));
+    _sub = widget.log.watch().listen(
+      (v) => setState(() {
+        _records = v;
+        _error = null;
+      }),
+      onError: (Object e) => setState(
+        () => _error = e is ActionLogUnavailable
+            ? e.message
+            : 'Catatan aksi tidak terbaca: $e',
+      ),
+    );
   }
 
   @override
@@ -125,6 +136,13 @@ class _LiveListState extends State<_LiveList> {
 
   @override
   Widget build(BuildContext context) {
+    if (_error case final error?) {
+      return _Message(
+        icon: Icons.error_outline_rounded,
+        color: AppTheme.danger,
+        text: error,
+      );
+    }
     final records = _records;
     if (records == null) {
       return const Center(child: CircularProgressIndicator());
