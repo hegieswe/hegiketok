@@ -537,6 +537,22 @@ KubeFailure _describeApi(KubeApiException e, KubeContext? context) {
         hint: 'Muat ulang, lalu ulangi perubahan.',
         status: code,
       );
+    case 422
+        when causes.isNotEmpty &&
+            causes.every(
+              (c) =>
+                  c.field == 'metadata.uid' && c.message.contains('immutable'),
+            ):
+      // Patch membawa uid objek yang dilihat, tetapi objek di server sudah
+      // objek lain bernama sama (dihapus lalu dibuat ulang).
+      return KubeFailure(
+        KubeFailureKind.conflict,
+        'Objek sudah diganti di server dengan objek baru bernama sama sejak '
+        'dilihat, jadi perubahan ini tidak diterapkan.',
+        hint: 'Muat ulang, lalu ulangi perubahan pada objek yang baru.',
+        status: code,
+        causes: causes,
+      );
     case 422:
     case 400:
       return KubeFailure(

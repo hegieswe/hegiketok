@@ -174,6 +174,7 @@ class _RollbackDialogState extends State<RollbackDialog> {
     final to = _chosen;
     if (to == null || rollbackRefusal(to) != null) return;
     final spec = rollbackSpec(_deployment, to, type: widget.type);
+    final sentRv = _meta('resourceVersion') ?? '';
     setState(() => _running = true);
     final ActionResult r;
     try {
@@ -186,11 +187,11 @@ class _RollbackDialogState extends State<RollbackDialog> {
       case ActionDone():
         Navigator.of(context).pop(true);
       case ActionFailed(:final failure) when staleObject(failure):
-        await _reload(
-          'Deployment $_name berubah di server sejak dialog dibuka, jadi '
-          'rollback belum dijalankan. Daftar revisi dan diff di bawah sudah '
-          'dimuat ulang; periksa, lalu rollback lagi.',
-        );
+        await _reload(_staleNote);
+      case ActionFailed(:final failure) when failure.status == 422:
+        // `test` resourceVersion yang gagal dijawab 422 berpesan umum:
+        // pastikan dengan membaca ulang apakah Deployment-nya berubah.
+        await _confirmStale(failure, sentRv);
       case ActionUncertain(:final current?):
         _use(
           current,
@@ -202,6 +203,31 @@ class _RollbackDialogState extends State<RollbackDialog> {
       default:
         break;
     }
+  }
+
+  String get _staleNote =>
+      'Deployment $_name berubah di server sejak dialog dibuka, jadi '
+      'rollback belum dijalankan. Daftar revisi dan diff di bawah sudah '
+      'dimuat ulang; periksa, lalu rollback lagi.';
+
+  /// Galat 422 tanpa keterangan: Deployment yang resourceVersion-nya sudah
+  /// lain dari yang dikirim berarti berubah (dimuat ulang); selain itu galat
+  /// biasa yang sudah ditampilkan, tanpa memuat ulang apa pun.
+  Future<void> _confirmStale(KubeFailure failure, String sentRv) async {
+    final client = widget.session.client;
+    if (client == null) return;
+    final Map<String, dynamic> latest;
+    try {
+      latest = await client.getJson(
+        widget.type.path(namespace: _namespace, name: _name),
+      );
+    } catch (_) {
+      // Penolakannya sudah tampil; tanpa versi terbaru tidak ada yang bisa
+      // dipastikan.
+      return;
+    }
+    if (!mounted || !rollbackStale(failure, sentRv, latest)) return;
+    _use(latest, _staleNote);
   }
 
   Future<void> _reload(String note) async {

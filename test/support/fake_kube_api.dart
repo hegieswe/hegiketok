@@ -1090,11 +1090,43 @@ class FakeKubeApi {
           : contentType == 'application/json-patch+json'
           ? _jsonPatch(view, body)
           : _mergePatch(view, body);
-    } on _PatchFailed catch (e) {
-      return _status(res, 422, 'Invalid', e.message);
+    } on _PatchFailed {
+      // Seperti API server sungguhan (k3s v1.31, dicek di lab 24 Des 2026):
+      // JSON patch yang gagal diterapkan (mis. `test` yang tidak cocok)
+      // dijawab 422 dengan pesan umum, tanpa rincian operasinya.
+      return _status(
+        res,
+        422,
+        'Invalid',
+        'the server rejected our request due to an error in our request',
+        details: const {},
+      );
     }
     if (next is! Map) {
       return _status(res, 400, 'BadRequest', 'body must be an object');
+    }
+    // uid tidak bisa diubah: patch yang membawa uid lain (objeknya sudah
+    // diganti objek baru bernama sama) ditolak 422 seperti API server.
+    final wantedUid = (next['metadata'] as Map?)?['uid'];
+    if (!scale && wantedUid != null && wantedUid != meta['uid']) {
+      final cause = {
+        'reason': 'FieldValueInvalid',
+        'message': 'Invalid value: "$wantedUid": field is immutable',
+        'field': 'metadata.uid',
+      };
+      return _status(
+        res,
+        422,
+        'Invalid',
+        '${p.type.kind}.${p.type.group} "${p.name}" is invalid: metadata.uid: '
+            'Invalid value: "$wantedUid": field is immutable',
+        details: {
+          'name': p.name,
+          'group': p.type.group,
+          'kind': p.type.kind,
+          'causes': [cause, cause],
+        },
+      );
     }
     // PUT tanpa resourceVersion = tanpa syarat; patch yang tidak menyentuhnya
     // mewarisi milik objek sekarang.

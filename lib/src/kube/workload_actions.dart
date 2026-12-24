@@ -3,20 +3,24 @@
 // Semuanya dijalankan lewat ActionRunner tab (RBAC → izin → catatan →
 // dry-run → permintaan nyata), tidak pernah langsung ke `KubeClient.mutate`.
 //
-// Prasyarat (spec 7.2 butir 4): setiap permintaan membawa resourceVersion
-// objek yang dilihat pengguna, jadi objek yang sudah berubah di server
-// ditolak (409, atau 422 dari `test` JSON patch yang dipetakan ke conflict)
-// dan tidak ada yang diterapkan.
+// Prasyarat (spec 7.2 butir 4): setiap permintaan membawa penanda objek
+// yang dilihat pengguna, jadi objek yang sudah berubah atau diganti di
+// server ditolak dan tidak ada yang diterapkan.
 //
 // - Restart: merge patch anotasi `kubectl.kubernetes.io/restartedAt` di
-//   template pod, seperti `kubectl rollout restart`.
+//   template pod, seperti `kubectl rollout restart`, dengan `metadata.uid`
+//   sebagai prasyarat (bukan resourceVersion: status rollout terus
+//   mengubahnya). Objek pengganti bernama sama punya uid lain; API server
+//   menolaknya dengan 422 "field is immutable", yang dipetakan ke conflict.
 // - Scale: merge patch ke subresource `scale`. resourceVersion-nya diambil
 //   dari objek yang dilihat, bukan dari GET `scale` yang baru: Scale adalah
 //   tampilan objek yang sama dengan resourceVersion yang sama, dan GET baru
 //   justru akan menerima perubahan yang belum dilihat pengguna.
 // - Rollback: JSON patch `test /metadata/resourceVersion` lalu
 //   `replace /spec/template` dengan template ReplicaSet revisi tujuan tanpa
-//   label `pod-template-hash`.
+//   label `pod-template-hash`. `test` yang gagal dijawab API server dengan
+//   422 berpesan umum (dicek di lab), jadi dialognya memastikan lewat GET
+//   apakah resourceVersion-nya memang sudah berubah ([rollbackStale]).
 import 'kube_client.dart';
 import 'kube_errors.dart';
 import 'kube_yaml.dart' show toYaml;
@@ -59,6 +63,15 @@ String _rv(Map<String, dynamic> o) {
   return rv;
 }
 
+/// uid objek; [ArgumentError] bila tidak ada.
+String _uid(Map<String, dynamic> o) {
+  final uid = _meta(o)['uid'];
+  if (uid is! String || uid.isEmpty) {
+    throw ArgumentError('objeknya tidak membawa uid');
+  }
+  return uid;
+}
+
 bool _is(KubeResourceType t, String group, String kind) =>
     t.group == group && t.kind == kind;
 
@@ -88,9 +101,17 @@ bool _same(Object? a, Object? b) {
   return a == b;
 }
 
-/// Server menolak karena objeknya sudah berubah sejak dilihat (409, atau
-/// `test` resourceVersion JSON patch yang gagal).
+/// Server menolak karena objeknya sudah berubah atau diganti sejak dilihat
+/// (409, uid lain, atau pesan `test` resourceVersion yang dikenali).
 bool staleObject(KubeFailure f) => f.kind == KubeFailureKind.conflict;
+
+/// Rollback ditolak [f] dengan objek yang dikirim ber-resourceVersion
+/// [sentRv]; [latest] Deployment yang dibaca ulang sesudahnya. true = karena
+/// Deployment sudah berubah: 422 (`test` gagal, pesannya umum) dengan
+/// resourceVersion yang kini lain.
+bool rollbackStale(KubeFailure f, String sentRv, Map<String, dynamic> latest) =>
+    staleObject(f) ||
+    (f.status == 422 && _str(_meta(latest)['resourceVersion']) != sentRv);
 
 String _two(int n) => n.toString().padLeft(2, '0');
 
@@ -140,8 +161,9 @@ String? restartRefusal(KubeResourceType t, Map<String, dynamic> obj) {
 }
 
 /// Restart rollout [obj] (Deployment, StatefulSet, DaemonSet): anotasi
-/// [kRestartedAt] di template pod diisi [now] (UTC), dengan resourceVersion
-/// objek sebagai prasyarat.
+/// [kRestartedAt] di template pod diisi [now] (UTC), dengan uid objek
+/// sebagai prasyarat: objek pengganti bernama sama ditolak, perubahan lain
+/// (mis. status) tidak.
 KubeActionSpec restartSpec(
   KubeResourceType t,
   Map<String, dynamic> obj,
@@ -175,8 +197,8 @@ KubeActionSpec restartSpec(
       if (strategy == 'OnDelete')
         'updateStrategy OnDelete: pod baru hanya dibuat setelah pod lama '
             'dihapus.',
-      'Bila $what sudah berubah di server sejak dilihat, server menolaknya '
-          'dan tidak ada yang diubah.',
+      'Bila $what sudah diganti objek baru bernama sama sejak dilihat, '
+          'server menolaknya dan tidak ada yang diubah.',
     ],
     logNote: '$kRestartedAt=$at',
     build: () {
@@ -186,7 +208,7 @@ KubeActionSpec restartSpec(
         namespace: ns,
         name: name,
         body: {
-          'metadata': {'resourceVersion': _rv(obj)},
+          'metadata': {'uid': _uid(obj)},
           'spec': {
             'template': {
               'metadata': {

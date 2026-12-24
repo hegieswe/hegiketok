@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 
@@ -398,6 +399,68 @@ void main() {
         KubeApiException(
           422,
           status: _status(422, 'Invalid', 'testing value /spec/replicas failed'),
+        ),
+      );
+      expect(other.kind, KubeFailureKind.other);
+    });
+
+    // Jawaban persis API server lab (k3s v1.31.5), dicek 24 Des 2026.
+    test('lab: JSON patch `test` yang gagal → 422 pesan umum; tetap other '
+        '(pemanggil yang memastikan lewat GET)', () {
+      final f = describeKubeError(
+        KubeApiException(
+          422,
+          status: jsonDecode(
+            '{"kind":"Status","apiVersion":"v1","metadata":{},"status":'
+            '"Failure","message":"the server rejected our request due to an '
+            'error in our request","reason":"Invalid","details":{},'
+            '"code":422}',
+          ) as Map<String, dynamic>,
+        ),
+      );
+      expect(f.kind, KubeFailureKind.other);
+      expect(f.status, 422);
+    });
+
+    test('lab: patch dengan metadata.uid lain → 422 field is immutable → '
+        'conflict (objek sudah diganti)', () {
+      final f = describeKubeError(
+        KubeApiException(
+          422,
+          status: jsonDecode(
+            '{"kind":"Status","apiVersion":"v1","metadata":{},"status":'
+            '"Failure","message":"Deployment.apps \\"uji\\" is invalid: '
+            'metadata.uid: Invalid value: \\"00000000-0000-0000-0000-'
+            '000000000000\\": field is immutable","reason":"Invalid",'
+            '"details":{"name":"uji","group":"apps","kind":"Deployment",'
+            '"causes":[{"reason":"FieldValueInvalid","message":"Invalid '
+            'value: \\"00000000-0000-0000-0000-000000000000\\": field is '
+            'immutable","field":"metadata.uid"}]},"code":422}',
+          ) as Map<String, dynamic>,
+        ),
+      );
+      expect(f.kind, KubeFailureKind.conflict);
+      expect(f.status, 422);
+      expect(f.message, contains('diganti'));
+      // Field lain yang tidak bisa diubah tetap galat validasi biasa.
+      final other = describeKubeError(
+        KubeApiException(
+          422,
+          status: _status(
+            422,
+            'Invalid',
+            'Deployment.apps "uji" is invalid: spec.selector: Invalid value: '
+                'x: field is immutable',
+            details: {
+              'causes': [
+                {
+                  'reason': 'FieldValueInvalid',
+                  'message': 'field is immutable',
+                  'field': 'spec.selector',
+                },
+              ],
+            },
+          ),
         ),
       );
       expect(other.kind, KubeFailureKind.other);

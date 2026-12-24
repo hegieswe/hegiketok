@@ -175,7 +175,7 @@ void main() {
     final now = DateTime.utc(2026, 12, 24, 15, 4, 5, 123);
 
     test('Deployment, StatefulSet, DaemonSet: merge patch anotasi '
-        'restartedAt (RFC3339 UTC) dan resourceVersion', () {
+        'restartedAt (RFC3339 UTC) dan uid (bukan resourceVersion)', () {
       for (final t in [_deployments, _statefulSets, _daemonSets]) {
         expect(restartRefusal(t, _workload()), isNull, reason: t.kind);
         final s = restartSpec(t, _workload(), now);
@@ -190,7 +190,7 @@ void main() {
         expect(r.namespace, 'shop');
         expect(r.name, 'api');
         expect(_body(s), {
-          'metadata': {'resourceVersion': '41'},
+          'metadata': {'uid': 'dep-uid'},
           'spec': {
             'template': {
               'metadata': {
@@ -239,10 +239,14 @@ void main() {
           .build(), throwsArgumentError);
     });
 
-    test('tanpa resourceVersion: permintaan tidak bisa dibuat', () {
-      final o = _workload()..['metadata'].remove('resourceVersion');
+    test('tanpa uid: permintaan tidak bisa dibuat; tanpa resourceVersion '
+        'tetap bisa (status rollout terus mengubahnya)', () {
+      final o = _workload()..['metadata'].remove('uid');
       expect(() => restartSpec(_deployments, o, now).build(),
           throwsArgumentError);
+      final noRv = _workload()..['metadata'].remove('resourceVersion');
+      expect(_body(restartSpec(_deployments, noRv, now))['metadata'],
+          {'uid': 'dep-uid'});
     });
 
     test('strategi Recreate dan OnDelete disebut di akibatnya', () {
@@ -513,6 +517,23 @@ void main() {
         staleObject(KubeFailure(KubeFailureKind.other, 'x', status: 422)),
         isFalse,
       );
+    });
+
+    test('rollback: 422 berpesan umum dipastikan lewat resourceVersion '
+        'terbaru', () {
+      final generic = KubeFailure(
+        KubeFailureKind.other,
+        'Server menolak permintaan: the server rejected our request due to '
+        'an error in our request',
+        status: 422,
+      );
+      expect(rollbackStale(generic, '41', _workload(rv: '42')), isTrue);
+      expect(rollbackStale(generic, '41', _workload(rv: '41')), isFalse);
+      final invalid = KubeFailure(KubeFailureKind.other, 'x', status: 400);
+      expect(rollbackStale(invalid, '41', _workload(rv: '42')), isFalse);
+      final conflict =
+          KubeFailure(KubeFailureKind.conflict, 'x', status: 409);
+      expect(rollbackStale(conflict, '41', _workload(rv: '41')), isTrue);
     });
   });
 }

@@ -341,10 +341,10 @@ void main() {
     });
 
     testWidgets('Restart: dry-run lalu nyata, anotasi restartedAt + '
-        'resourceVersion, tercatat', (tester) async {
+        'uid, tercatat', (tester) async {
       await start(tester);
       final o = api.object(_deployments, 'shop', 'api')!;
-      final rv = o['metadata']['resourceVersion'];
+      final uid = o['metadata']['uid'];
       await pumpDetail(tester, _deployments, o);
       await tester.tap(find.byKey(const Key('kube.workload.restart')));
       await confirmBothSteps(tester);
@@ -356,7 +356,7 @@ void main() {
       expect(dry(), hasLength(1));
       expect(real(), hasLength(1));
       final body = jsonDecode(real().single.body) as Map<String, dynamic>;
-      expect(body['metadata'], {'resourceVersion': rv});
+      expect(body['metadata'], {'uid': uid});
       final at = body['spec']['template']['metadata']['annotations'][kRestartedAt]
           as String;
       expect(at, matches(RegExp(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')));
@@ -376,20 +376,49 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Restart dengan objek yang sudah berubah di server → 409, '
-        'tidak ada yang diubah', (tester) async {
+    testWidgets('Restart: objek yang hanya berubah resourceVersion-nya '
+        '(mis. status rollout) tetap di-restart', (tester) async {
       await start(tester);
       final seen = api.object(_deployments, 'shop', 'api')!;
       final changed = api.object(_deployments, 'shop', 'api')!
-        ..['metadata']['labels']['rilis'] = 'kanari';
+        ..['status']['readyReplicas'] = 1;
       api.emit(_deployments, changed);
+      await pumpDetail(tester, _deployments, seen);
+      await tester.tap(find.byKey(const Key('kube.workload.restart')));
+      await confirmBothSteps(tester);
+      await pumpUntil(tester, () => !runner.busy, reason: 'aksi selesai');
+      expect(real(), hasLength(1));
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template']
+            ['metadata']['annotations'],
+        contains(kRestartedAt),
+      );
+      await stop(tester);
+    });
+
+    testWidgets('Restart: objek sudah diganti (uid lain, nama sama) → '
+        'ditolak sebagai objek diganti, tidak ada yang diubah',
+        (tester) async {
+      await start(tester);
+      final seen = api.object(_deployments, 'shop', 'api')!;
+      api.emit(_deployments, seen, event: 'DELETED');
+      api.emit(
+        _deployments,
+        _deployment()..['metadata']['uid'] = 'dep-uid-baru',
+      );
       await pumpDetail(tester, _deployments, seen);
       await tester.tap(find.byKey(const Key('kube.workload.restart')));
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
       await waitFor(tester, const Key('kube.action.result'), 'ditolak');
-      expect(find.textContaining('sudah berubah'), findsWidgets);
+      expect(find.textContaining('sudah diganti'), findsWidgets);
+      expect(dry().single.body, contains('"uid":"dep-uid"'));
       expect(real(), isEmpty);
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template']
+            ['metadata'],
+        isNot(contains('annotations')),
+      );
       await tester.tap(find.byKey(const Key('kube.action.resultClose')));
       await tester.pumpAndSettle();
       await stop(tester);
@@ -722,8 +751,9 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Deployment berubah sejak dialog dibuka → ditolak sebagai '
-        'objek berubah, daftar revisi dimuat ulang', (tester) async {
+    testWidgets('Deployment berubah sejak dialog dibuka → 422 pesan umum '
+        '(seperti API server), dipastikan lewat GET resourceVersion, daftar '
+        'revisi dimuat ulang', (tester) async {
       await start(tester);
       await open(tester);
       // Rollout lain selagi dialog terbuka: revisi 4 jadi aktif.
@@ -738,7 +768,7 @@ void main() {
       await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
       await waitFor(tester, const Key('kube.action.result'), 'ditolak');
-      expect(find.textContaining('sudah berubah'), findsWidgets);
+      expect(dry().single.uri.path, endsWith('/deployments/api'));
       expect(real(), isEmpty);
       await tester.tap(find.byKey(const Key('kube.action.resultClose')));
       await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
@@ -785,6 +815,39 @@ void main() {
       await waitFor(tester, const Key('kube.action.result'), 'ditolak');
       await tester.tap(find.byKey(const Key('kube.action.resultClose')));
       await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('422 pesan umum tetapi Deployment tidak berubah → galat '
+        'biasa: tanpa pita konflik, daftar tidak dimuat ulang', (tester) async {
+      await start(tester);
+      await open(tester);
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      final lists = api.requestCount('/apis/apps/v1/namespaces/shop/replicasets');
+      api.rejectNextMutation(
+        422,
+        'Invalid',
+        'the server rejected our request due to an error in our request',
+        details: const {},
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.result'), 'ditolak');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await pumpReal(tester, 20);
+      expect(find.byKey(const Key('kube.rollback.conflict')), findsNothing);
+      expect(find.byKey(const Key('kube.rollback.dialog')), findsOneWidget);
+      expect(
+        api.requestCount('/apis/apps/v1/namespaces/shop/replicasets'),
+        lists,
+      );
+      // Pilihan tetap; bisa dicoba lagi.
+      expect(find.byKey(const Key('kube.rollback.diff')), findsOneWidget);
+      expect(real(), isEmpty);
       await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
       await tester.pumpAndSettle();
       await stop(tester);
