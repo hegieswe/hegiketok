@@ -415,6 +415,74 @@ void main() {
   });
 
   group('bentuk permintaan', () {
+    test('body dibekukan saat dibuat: mengubah map sesudahnya tidak mengubah '
+        'yang dikirim', () async {
+      final c = client();
+      final job = <String, dynamic>{
+        'apiVersion': 'batch/v1',
+        'kind': 'Job',
+        'metadata': <String, dynamic>{'name': 'backup-manual-1'},
+        'spec': <String, dynamic>{},
+      };
+      final r = MutationRequest.create(
+        _jobs,
+        namespace: 'shop',
+        name: 'backup-manual-1',
+        body: job,
+      );
+      (job['metadata'] as Map)['name'] = 'lain';
+      (r.body! as Map)['metadata']['name'] = 'lain';
+      final g = await grant(r);
+      await c.mutate(r, grant: g, dryRun: true);
+      await c.mutate(r, grant: g, dryRun: false);
+      expect(api.object(_jobs, 'shop', 'lain'), isNull);
+      expect(api.object(_jobs, 'shop', 'backup-manual-1'), isNotNull);
+      for (final m in api.mutations) {
+        expect((m.json! as Map)['metadata']['name'], 'backup-manual-1');
+      }
+
+      // Prasyarat hapus tidak bisa dibuang lewat body.
+      final del = MutationRequest.delete(
+        _pods,
+        namespace: 'shop',
+        name: 'api-0',
+        uid: 'uid-lama',
+      );
+      (del.body! as Map).remove('preconditions');
+      final g2 = await grant(del, action: KubeAction.destructive);
+      await expectLater(
+        c.mutate(del, grant: g2, dryRun: true),
+        throwsA(
+          isA<KubeFailure>().having(
+            (f) => f.kind,
+            'kind',
+            KubeFailureKind.conflict,
+          ),
+        ),
+      );
+      expect((api.mutations.last.json! as Map)['preconditions'], {
+        'uid': 'uid-lama',
+      });
+      expect(api.object(_pods, 'shop', 'api-0'), isNotNull);
+
+      // resourceVersion update tidak bisa dibuang dari map asalnya.
+      final o = api.object(_deployments, 'shop', 'api')!;
+      final rv = o['metadata']['resourceVersion'];
+      final up = MutationRequest.update(
+        _deployments,
+        namespace: 'shop',
+        name: 'api',
+        body: o,
+      );
+      (o['metadata'] as Map).remove('resourceVersion');
+      final g3 = await grant(up);
+      await c.mutate(up, grant: g3, dryRun: true);
+      expect(
+        (api.mutations.last.json! as Map)['metadata']['resourceVersion'],
+        rv,
+      );
+    });
+
     test('Content-Type mengikuti PatchKind', () async {
       final c = client();
       final cases = {
@@ -695,6 +763,75 @@ void main() {
   });
 
   group('pengulangan dan hasil tidak pasti', () {
+    test('5xx yang tidak memastikan (500, 502, 504, 503 tanpa Retry-After) '
+        'pada permintaan nyata → MutationUncertain', () async {
+      final c = client();
+      final r = labelPod('api-0');
+      final cases =
+          <(int, String, Map<String, String>, Map<String, dynamic>?, bool)>[
+            (504, 'Timeout', const {}, null, true),
+            (500, 'InternalError', const {}, null, true),
+            (502, 'BadGateway', const {}, null, true),
+            (503, 'ServiceUnavailable', const {}, null, true),
+            (
+              503,
+              'ServiceUnavailable',
+              const {'Retry-After': '2'},
+              null,
+              false,
+            ),
+            (
+              503,
+              'ServiceUnavailable',
+              const {},
+              {'retryAfterSeconds': 2},
+              false,
+            ),
+            (422, 'Invalid', const {}, null, false),
+            (409, 'Conflict', const {}, null, false),
+          ];
+      for (final (code, reason, headers, details, uncertain) in cases) {
+        final g = await grant(r);
+        await c.mutate(r, grant: g, dryRun: true);
+        api.rejectNextMutation(
+          code,
+          reason,
+          'the server may still be processing the request',
+          headers: headers,
+          details: details,
+        );
+        final before = api.mutations.length;
+        Object? error;
+        try {
+          await c.mutate(r, grant: g, dryRun: false);
+        } catch (e) {
+          error = e;
+        }
+        expect(
+          error,
+          uncertain ? isA<MutationUncertain>() : isA<KubeFailure>(),
+          reason: '$code $headers $details',
+        );
+        if (error is MutationUncertain) {
+          expect(error.failure.full, contains('tidak bisa dipastikan'));
+          expect(error.failure.status, code);
+        }
+        // Tidak pernah diulang.
+        expect(api.mutations.length, before + 1);
+      }
+    });
+
+    test('504 pada dry-run tetap KubeFailure biasa', () async {
+      final c = client();
+      final r = labelPod('api-0');
+      final g = await grant(r);
+      api.rejectNextMutation(504, 'Timeout', 'still processing');
+      await expectLater(
+        c.mutate(r, grant: g, dryRun: true),
+        throwsA(isA<KubeFailure>()),
+      );
+    });
+
     test('401 sebelum body dibaca → login ulang, kirim sekali lagi', () async {
       var runs = 0;
       final creds = KubeCredentialProvider(

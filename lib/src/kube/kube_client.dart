@@ -318,11 +318,15 @@ class MutationRequest {
     required this.namespace,
     required this.name,
     required this.subresource,
-    required this.body,
+    required Object? body,
     required this.verb,
     this.patch,
     Map<String, String> query = const {},
-  }) : query = Map.unmodifiable(query);
+  }) : query = Map.unmodifiable(query),
+       // Dibekukan saat dibuat, di panggilan yang sama dengan pemeriksaan
+       // konstruktornya: mengubah map asal sesudahnya tidak mengubah yang
+       // dikirim.
+       bodyText = body == null ? null : jsonEncode(body);
 
   /// PATCH [body] ke objek (atau [subresource]-nya, mis. `scale`). Body
   /// [PatchKind.json] berupa daftar operasi, selain itu objek.
@@ -487,8 +491,13 @@ class MutationRequest {
   final String name;
   final String? subresource;
 
-  /// Di-encode JSON apa adanya; null = tanpa body.
-  final Object? body;
+  /// Body persis seperti yang akan dikirim (JSON), dibekukan saat
+  /// permintaan dibuat; null = tanpa body.
+  final String? bodyText;
+
+  /// Salinan baru [bodyText] yang sudah di-decode: mengubahnya tidak
+  /// mengubah permintaan.
+  Object? get body => bodyText == null ? null : jsonDecode(bodyText!);
 
   /// Hanya untuk PATCH.
   final PatchKind? patch;
@@ -994,7 +1003,7 @@ class KubeClient {
     }
     final path = r._path;
     final contentType = r.patch?.contentType ?? 'application/json';
-    final text = r.body == null ? null : jsonEncode(r.body);
+    final text = r.bodyText;
     final sorted = r.query.keys.toList()..sort();
     final fingerprint = jsonEncode([
       r.method,
@@ -1059,9 +1068,8 @@ class KubeClient {
       final f = _fail(e);
       // Status diterima, atau gagal sebelum terkirim (login): pasti. Dry-run
       // tidak mengubah apa-apa, jadi tidak pernah "tidak pasti".
-      if (dryRun || !sent || e is KubeApiException || e is KubeAuthException) {
-        throw f;
-      }
+      if (dryRun || !sent || e is KubeAuthException) throw f;
+      if (e is KubeApiException && !_mayBeApplied(e)) throw f;
       throw MutationUncertain(
         KubeFailure(
           f.kind,
@@ -1070,9 +1078,26 @@ class KubeClient {
           hint:
               'Perubahan tidak dikirim ulang. Muat ulang objeknya untuk '
               'melihat keadaannya sekarang sebelum mencoba lagi.',
+          status: f.status,
         ),
       );
     }
+  }
+
+  /// Jawaban yang tidak memastikan apa-apa: API server menjawab 504
+  /// `Timeout` ("may still be processing") atau 500 (mis. `etcdserver:
+  /// request timed out`) saat tulisannya mungkin sudah tersimpan, dan proxy
+  /// atau load balancer menjawab 502/504 setelah meneruskan body. 503 dengan
+  /// `Retry-After` adalah penolakan sebelum diproses.
+  static bool _mayBeApplied(KubeApiException e) => switch (e.statusCode) {
+    500 || 502 || 504 => true,
+    503 => e.retryAfter == null && !_retryHinted(e),
+    _ => false,
+  };
+
+  static bool _retryHinted(KubeApiException e) {
+    final d = e.status?['details'];
+    return d is Map && d['retryAfterSeconds'] != null;
   }
 
   static const _wrongAction = AccessDenied(
