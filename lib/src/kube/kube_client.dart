@@ -329,12 +329,28 @@ class MutationRequest {
        bodyText = body == null ? null : jsonEncode(body),
        // API server mengabaikan `?dryRun=All` pada DELETE yang membawa body
        // `DeleteOptions` dan benar-benar menghapus (dicek di lab k3s
-       // v1.31): dry-run-nya ditulis juga di body, seperti kubectl.
-       _dryRunBodyText = method == 'DELETE' && body is Map
-           ? jsonEncode({...body, 'dryRun': const ['All']})
-           : body == null
-           ? null
-           : jsonEncode(body);
+       // v1.31): dry-run-nya ditulis juga di body, seperti kubectl. Eviction
+       // juga, di `deleteOptions`-nya (seperti `kubectl drain`), walau di lab
+       // k3s v1.31.5 query saja sudah cukup untuk eviction.
+       _dryRunBodyText = _dryRunBody(method, subresource, body);
+
+  static String? _dryRunBody(String method, String? sub, Object? body) {
+    if (body == null) return null;
+    if (method == 'DELETE' && body is Map) {
+      return jsonEncode({...body, 'dryRun': const ['All']});
+    }
+    if (method == 'POST' && sub == 'eviction' && body is Map) {
+      final options = body['deleteOptions'];
+      return jsonEncode({
+        ...body,
+        'deleteOptions': {
+          if (options is Map) ...options,
+          'dryRun': const ['All'],
+        },
+      });
+    }
+    return jsonEncode(body);
+  }
 
   /// PATCH [body] ke objek (atau [subresource]-nya, mis. `scale`). Body
   /// [PatchKind.json] berupa daftar operasi, selain itu objek.
@@ -503,8 +519,8 @@ class MutationRequest {
   /// permintaan dibuat; null = tanpa body.
   final String? bodyText;
 
-  /// Body untuk dry-run: [bodyText], kecuali DELETE yang membawa
-  /// `dryRun: ["All"]` di `DeleteOptions`-nya.
+  /// Body untuk dry-run: [bodyText], kecuali DELETE dan eviction yang
+  /// membawa `dryRun: ["All"]` di `DeleteOptions`-nya.
   final String? _dryRunBodyText;
 
   /// Salinan baru [bodyText] yang sudah di-decode: mengubahnya tidak

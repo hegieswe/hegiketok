@@ -766,6 +766,41 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('dry-run eviction: dryRun juga di deleteOptions (seperti kubectl '
+        'drain), pod tetap ada; body nyata tanpa dryRun', () async {
+      final c = client();
+      final uid = api.object(_pods, 'shop', 'api-0')!['metadata']['uid'];
+      final r = MutationRequest.evict(
+        namespace: 'shop',
+        name: 'api-0',
+        uid: uid as String,
+      );
+      final g = await grant(r, action: KubeAction.destructive);
+      await c.mutate(r, grant: g, dryRun: true);
+      final dry = api.mutations.last;
+      expect(dry.uri.queryParameters['dryRun'], 'All');
+      expect(dry.json, {
+        'apiVersion': 'policy/v1',
+        'kind': 'Eviction',
+        'metadata': {'name': 'api-0', 'namespace': 'shop'},
+        'deleteOptions': {
+          'preconditions': {'uid': uid},
+          'dryRun': ['All'],
+        },
+      });
+      expect(api.object(_pods, 'shop', 'api-0'), isNotNull,
+          reason: 'dry-run tidak boleh mengevakuasi pod');
+      // Body nyata tetap seperti dibuat, dan sidik dry-run-nya cocok.
+      expect(jsonDecode(r.bodyText!)['deleteOptions'], {
+        'preconditions': {'uid': uid},
+      });
+      await c.mutate(r, grant: g, dryRun: false);
+      expect((api.mutations.last.json as Map)['deleteOptions'], {
+        'preconditions': {'uid': uid},
+      });
+      expect(api.object(_pods, 'shop', 'api-0'), isNull);
+    });
   });
 
   group('pengulangan dan hasil tidak pasti', () {

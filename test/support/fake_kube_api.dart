@@ -70,9 +70,21 @@ class FakeMutation {
   /// Seperti API server (dicek di lab k3s v1.31): DELETE yang membawa body
   /// `DeleteOptions` mengambil `dryRun` dari body saja, `?dryRun=All` di
   /// query diabaikan dan objeknya benar-benar dihapus.
+  ///
+  /// Eviction lebih ketat dari lab (di sana query saja sudah cukup): hanya
+  /// dry-run bila query DAN `deleteOptions.dryRun` sama-sama ada, jadi tes
+  /// gagal bila salah satunya hilang.
   bool get dryRun => method == 'DELETE' && body.isNotEmpty
       ? _bodyDryRun(json)
+      : _isEviction(method, uri)
+      ? uri.queryParameters['dryRun'] == 'All' && _evictionBodyDryRun(json)
       : uri.queryParameters['dryRun'] == 'All';
+
+  static bool _isEviction(String method, Uri uri) =>
+      method == 'POST' && uri.path.endsWith('/eviction');
+
+  static bool _evictionBodyDryRun(Object? body) =>
+      body is Map && _bodyDryRun(body['deleteOptions']);
 
   static bool _bodyDryRun(Object? options) =>
       options is Map &&
@@ -915,6 +927,9 @@ class FakeKubeApi {
   /// menerima permintaan. Tidak diterapkan. Sekali pakai.
   bool dropNextMutationAfterBody = false;
 
+  /// Seperti [dropNextMutationAfterBody], untuk tiap permintaan yang cocok.
+  bool Function(FakeMutation m)? dropMutationWhen;
+
   ({
     int code,
     String reason,
@@ -939,6 +954,13 @@ class FakeKubeApi {
     details: details,
     headers: headers,
   );
+
+  /// Jawaban khusus untuk permintaan pengubah tertentu (mis. 429 karena
+  /// PodDisruptionBudget untuk eviction satu pod), diperiksa sesudah
+  /// [rejectNextMutation]; null = diproses biasa.
+  ({int code, String reason, String message, Map<String, dynamic>? details})?
+  Function(FakeMutation m)?
+  replyTo;
 
   /// Objek di store (salinan), atau null.
   Map<String, dynamic>? object(
@@ -981,7 +1003,8 @@ class FakeKubeApi {
     final contentType = req.headers.value(HttpHeaders.contentTypeHeader);
     mutations.add(FakeMutation(req.method, uri, contentType, raw));
     final res = req.response;
-    if (dropNextMutationAfterBody) {
+    if (dropNextMutationAfterBody ||
+        (dropMutationWhen?.call(mutations.last) ?? false)) {
       dropNextMutationAfterBody = false;
       final s = await res.detachSocket(writeHeaders: false);
       s.destroy();
@@ -1002,6 +1025,9 @@ class FakeKubeApi {
         details: reject.details,
       );
     }
+    if (replyTo?.call(mutations.last) case final r?) {
+      return _status(res, r.code, r.reason, r.message, details: r.details);
+    }
     final p = _parseSub(uri.path);
     if (p == null) return _notFoundResource(res);
     final queryDry = uri.queryParameters['dryRun'] == 'All';
@@ -1018,6 +1044,8 @@ class FakeKubeApi {
     // [FakeMutation.dryRun]).
     final dry = req.method == 'DELETE' && raw.isNotEmpty
         ? FakeMutation._bodyDryRun(body)
+        : FakeMutation._isEviction(req.method, uri)
+        ? queryDry && FakeMutation._evictionBodyDryRun(body)
         : queryDry;
     if (req.method == 'PATCH' && !_patchTypes.contains(contentType)) {
       return _status(
