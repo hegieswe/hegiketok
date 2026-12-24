@@ -532,6 +532,24 @@ void main() {
         hasLength(2),
       );
     });
+    test('LIST ulang mulai: pendengar diberi tahu selagi loading (T11)',
+        () async {
+      api.addObjects(FakeKubeApi.pods, [_pod('default', 'a')]);
+      final s = store();
+      await s.start();
+      await until(() => api.activeWatches == 1);
+      s.pause();
+      await until(() => api.activeWatches == 0);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final seen = <bool>[];
+      s.addListener(() => seen.add(s.loading));
+      api.dripLists = (20, const Duration(milliseconds: 40));
+      s.resume();
+      await until(() => seen.contains(true), reason: 'notifikasi loading');
+      api.dripLists = null;
+      await until(() => s.complete, reason: 'LIST selesai');
+    });
+
     test('live/staleSince mengikuti kesehatan watch', () async {
       final s = store(backoffDelay: const Duration(milliseconds: 200));
       expect(s.live, isFalse);

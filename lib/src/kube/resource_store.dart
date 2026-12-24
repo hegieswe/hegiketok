@@ -309,6 +309,8 @@ class ResourceStore extends ChangeNotifier {
       ..loading = true
       ..complete = false;
     _updateLive();
+    // "Memuat…" tampil sejak LIST mulai, bukan saat halaman pertama tiba.
+    _changed();
     f.ticket = client.listGate.enter(() => _startList(f, gen, done));
     return done.future;
   }
