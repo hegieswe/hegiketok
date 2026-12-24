@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
+import '../../kube/cronjob_actions.dart';
 import '../../kube/delete_action.dart';
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
@@ -70,6 +71,7 @@ class ResourceDetail extends StatefulWidget {
     this.runner,
     this.onRefreshed,
     this.dock,
+    this.onOpenLogs,
   });
 
   final ClusterSession session;
@@ -111,6 +113,11 @@ class ResourceDetail extends StatefulWidget {
   /// konflik (null = sudah tidak ada), agar panel tidak menunggu watch.
   final ValueChanged<Map<String, dynamic>?>? onRefreshed;
 
+  /// Buka log objek lain di dock, mis. Job yang baru dibuat dari CronJob
+  /// ini; null = pemberitahuannya tanpa tombol "Buka log".
+  final void Function(KubeResourceType type, Map<String, dynamic> object)?
+  onOpenLogs;
+
   @override
   State<ResourceDetail> createState() => _ResourceDetailState();
 }
@@ -147,6 +154,7 @@ class _ResourceDetailState extends State<ResourceDetail> {
     final actions = [
       ...widget.actions,
       ..._workloadActions(),
+      ..._cronJobActions(),
       if (widget.runner case final runner?
           when type.group.isEmpty && type.plural == 'nodes')
         ...nodeActions(
@@ -373,6 +381,107 @@ class _ResourceDetailState extends State<ResourceDetail> {
       );
     }
     return out;
+  }
+
+  /// Suspend/lanjutkan dan "Jalankan sekarang" untuk CronJob, lewat
+  /// [runner]. Yang tidak bisa tetap terlihat, nonaktif dengan alasan.
+  List<Widget> _cronJobActions() {
+    final runner = widget.runner;
+    final type = widget.type;
+    if (runner == null || type.group != 'batch' || type.kind != 'CronJob') {
+      return const [];
+    }
+    final object = widget.object;
+    const gone =
+        'Objek ini sudah dihapus dari cluster, jadi tidak bisa diubah.';
+    final suspended = isSuspended(object);
+    final now = DateTime.now();
+    final next = describeNextRun(nextRunOf(object, now), now);
+
+    Widget button({
+      required Key key,
+      required IconData icon,
+      required String label,
+      required String tooltip,
+      required KubeActionSpec probe,
+      required VoidCallback onPressed,
+    }) => widget.deleted
+        ? KubeActionButton(
+            key: key,
+            icon: icon,
+            label: label,
+            tooltip: tooltip,
+            deniedReason: gone,
+            onTap: () {},
+          )
+        : KubeRunnerButton(
+            key: key,
+            runner: runner,
+            spec: probe,
+            icon: icon,
+            label: label,
+            tooltip: tooltip,
+            onPressed: onPressed,
+          );
+
+    return [
+      button(
+        key: const Key('kube.cronjob.suspend'),
+        icon: suspended ? Icons.play_arrow_rounded : Icons.pause_rounded,
+        label: suspended ? 'Lanjutkan' : 'Suspend',
+        tooltip: suspended
+            ? 'Di-suspend. Lanjutkan pembuatan Job terjadwal.\n$next'
+            : 'Hentikan sementara pembuatan Job terjadwal.\n$next',
+        probe: suspendSpec(object, suspend: !suspended, type: type, now: now),
+        // Jadwal berikutnya dihitung saat diklik, bukan saat panel dibangun.
+        onPressed: () => unawaited(
+          runner.run(
+            context,
+            suspendSpec(object, suspend: !suspended, type: type),
+          ),
+        ),
+      ),
+      button(
+        key: const Key('kube.cronjob.run'),
+        icon: Icons.play_circle_outline_rounded,
+        label: 'Jalankan sekarang',
+        tooltip: 'Buat Job baru dari template CronJob ini sekarang',
+        // Hanya untuk alasan penolakan (tingkat, mode global, RBAC create
+        // jobs); nama Job yang sebenarnya dibuat baru tiap klik.
+        probe: runNowSpec(object, 'xxxxx', cronJobType: type),
+        onPressed: () => unawaited(_runNow(runner, object)),
+      ),
+    ];
+  }
+
+  Future<void> _runNow(ActionRunner runner, Map<String, dynamic> cronJob) async {
+    final spec = runNowSpec(cronJob, manualJobSuffix(), cronJobType: widget.type);
+    final result = await runner.run(context, spec);
+    if (result is! ActionDone || !mounted) return;
+    final job = result.result.object;
+    final open = widget.onOpenLogs;
+    // Menggantikan toast "selesai" dari runner: peringatan server ikut.
+    final w = result.result.warnings;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'Job ${spec.name} dibuat dari CronJob '
+            '${_metaText(cronJob, 'name')}.'
+            '${w.isEmpty ? '' : ' Peringatan server: ${w.join('; ')}'}',
+          ),
+          duration: const Duration(seconds: 8),
+          behavior: SnackBarBehavior.floating,
+          action: open == null || job == null
+              ? null
+              : SnackBarAction(
+                  key: const Key('kube.cronjob.openLogs'),
+                  label: 'Buka log',
+                  onPressed: () => open(kJobType, job),
+                ),
+        ),
+      );
   }
 
   /// Objek masih ada tetapi sedang dihapus (finalizer, masa tenggang pod).

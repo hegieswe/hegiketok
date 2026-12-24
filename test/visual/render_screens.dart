@@ -1305,6 +1305,92 @@ void main() {
     });
   }
 
+  // CronJob: tombol Suspend dan "Jalankan sekarang" di panel detail, dialog
+  // suspend (keadaan + jadwal berikutnya), dry-run Job manual, dan
+  // pemberitahuan "Buka log".
+  for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube cronjob$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      final api = await labApi(tester);
+      api.addObjects(FakeKubeApi.cronJobs, [
+        {
+          'metadata': {
+            'name': 'backup-nightly',
+            'namespace': 'default',
+            'uid': 'cj-backup',
+            'labels': {'app': 'backup'},
+          },
+          'spec': {
+            'schedule': '30 2 * * *',
+            'timeZone': 'Asia/Jakarta',
+            'concurrencyPolicy': 'Forbid',
+            'jobTemplate': {
+              'metadata': {
+                'labels': {'app': 'backup'},
+              },
+              'spec': {
+                'template': {
+                  'spec': {
+                    'restartPolicy': 'OnFailure',
+                    'containers': [
+                      {'name': 'dump', 'image': 'postgres:16'},
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          'status': {},
+        },
+      ]);
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-cronjob-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+      });
+      await pumpCluster(tester, theme, api,
+          namespace: 'default',
+          width: w,
+          height: h,
+          waitRows: false,
+          extraOverrides: [actionLogProvider.overrideWith((ref) async => log)]);
+      Future<void> until(Key key, String reason) => pumpUntil(
+          tester, () => find.byKey(key).evaluate().isNotEmpty,
+          reason: reason);
+      await until(const Key('kube.nav.batch/cronjobs'), 'navigasi');
+      await tester.tap(find.byKey(const Key('kube.nav.batch/cronjobs')));
+      await pumpUntil(
+          tester, () => find.text('backup-nightly').evaluate().isNotEmpty,
+          reason: 'cronjob');
+      await tester.tap(find.text('backup-nightly'));
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-cronjob-detail$tag-$theme');
+
+      await tester.tap(find.byKey(const Key('kube.cronjob.suspend')));
+      await until(const Key('kube.action.dialog'), 'dialog suspend');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-cronjob-suspend$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.cancel')));
+      await pumpReal(tester, 10);
+
+      await tester.tap(find.byKey(const Key('kube.cronjob.run')));
+      await until(const Key('kube.action.dialog'), 'dialog jalankan');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.action.dryRunOk'), 'dry-run');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-cronjob-run-dryrun$tag-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.cronjob.openLogs'), 'pemberitahuan');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-cronjob-run-done$tag-$theme');
+
+      await tester.pump(const Duration(seconds: 10));
+      await closeCluster(tester, api);
+      await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+    });
+  }
+
   // Hapus objek: dialog langkah 1 untuk pod milik ReplicaSet, namespace, dan
   // PVC, di Hati-hati dan Produksi; lalu band "sedang dihapus" (finalizer).
   for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {

@@ -650,6 +650,10 @@ class _ClusterViewState extends State<ClusterView> {
       runner: widget.runner,
       dock: widget.dock,
       onRefreshed: (latest) => _refreshed(d, latest),
+      onOpenLogs: switch (widget.logs) {
+        final logs? => (t, o) => unawaited(logs.open(context, t, o)),
+        null => null,
+      },
       actions: [
         if (widget.logs case final logs? when LogSession.supports(d.entry.type))
           LogButton(
