@@ -534,6 +534,8 @@ KubeActionSpec rollbackProbeSpec(
       name: name,
       patch: PatchKind.json,
       body: const <Object>[],
+      // Tidak pernah dikirim: hanya untuk tingkat dan RBAC.
+      unconditional: true,
     ),
   );
 }

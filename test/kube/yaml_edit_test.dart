@@ -366,6 +366,51 @@ void main() {
     });
   });
 
+  group('checkEdit angka dan versi', () {
+    final base = EditBase.fromRaw(_deployment());
+
+    test('angka berawalan 0 (mode berkas seperti 0400) ditolak dengan baris, '
+        'karena kubectl membacanya oktal', () {
+      for (final v in ['0400', '0444', '-0644', '09']) {
+        final edited = _replace(
+          base.text,
+          'replicas: 2',
+          'replicas: 2\n  minReadySeconds: $v',
+        );
+        final c = checkEdit(base, edited);
+        expect(c, isA<EditInvalid>(), reason: v);
+        c as EditInvalid;
+        expect(c.message, contains('berawalan 0'));
+        expect(c.message, contains('oktal'));
+        final at = edited.split('\n').indexWhere((l) => l.contains(v)) + 1;
+        expect(c.line, at);
+      }
+      for (final v in ['0', '256', '"0400"', '0o400', '0x1F']) {
+        final edited = _replace(
+          base.text,
+          'replicas: 2',
+          'replicas: 2\n  minReadySeconds: $v',
+        );
+        expect(checkEdit(base, edited), isA<EditOk>(), reason: v);
+      }
+    });
+
+    test('objek tanpa resourceVersion tidak bisa diedit', () {
+      final raw = _deployment();
+      (raw['metadata'] as Map).remove('resourceVersion');
+      final b = EditBase.fromRaw(raw);
+      expect(b.refusal, contains('resourceVersion'));
+      expect(EditBase.fromRaw(_deployment()).refusal, isNull);
+    });
+
+    test('CRLF tanpa perubahan isi → EditUnchanged', () {
+      expect(
+        checkEdit(base, base.text.replaceAll('\n', '\r\n')),
+        isA<EditUnchanged>(),
+      );
+    });
+  });
+
   group('checkEdit Secret', () {
     final base = EditBase.fromRaw(_secret());
     const newPw = 'kata-sandi-baru-789';
@@ -478,6 +523,57 @@ void main() {
       expect(r, isNot(contains(newPw)));
       expect(r, contains(kMaskedValue));
       expect(EditBase.fromRaw(_deployment()).secret, isFalse);
+    });
+
+    test('nilai Secret pendek yang dipantulkan server ikut disamarkan, tetapi '
+        'bukan potongan kata', () {
+      final ok = _ok(
+        checkEdit(
+          base,
+          _replace(base.text, 'password: $kMaskedValue', 'password: YWI='),
+        ),
+      );
+      // "YWI=" = base64 dari "ab".
+      final r = ok.redact('nilai "ab" ditolak; abc tetap; YWI= juga');
+      expect(r, isNot(contains('"ab"')));
+      expect(r, contains('abc tetap'));
+      expect(r, isNot(contains('YWI=')));
+    });
+
+    test('penanda di stringData ditolak', () {
+      final b = EditBase.fromRaw({
+        ..._secret(),
+        'stringData': {'token': 'x'},
+      });
+      final edited = _replace(
+        b.text,
+        'stringData:\n  token: $kMaskedValue',
+        'stringData:\n  token: $kMaskedValue\n  baru: $kMaskedValue',
+      );
+      final c = checkEdit(b, edited);
+      expect(c, isA<EditInvalid>());
+      expect((c as EditInvalid).message, contains('stringData.baru'));
+    });
+
+    test('anotasi yang tersamar lalu diketik ulang: tidak tampil di diff, '
+        'dan disamarkan di pesan server', () {
+      final raw = _secret();
+      (raw['metadata'] as Map)['annotations'] = {
+        'salinan': 'data: {password: $_pwB64}',
+      };
+      final b = EditBase.fromRaw(raw);
+      expect(b.maskedAnnotations, {'salinan'});
+      const typed = 'salinan-baru-rahasia';
+      final ok = _ok(
+        checkEdit(
+          b,
+          _replace(b.text, 'salinan: $kMaskedValue', 'salinan: $typed'),
+        ),
+      );
+      expect(ok.patch['metadata']['annotations'], {'salinan': typed});
+      expect(ok.display, isNot(contains(typed)));
+      expect(ok.display, contains(kSecretChanged));
+      expect(ok.redact('ditolak: $typed'), isNot(contains(typed)));
     });
 
     test('CRD kind Secret: penanda tetap dijaga, data tidak wajib base64', () {

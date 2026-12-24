@@ -77,10 +77,20 @@ class EditBase {
   String get name => _meta(shown, 'name') ?? '';
   String? get namespace => _meta(shown, 'namespace');
 
-  /// Alasan objek ini tidak bisa diedit di app; null = bisa.
+  /// Alasan objek ini tidak bisa diedit di app; null = bisa. Tanpa
+  /// resourceVersion, patch tidak bisa dikunci ke versi yang dilihat.
   late final String? refusal = utf8.encode(text).length > kEditMaxBytes
       ? _tooLarge
+      : resourceVersion.isEmpty
+      ? _noVersion
       : null;
+
+  /// Kunci anotasi yang nilainya tersamar (memuat salinan isi Secret).
+  late final Set<String> maskedAnnotations = {
+    if ((shown['metadata'] as Map?)?['annotations'] case final Map a)
+      for (final e in a.entries)
+        if (e.value == kMaskedValue) '${e.key}',
+  };
 
   static Map<String, dynamic> _shownOf(
     Map<String, dynamic> raw,
@@ -104,6 +114,11 @@ class EditBase {
         as Map<String, dynamic>;
   }
 }
+
+const _noVersion =
+    'Objek ini tidak membawa metadata.resourceVersion, jadi perubahan tidak '
+    'bisa dikunci ke versi yang Anda lihat. Pakai kubectl edit dari '
+    'terminal.';
 
 const _tooLarge =
     'YAML objek ini lebih dari 1 MB, terlalu besar untuk diedit di sini. '
@@ -150,10 +165,20 @@ class EditOk extends EditCheck {
 
   /// [text] (mis. pesan server atau webhook) dengan nilai Secret yang
   /// dikirim, dan bentuk terdekodenya, diganti [kMaskedValue].
+  ///
+  /// Nilai pendek (kurang dari 4 karakter) hanya diganti bila berdiri
+  /// sendiri, bukan potongan kata, supaya pesannya tetap terbaca.
   String redact(String text) {
     var out = text;
     for (final v in _sent) {
-      out = out.replaceAll(v, kMaskedValue);
+      out = v.length >= 4
+          ? out.replaceAll(v, kMaskedValue)
+          : out.replaceAll(
+              RegExp(
+                '(?<![A-Za-z0-9])${RegExp.escape(v)}(?![A-Za-z0-9])',
+              ),
+              kMaskedValue,
+            );
     }
     return out;
   }
@@ -317,10 +342,12 @@ EditCheck checkEdit(EditBase base, String edited) {
   final secretChanges = base.secret ? _secretChanges(shown, obj) : <String>[];
   return EditOk(
     patch,
-    display: toYaml(base.secret ? _redacted(shown, obj) : obj),
+    display: toYaml(
+      base.secret ? _redacted(shown, obj, base.maskedAnnotations) : obj,
+    ),
     secretChanges: secretChanges,
     replacesLists: _hasList(patch),
-    sent: base.secret ? _sentValues(patch) : const [],
+    sent: base.secret ? _sentValues(patch, base.maskedAnnotations) : const [],
   );
 }
 
@@ -385,6 +412,8 @@ KubeActionSpec editProbeSpec(
     namespace: namespace,
     name: name,
     body: const <String, dynamic>{},
+    // Tidak pernah dikirim: hanya untuk tingkat dan RBAC.
+    unconditional: true,
   ),
 );
 
@@ -409,8 +438,23 @@ Object? _plain(YamlNode n) {
     return out;
   }
   if (n is YamlList) return [for (final c in n.nodes) _plain(c)];
+  // `0400` dibaca 400 di sini (YAML 1.2) tetapi 256 oleh kubectl (YAML
+  // 1.1): mode berkas seperti defaultMode akan berubah diam-diam.
+  if (n is YamlScalar &&
+      n.style == ScalarStyle.PLAIN &&
+      n.value is int &&
+      _leadingZero.hasMatch(n.span.text)) {
+    throw EditInvalid(
+      'Angka berawalan 0 (${n.span.text}) ambigu: kubectl membacanya sebagai '
+      'oktal, di sini desimal. Tulis angka desimalnya (mis. 256 untuk 0400) '
+      'atau beri tanda kutip bila memang teks.',
+      n.span.start.line + 1,
+    );
+  }
   return n.value;
 }
+
+final _leadingZero = RegExp(r'^[-+]?0[0-9]+$');
 
 int? _line(YamlNode n) => n.span.start.line + 1;
 
@@ -598,9 +642,28 @@ List<String> _secretChanges(Map<String, dynamic> shown, Map obj) {
   return out;
 }
 
-/// [obj] dengan nilai Secret yang baru atau diubah diganti [kSecretChanged].
-Map<String, dynamic> _redacted(Map<String, dynamic> shown, Map obj) {
+/// [obj] dengan nilai Secret yang baru atau diubah diganti [kSecretChanged],
+/// juga anotasi [masked] (tersamar di dasar) yang diketik ulang.
+Map<String, dynamic> _redacted(
+  Map<String, dynamic> shown,
+  Map obj,
+  Set<String> masked,
+) {
   final out = Map<String, dynamic>.of(obj.cast<String, dynamic>());
+  final meta = obj['metadata'];
+  if (masked.isNotEmpty && meta is Map) {
+    if (meta['annotations'] case final Map ann) {
+      out['metadata'] = {
+        ...meta.cast<String, dynamic>(),
+        'annotations': {
+          for (final e in ann.entries)
+            e.key: masked.contains('${e.key}') && e.value != kMaskedValue
+                ? kSecretChanged
+                : e.value,
+        },
+      };
+    }
+  }
   for (final field in _secretFields) {
     final v = obj[field];
     final old = shown[field];
@@ -619,13 +682,14 @@ Map<String, dynamic> _redacted(Map<String, dynamic> shown, Map obj) {
   return out;
 }
 
-/// Nilai Secret di [patch] dan bentuk terdekodenya, untuk [EditOk.redact].
-/// Yang terpanjang dulu, supaya potongan tidak menyisakan sebagian nilai.
-List<String> _sentValues(Map<String, dynamic> patch) {
+/// Nilai Secret di [patch] (juga anotasi [masked] yang diketik ulang) dan
+/// bentuk terdekodenya, untuk [EditOk.redact]. Yang terpanjang dulu, supaya
+/// potongan tidak menyisakan sebagian nilai.
+List<String> _sentValues(Map<String, dynamic> patch, Set<String> masked) {
   final out = <String>{};
   void add(String s) {
     for (final t in {s, s.trim()}) {
-      if (t.length < 4) continue;
+      if (t.isEmpty) continue;
       out.add(t);
       final quoted = jsonEncode(t);
       out.add(quoted.substring(1, quoted.length - 1));
@@ -649,6 +713,11 @@ List<String> _sentValues(Map<String, dynamic> patch) {
 
   for (final field in _secretFields) {
     walk(patch[field]);
+  }
+  if ((patch['metadata'] as Map?)?['annotations'] case final Map ann) {
+    for (final e in ann.entries) {
+      if (masked.contains('${e.key}')) walk(e.value);
+    }
   }
   return out.toList()..sort((a, b) => b.length.compareTo(a.length));
 }
