@@ -1,7 +1,9 @@
 // Klien API Kubernetes native: permintaan JSON ber-auth, versi, discovery
 // (aggregated v2 dengan jatuh ke per-group), dan pemeriksaan izin
-// (SelfSubjectAccessReview), LIST bertahap (`limit` + `continue`), dan WATCH
-// (stream JSON per baris).
+// (SelfSubjectAccessReview), LIST bertahap (`limit` + `continue`), WATCH
+// (stream JSON per baris), dan permintaan pengubah lewat satu pintu,
+// [KubeClient.mutate], yang hanya mengirim dengan [AccessGrant] untuk target
+// yang sama.
 //
 // Setiap kegagalan dilempar sebagai [KubeFailure] (lihat `kube_errors.dart`).
 // Token hanya dipakai di header `Authorization`; tidak pernah dilog atau masuk
@@ -236,6 +238,332 @@ const _aggregatedAccept =
     'application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,'
     'application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,'
     'application/json';
+
+// --- Permintaan pengubah ---------------------------------------------------
+
+final _lowerVerb = RegExp(r'^[a-z]+$');
+
+/// Target izin untuk satu permintaan pengubah (aksi `mutate` atau
+/// `destructive`). `KubeClient.mutate` membandingkannya byte demi byte
+/// dengan target [AccessGrant], jadi keduanya harus memanggil fungsi ini
+/// dengan argumen yang sama. Bentuknya:
+///
+///     <verb> <grup>/<versi>/<resource>/<subresource> <namespace>/<nama>
+///
+/// Setiap bagian di-percent-encode (`Uri.encodeComponent`), jadi garis miring
+/// dan spasi di sebuah nama tidak bisa menggeser bagian lain. Grup inti,
+/// tanpa subresource, dan resource tanpa namespace ditulis sebagai bagian
+/// kosong; jumlah bagiannya selalu sama:
+///
+///     delete /v1/pods/ shop/api-0
+///     patch apps/v1/deployments/scale shop/api
+///     patch /v1/nodes/ /k3d-hegilab-agent-1
+///
+/// [verb] adalah verb HTTP/RBAC dalam huruf kecil (`patch`, `delete`,
+/// `create`, `update`). [ArgumentError] bila [verb] bukan huruf kecil saja,
+/// [namespace] diisi untuk resource tanpa namespace atau kosong untuk resource
+/// ber-namespace, atau [name], [namespace], atau [subresource] kosong, `.`,
+/// atau `..`.
+///
+/// Di Produksi yang harus diketik hanya [name] (lihat [KubeAccess.check]).
+String mutationTarget(
+  String verb,
+  KubeResourceType type, {
+  String? namespace,
+  required String name,
+  String? subresource,
+}) {
+  if (!_lowerVerb.hasMatch(verb)) throw ArgumentError('Verb tidak sah.');
+  if (type.namespaced != (namespace != null)) {
+    throw ArgumentError(
+      type.namespaced
+          ? '${type.kind} butuh namespace.'
+          : '${type.kind} tidak ber-namespace.',
+    );
+  }
+  final resource = [
+    Uri.encodeComponent(type.group),
+    kubeSegment(type.version),
+    kubeSegment(type.plural),
+    subresource == null ? '' : kubeSegment(subresource),
+  ].join('/');
+  final ns = namespace == null ? '' : kubeSegment(namespace);
+  return '$verb $resource $ns/${kubeSegment(name)}';
+}
+
+/// Jenis body PATCH, menentukan `Content-Type`-nya.
+enum PatchKind {
+  /// JSON merge patch (RFC 7386): objek; `null` menghapus field.
+  merge('application/merge-patch+json'),
+
+  /// JSON patch (RFC 6902): daftar operasi.
+  json('application/json-patch+json'),
+
+  /// Strategic merge patch: hanya untuk tipe bawaan Kubernetes.
+  strategic('application/strategic-merge-patch+json');
+
+  const PatchKind(this.contentType);
+  final String contentType;
+}
+
+/// Satu permintaan pengubah untuk [KubeClient.mutate]: satu objek, satu
+/// metode. Dibuat lewat konstruktor bernamanya, yang menolak
+/// ([ArgumentError]) permintaan tanpa prasyarat: hapus dan eviction butuh
+/// `uid` atau `resourceVersion`, update butuh `metadata.resourceVersion`, dan
+/// nama di body harus sama dengan [name].
+class MutationRequest {
+  MutationRequest._(
+    this.method,
+    this.type, {
+    required this.namespace,
+    required this.name,
+    required this.subresource,
+    required this.body,
+    required this.verb,
+    this.patch,
+    Map<String, String> query = const {},
+  }) : query = Map.unmodifiable(query);
+
+  /// PATCH [body] ke objek (atau [subresource]-nya, mis. `scale`). Body
+  /// [PatchKind.json] berupa daftar operasi, selain itu objek.
+  factory MutationRequest.patch(
+    KubeResourceType type, {
+    String? namespace,
+    required String name,
+    String? subresource,
+    required Object body,
+    PatchKind patch = PatchKind.merge,
+    Map<String, String> query = const {},
+  }) {
+    if (patch == PatchKind.json ? body is! List : body is! Map) {
+      throw ArgumentError('Bentuk body tidak cocok dengan jenis patch-nya.');
+    }
+    return MutationRequest._(
+      'PATCH',
+      type,
+      namespace: namespace,
+      name: name,
+      subresource: subresource,
+      body: body,
+      patch: patch,
+      query: query,
+      verb: 'patch',
+    );
+  }
+
+  /// PUT objek utuh. [body] wajib membawa `metadata.resourceVersion` yang
+  /// dimuat, jadi objek yang sudah berubah di server tidak tertimpa (409).
+  factory MutationRequest.update(
+    KubeResourceType type, {
+    String? namespace,
+    required String name,
+    String? subresource,
+    required Map<String, dynamic> body,
+    Map<String, String> query = const {},
+  }) {
+    final meta = body['metadata'];
+    final rv = meta is Map ? meta['resourceVersion'] : null;
+    if (rv is! String || rv.isEmpty) {
+      throw ArgumentError('Update butuh metadata.resourceVersion.');
+    }
+    if (meta['name'] != null && meta['name'] != name) {
+      throw ArgumentError('Nama di body berbeda dengan targetnya.');
+    }
+    return MutationRequest._(
+      'PUT',
+      type,
+      namespace: namespace,
+      name: name,
+      subresource: subresource,
+      body: body,
+      query: query,
+      verb: 'update',
+    );
+  }
+
+  /// POST objek baru bernama [name] ke koleksinya (tanpa [subresource]),
+  /// atau POST ke [subresource] objek [name]. Objek baru wajib bernama
+  /// persis [name] di `metadata.name` (tanpa `generateName`): izinnya untuk
+  /// nama itu.
+  factory MutationRequest.create(
+    KubeResourceType type, {
+    String? namespace,
+    required String name,
+    String? subresource,
+    required Map<String, dynamic> body,
+    Map<String, String> query = const {},
+  }) {
+    final meta = body['metadata'];
+    if (subresource == null && (meta is! Map || meta['name'] != name)) {
+      throw ArgumentError('Objek baru harus bernama sama dengan targetnya.');
+    }
+    return MutationRequest._(
+      'POST',
+      type,
+      namespace: namespace,
+      name: name,
+      subresource: subresource,
+      body: body,
+      query: query,
+      verb: 'create',
+    );
+  }
+
+  /// DELETE objek, hanya bila masih objek yang sama: [uid] (objek pengganti
+  /// bernama sama ditolak) dan/atau [resourceVersion] (objek yang berubah
+  /// ditolak); minimal satu wajib. [propagation]: `Background`,
+  /// `Foreground`, atau `Orphan`.
+  factory MutationRequest.delete(
+    KubeResourceType type, {
+    String? namespace,
+    required String name,
+    String? uid,
+    String? resourceVersion,
+    String propagation = 'Background',
+  }) {
+    if (!const {'Background', 'Foreground', 'Orphan'}.contains(propagation)) {
+      throw ArgumentError('Propagasi hapus tidak dikenal.');
+    }
+    return MutationRequest._(
+      'DELETE',
+      type,
+      namespace: namespace,
+      name: name,
+      subresource: null,
+      body: {
+        'apiVersion': 'v1',
+        'kind': 'DeleteOptions',
+        'propagationPolicy': propagation,
+        'preconditions': _preconditions(uid, resourceVersion),
+      },
+      verb: 'delete',
+    );
+  }
+
+  /// Eviction pod (seperti drain): POST `pods/<name>/eviction`, menghormati
+  /// PodDisruptionBudget. Prasyaratnya seperti [MutationRequest.delete].
+  factory MutationRequest.evict({
+    required String namespace,
+    required String name,
+    String? uid,
+    String? resourceVersion,
+  }) => MutationRequest._(
+    'POST',
+    _podType,
+    namespace: namespace,
+    name: name,
+    subresource: 'eviction',
+    body: {
+      'apiVersion': 'policy/v1',
+      'kind': 'Eviction',
+      'metadata': {'name': name, 'namespace': namespace},
+      'deleteOptions': {'preconditions': _preconditions(uid, resourceVersion)},
+    },
+    verb: 'create',
+  );
+
+  static const _podType = KubeResourceType(
+    group: '',
+    version: 'v1',
+    kind: 'Pod',
+    plural: 'pods',
+    namespaced: true,
+  );
+
+  static Map<String, String> _preconditions(String? uid, String? rv) {
+    if ((uid == null || uid.isEmpty) && (rv == null || rv.isEmpty)) {
+      throw ArgumentError('Butuh uid atau resourceVersion sebagai prasyarat.');
+    }
+    return {
+      if (uid != null && uid.isNotEmpty) 'uid': uid,
+      if (rv != null && rv.isNotEmpty) 'resourceVersion': rv,
+    };
+  }
+
+  /// Metode HTTP: `PATCH`, `PUT`, `POST`, atau `DELETE`.
+  final String method;
+  final KubeResourceType type;
+  final String? namespace;
+  final String name;
+  final String? subresource;
+
+  /// Di-encode JSON apa adanya; null = tanpa body.
+  final Object? body;
+
+  /// Hanya untuk PATCH.
+  final PatchKind? patch;
+
+  /// Parameter tambahan (mis. `fieldManager`). `dryRun` tidak boleh ada di
+  /// sini: diatur lewat [KubeClient.mutate].
+  final Map<String, String> query;
+
+  /// Verb RBAC untuk [mutationTarget]: `patch`, `update`, `create`, `delete`.
+  final String verb;
+
+  /// Path API: koleksi untuk objek baru, selain itu objeknya (dan
+  /// [subresource]-nya). [ArgumentError] untuk segmen kosong, `.`, `..`.
+  String get _path {
+    final ns = type.namespaced && namespace != null
+        ? '/namespaces/${kubeSegment(namespace!)}'
+        : '';
+    final collection = '${type.apiPath}$ns/${kubeSegment(type.plural)}';
+    if (method == 'POST' && subresource == null) return collection;
+    final sub = subresource == null ? '' : '/${kubeSegment(subresource!)}';
+    return '$collection/${kubeSegment(name)}$sub';
+  }
+}
+
+/// Hasil [KubeClient.mutate] yang dijawab 2xx.
+class MutationResult {
+  const MutationResult({
+    required this.object,
+    required this.warnings,
+    required this.dryRun,
+  });
+
+  /// Objek dari jawaban server (hasil dry-run: objek seandainya
+  /// diterapkan); null bila body jawabannya tidak terbaca walau statusnya
+  /// berhasil.
+  final Map<String, dynamic>? object;
+
+  /// Teks header `Warning` dari server (tanpa kode dan tanda kutip),
+  /// berurutan.
+  final List<String> warnings;
+  final bool dryRun;
+}
+
+/// Teks peringatan dari header `Warning` (`299 - "teks"`; satu nilai bisa
+/// memuat beberapa, dipisah koma). Nilai yang tidak berbentuk begitu dipakai
+/// apa adanya.
+List<String> _warningsOf(HttpHeaders headers) {
+  final out = <String>[];
+  for (final v in headers['warning'] ?? const <String>[]) {
+    final found = _warningValue.allMatches(v).toList();
+    if (found.isEmpty) {
+      final t = v.trim();
+      if (t.isNotEmpty) out.add(t);
+      continue;
+    }
+    for (final m in found) {
+      out.add(m[1]!.replaceAllMapped(_escaped, (e) => e[1]!));
+    }
+  }
+  return out;
+}
+
+final _warningValue = RegExp(r'\d{3}\s+\S+\s+"((?:[^"\\]|\\.)*)"');
+final _escaped = RegExp(r'\\(.)');
+
+/// Pemakaian satu [AccessGrant] di [KubeClient.mutate].
+class _MutationUse {
+  /// Sidik permintaan yang dry-run-nya terakhir berhasil.
+  String? checked;
+
+  /// Permintaan nyata sudah dicoba: izin habis.
+  bool spent = false;
+}
+
+final _mutationUses = Expando<_MutationUse>('mutasi');
 
 class KubeClient {
   KubeClient({
@@ -618,6 +946,145 @@ class KubeClient {
     );
     return j['status']?['allowed'] == true;
   }
+
+  /// Satu-satunya pintu untuk POST (selain [can]), PUT, PATCH, dan DELETE.
+  ///
+  /// [grant] harus izin `mutate` atau `destructive` untuk
+  /// `mutationTarget(r.verb, r.type, namespace: r.namespace, name: r.name,
+  /// subresource: r.subresource)`; selain itu [AccessDenied] dilempar
+  /// sebelum ada byte yang terkirim.
+  ///
+  /// Satu izin untuk satu perubahan, dalam dua langkah:
+  /// 1. `dryRun: true` (`?dryRun=All`): yang pertama memakai izinnya
+  ///    ([AccessGrant.consume], jadi harus dalam 30 detik sejak izin keluar);
+  ///    berikutnya hanya memeriksa ulang ([AccessGrant.recheck]).
+  /// 2. `dryRun: false`: hanya setelah dry-run yang berhasil untuk
+  ///    permintaan yang persis sama (metode, path, query, body) dengan izin
+  ///    ini. Sekali saja, apa pun hasilnya: sesudahnya izin ini tidak bisa
+  ///    dipakai lagi, juga untuk dry-run. Jeda untuk pengguna melihat hasil
+  ///    dry-run tidak dibatasi umur izin, tetapi tingkat, mode hanya-baca
+  ///    global, dan server/jalur diperiksa lagi.
+  ///
+  /// Tepat sebelum header tiap percobaan dikirim (login bisa lama) izinnya
+  /// diperiksa ulang. 401 berarti server belum memproses body: login ulang
+  /// dan kirim sekali lagi. Putus atau batas waktu habis setelah permintaan
+  /// nyata terkirim tetapi sebelum status diterima → [MutationUncertain];
+  /// permintaan itu tidak pernah diulang. Jawaban non-2xx → [KubeFailure]
+  /// (409 konflik, 422 dengan [KubeFailure.causes], 429 dengan
+  /// [KubeFailure.retryAfter]).
+  Future<MutationResult> mutate(
+    MutationRequest r, {
+    required AccessGrant grant,
+    required bool dryRun,
+  }) async {
+    if (grant.action != KubeAction.mutate &&
+        grant.action != KubeAction.destructive) {
+      throw _wrongAction;
+    }
+    final target = mutationTarget(
+      r.verb,
+      r.type,
+      namespace: r.namespace,
+      name: r.name,
+      subresource: r.subresource,
+    );
+    if (target != grant.target) throw _wrongTarget;
+    if (r.query.containsKey('dryRun')) {
+      throw ArgumentError('dryRun diatur lewat parameter dryRun.');
+    }
+    final path = r._path;
+    final contentType = r.patch?.contentType ?? 'application/json';
+    final text = r.body == null ? null : jsonEncode(r.body);
+    final sorted = r.query.keys.toList()..sort();
+    final fingerprint = jsonEncode([
+      r.method,
+      path,
+      [for (final k in sorted) '$k=${r.query[k]}'],
+      contentType,
+      text,
+    ]);
+
+    final use = _mutationUses[grant];
+    if (dryRun) {
+      if (use == null) {
+        grant.consume(grant.action);
+        _mutationUses[grant] = _MutationUse();
+      } else if (use.spent) {
+        throw _grantSpent;
+      } else {
+        grant.recheck();
+      }
+    } else {
+      if (use == null || use.spent) {
+        throw use == null ? _noDryRun : _grantSpent;
+      }
+      if (use.checked != fingerprint) throw _noDryRun;
+      use.spent = true;
+      grant.recheck();
+    }
+    if (_closed) throw _closedFailure;
+
+    var sent = false;
+    try {
+      final (res, d) = await _send(
+        r.method,
+        path,
+        query: {...r.query, if (dryRun) 'dryRun': 'All'},
+        body: text == null ? null : utf8.encode(text),
+        contentType: contentType,
+        timeout: requestTimeout,
+        // Tiap percobaan (juga setelah 401) mulai dari "belum terkirim".
+        onDeadline: (_) => sent = false,
+        beforeSend: () {
+          grant.recheck();
+          sent = true;
+        },
+      );
+      final warnings = _warningsOf(res.headers);
+      Map<String, dynamic>? object;
+      try {
+        final j = await decodeKubeJson(await d.readBody(res));
+        if (j is Map<String, dynamic>) object = j;
+      } catch (_) {
+        // Status 2xx sudah diterima: perubahannya pasti, hanya objeknya yang
+        // tidak terbaca.
+      } finally {
+        d.cancel();
+      }
+      if (dryRun) _mutationUses[grant]?.checked = fingerprint;
+      return MutationResult(object: object, warnings: warnings, dryRun: dryRun);
+    } on AccessDenied {
+      rethrow;
+    } catch (e) {
+      final f = _fail(e);
+      // Status diterima, atau gagal sebelum terkirim (login): pasti. Dry-run
+      // tidak mengubah apa-apa, jadi tidak pernah "tidak pasti".
+      if (dryRun || !sent || e is KubeApiException || e is KubeAuthException) {
+        throw f;
+      }
+      throw MutationUncertain(
+        KubeFailure(
+          f.kind,
+          '${f.message} Permintaannya sudah terkirim, jadi tidak bisa '
+          'dipastikan apakah perubahan sudah diterapkan.',
+          hint:
+              'Perubahan tidak dikirim ulang. Muat ulang objeknya untuk '
+              'melihat keadaannya sekarang sebelum mencoba lagi.',
+        ),
+      );
+    }
+  }
+
+  static const _wrongAction = AccessDenied(
+    'Izin ini untuk aksi lain. Ulangi dari awal.',
+  );
+  static const _noDryRun = AccessDenied(
+    'Perubahan ini belum dicoba sebagai dry-run dengan izin ini. Ulangi dari '
+    'awal.',
+  );
+  static const _grantSpent = AccessDenied(
+    'Izin ini sudah dipakai untuk satu perubahan. Ulangi dari awal.',
+  );
 
   /// LIST bertahap: satu [KubeListPage] per halaman ([limit] objek), hingga
   /// halaman terakhir. Body besar di-decode di isolate. Galat dilempar ke
@@ -1418,8 +1885,22 @@ class KubeClient {
       text: text,
       request: info,
       location: res.headers.value(HttpHeaders.locationHeader),
+      retryAfter: _retryAfter(res.headers),
     );
   }
+}
+
+/// Header `Retry-After` dalam detik (bentuk tanggal tidak dipakai API
+/// server); null bila tidak ada atau tidak sah.
+Duration? _retryAfter(HttpHeaders headers) {
+  final String? v;
+  try {
+    v = headers.value('retry-after');
+  } on HttpException {
+    return null; // header ganda
+  }
+  final s = int.tryParse(v?.trim() ?? '');
+  return s == null || s <= 0 ? null : Duration(seconds: s);
 }
 
 /// Permintaan LIST yang macet (tidak ada data selama batas waktu).

@@ -10,7 +10,8 @@ import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
-import 'package:nexus_term/src/kube/kube_client.dart' show KubeResourceType;
+import 'package:nexus_term/src/kube/kube_client.dart'
+    show KubeResourceType, mutationTarget;
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';

@@ -15,6 +15,11 @@
 // - `SelfSubjectAccessReview` lewat `accessPolicy`.
 // - `pods/<nama>/log` (`logStreams`), serta `exec` dan `portforward` lewat
 //   WebSocket (`channels`, `onChannel`, kontrol bingkai di [FakeChannel]).
+// - Permintaan pengubah (`mutations`): POST (buat objek, eviction), PUT,
+//   PATCH (merge, JSON patch, strategic), DELETE, dengan `dryRun=All`,
+//   prasyarat `resourceVersion`/`uid` (409), subresource `scale`,
+//   `rejectNextMutation` (mis. 422, 429), `mutationWarnings` (header
+//   `Warning`), dan `dropNextMutationAfterBody` (putus setelah body diterima).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -48,6 +53,26 @@ class _Watch {
   final Socket socket;
   final timers = <Timer>[];
   bool closed = false;
+}
+
+/// Satu permintaan pengubah yang diterima [FakeKubeApi].
+class FakeMutation {
+  FakeMutation(this.method, this.uri, this.contentType, this.body);
+  final String method;
+  final Uri uri;
+  final String? contentType;
+
+  /// Body mentah (JSON).
+  final String body;
+
+  bool get dryRun => uri.queryParameters['dryRun'] == 'All';
+
+  Object? get json => body.isEmpty ? null : jsonDecode(body);
+}
+
+class _PatchFailed implements Exception {
+  const _PatchFailed(this.message);
+  final String message;
 }
 
 class FakeKubeApi {
@@ -595,6 +620,9 @@ class FakeKubeApi {
           req.method == 'POST') {
         return await _accessReview(req);
       }
+      if (const ['POST', 'PUT', 'PATCH', 'DELETE'].contains(req.method)) {
+        return await _mutation(req);
+      }
       if (await _podStream(req)) return;
       if (await _discovery(req)) return;
       if (req.method == 'GET') return await _get(req);
@@ -858,6 +886,359 @@ class FakeKubeApi {
       return true;
     }
     return false;
+  }
+
+  // --- Permintaan pengubah ----------------------------------------------
+
+  /// Setiap permintaan pengubah (POST/PUT/PATCH/DELETE selain
+  /// SelfSubjectAccessReview) yang sampai ke handler, berurutan.
+  final mutations = <FakeMutation>[];
+
+  /// Header `Warning` yang ikut setiap jawaban permintaan pengubah
+  /// (nilai mentah, mis. `299 - "pesan"`).
+  final mutationWarnings = <String>[];
+
+  /// Permintaan pengubah berikutnya: body dibaca habis, lalu koneksi diputus
+  /// tanpa jawaban, seperti API server atau proxy yang mati setelah
+  /// menerima permintaan. Tidak diterapkan. Sekali pakai.
+  bool dropNextMutationAfterBody = false;
+
+  ({
+    int code,
+    String reason,
+    String message,
+    Map<String, dynamic>? details,
+    Map<String, String> headers,
+  })?
+  _rejectNext;
+
+  /// Jawab permintaan pengubah berikutnya dengan `Status` [code]. Sekali
+  /// pakai.
+  void rejectNextMutation(
+    int code,
+    String reason,
+    String message, {
+    Map<String, dynamic>? details,
+    Map<String, String> headers = const {},
+  }) => _rejectNext = (
+    code: code,
+    reason: reason,
+    message: message,
+    details: details,
+    headers: headers,
+  );
+
+  /// Objek di store (salinan), atau null.
+  Map<String, dynamic>? object(
+    KubeResourceType type,
+    String? namespace,
+    String name,
+  ) {
+    final o = _objects[type]?['${namespace ?? ''}/$name'];
+    return o == null ? null : jsonDecode(jsonEncode(o)) as Map<String, dynamic>;
+  }
+
+  static const _patchTypes = {
+    'application/merge-patch+json',
+    'application/json-patch+json',
+    'application/strategic-merge-patch+json',
+  };
+
+  ({KubeResourceType type, String? namespace, String? name, String? sub})?
+  _parseSub(String path) {
+    final p = _parse(path);
+    if (p != null) {
+      return (type: p.type, namespace: p.namespace, name: p.name, sub: null);
+    }
+    // `<objek>/<subresource>`.
+    final i = path.lastIndexOf('/');
+    if (i <= 0) return null;
+    final base = _parse(path.substring(0, i));
+    if (base == null || base.name == null) return null;
+    return (
+      type: base.type,
+      namespace: base.namespace,
+      name: base.name,
+      sub: Uri.decodeComponent(path.substring(i + 1)),
+    );
+  }
+
+  Future<void> _mutation(HttpRequest req) async {
+    final uri = _uriOf(req);
+    final raw = await utf8.decoder.bind(req).join();
+    final contentType = req.headers.value(HttpHeaders.contentTypeHeader);
+    mutations.add(FakeMutation(req.method, uri, contentType, raw));
+    final res = req.response;
+    if (dropNextMutationAfterBody) {
+      dropNextMutationAfterBody = false;
+      final s = await res.detachSocket(writeHeaders: false);
+      s.destroy();
+      return;
+    }
+    for (final w in mutationWarnings) {
+      res.headers.add('warning', w);
+    }
+    final reject = _rejectNext;
+    if (reject != null) {
+      _rejectNext = null;
+      reject.headers.forEach(res.headers.set);
+      return _status(
+        res,
+        reject.code,
+        reject.reason,
+        reject.message,
+        details: reject.details,
+      );
+    }
+    final p = _parseSub(uri.path);
+    if (p == null) return _notFoundResource(res);
+    final dry = uri.queryParameters['dryRun'] == 'All';
+    if (uri.queryParameters.containsKey('dryRun') && !dry) {
+      return _status(res, 400, 'BadRequest', 'invalid dryRun value');
+    }
+    Object? body;
+    try {
+      body = raw.isEmpty ? null : jsonDecode(raw);
+    } on FormatException {
+      return _status(res, 400, 'BadRequest', 'body is not valid JSON');
+    }
+    if (req.method == 'PATCH' && !_patchTypes.contains(contentType)) {
+      return _status(
+        res,
+        415,
+        'UnsupportedMediaType',
+        'the body of the request was in an unknown format',
+      );
+    }
+    if (req.method == 'POST' && p.name == null) {
+      return _create(res, p.type, p.namespace, body, dry);
+    }
+    if (p.name == null) {
+      return _status(res, 405, 'MethodNotAllowed', 'collection not allowed');
+    }
+    final store = _objects[p.type]!;
+    final key = '${p.namespace ?? ''}/${p.name}';
+    final current = store[key];
+    if (current == null) {
+      return _status(
+        res,
+        404,
+        'NotFound',
+        '${p.type.plural} "${p.name}" not found',
+        details: {'name': p.name, 'group': p.type.group, 'kind': p.type.plural},
+      );
+    }
+    final meta = current['metadata'] as Map;
+    Future<void> conflict() => _status(
+      res,
+      409,
+      'Conflict',
+      'Operation cannot be fulfilled on ${p.type.plural} "${p.name}": the '
+          'object has been modified; please apply your changes to the latest '
+          'version and try again',
+      details: {'name': p.name, 'group': p.type.group, 'kind': p.type.plural},
+    );
+    bool preconditionsHold(Object? options) {
+      final pre = options is Map ? options['preconditions'] : null;
+      if (pre is! Map) return true;
+      return (pre['uid'] == null || pre['uid'] == meta['uid']) &&
+          (pre['resourceVersion'] == null ||
+              pre['resourceVersion'] == meta['resourceVersion']);
+    }
+
+    if (req.method == 'DELETE' ||
+        (req.method == 'POST' && p.sub == 'eviction')) {
+      if (p.sub != null && p.sub != 'eviction') return _notFoundResource(res);
+      final options = req.method == 'DELETE'
+          ? body
+          : (body is Map ? body['deleteOptions'] : null);
+      if (!preconditionsHold(options)) return conflict();
+      if (!dry) emit(p.type, current, event: 'DELETED');
+      return req.method == 'DELETE'
+          ? _json(res, _withKind(p.type, current))
+          : _json(res, status: 201, {
+              'kind': 'Status',
+              'apiVersion': 'v1',
+              'metadata': <String, dynamic>{},
+              'status': 'Success',
+            });
+    }
+    if (req.method != 'PATCH' && req.method != 'PUT') {
+      return _status(res, 405, 'MethodNotAllowed', 'method not allowed');
+    }
+    final scale = p.sub == 'scale';
+    if (p.sub != null && !scale && p.sub != 'status') {
+      return _notFoundResource(res);
+    }
+    final view = scale
+        ? <String, dynamic>{
+            'kind': 'Scale',
+            'apiVersion': 'autoscaling/v1',
+            'metadata': {
+              'name': meta['name'],
+              'namespace': ?meta['namespace'],
+              'resourceVersion': meta['resourceVersion'],
+              'uid': meta['uid'],
+            },
+            'spec': {'replicas': current['spec']?['replicas'] ?? 0},
+          }
+        : _withKind(p.type, current);
+    Object? next;
+    try {
+      next = req.method == 'PUT'
+          ? body
+          : contentType == 'application/json-patch+json'
+          ? _jsonPatch(view, body)
+          : _mergePatch(view, body);
+    } on _PatchFailed catch (e) {
+      return _status(res, 422, 'Invalid', e.message);
+    }
+    if (next is! Map) {
+      return _status(res, 400, 'BadRequest', 'body must be an object');
+    }
+    // PUT tanpa resourceVersion = tanpa syarat; patch yang tidak menyentuhnya
+    // mewarisi milik objek sekarang.
+    final wanted = (next['metadata'] as Map?)?['resourceVersion'];
+    if (wanted != null && wanted != meta['resourceVersion']) return conflict();
+    final updated = scale
+        ? (jsonDecode(jsonEncode(current)) as Map<String, dynamic>
+            ..['spec'] = {
+              ...?(current['spec'] as Map?)?.cast<String, dynamic>(),
+              'replicas': (next['spec'] as Map?)?['replicas'],
+            })
+        : (Map<String, dynamic>.from(next)
+            ..remove('kind')
+            ..remove('apiVersion')
+            ..['metadata'] = {
+              ...(next['metadata'] as Map? ?? const {}).cast<String, dynamic>(),
+              'name': meta['name'],
+              'namespace': ?meta['namespace'],
+              'uid': meta['uid'],
+              'resourceVersion': meta['resourceVersion'],
+            });
+    if (!dry) emit(p.type, updated);
+    final stored = dry ? updated : store[key]!;
+    if (!scale) return _json(res, _withKind(p.type, stored));
+    final m = stored['metadata'] as Map;
+    return _json(res, {
+      ...view,
+      'metadata': {
+        ...view['metadata'] as Map,
+        'resourceVersion': m['resourceVersion'],
+      },
+      'spec': {'replicas': stored['spec']?['replicas']},
+    });
+  }
+
+  Future<void> _create(
+    HttpResponse res,
+    KubeResourceType type,
+    String? namespace,
+    Object? body,
+    bool dry,
+  ) {
+    if (body is! Map || body['metadata'] is! Map) {
+      return _status(res, 400, 'BadRequest', 'object has no metadata');
+    }
+    final o = jsonDecode(jsonEncode(body)) as Map<String, dynamic>;
+    final meta = o['metadata'] as Map;
+    final name = meta['name'];
+    if (name is! String || name.isEmpty) {
+      return _status(res, 422, 'Invalid', 'metadata.name: Required value');
+    }
+    if (type.namespaced) meta['namespace'] = namespace;
+    if (_objects[type]!.containsKey('${namespace ?? ''}/$name')) {
+      return _status(
+        res,
+        409,
+        'AlreadyExists',
+        '${type.plural} "$name" already exists',
+        details: {'name': name, 'group': type.group, 'kind': type.plural},
+      );
+    }
+    o
+      ..remove('kind')
+      ..remove('apiVersion');
+    if (dry) return _json(res, status: 201, _withKind(type, o));
+    emit(type, o, event: 'ADDED');
+    return _json(
+      res,
+      status: 201,
+      _withKind(type, _objects[type]!['${namespace ?? ''}/$name']!),
+    );
+  }
+
+  /// JSON merge patch (RFC 7386); strategic diperlakukan sama.
+  static Object? _mergePatch(Object? target, Object? patch) {
+    if (patch is! Map) return patch;
+    final out = target is Map
+        ? Map<String, dynamic>.from(target)
+        : <String, dynamic>{};
+    patch.forEach((k, v) {
+      if (v == null) {
+        out.remove(k);
+      } else {
+        out['$k'] = _mergePatch(out[k], v);
+      }
+    });
+    return out;
+  }
+
+  /// JSON patch (RFC 6902): `add`, `replace`, `remove`, `test`.
+  static Object? _jsonPatch(Object? target, Object? ops) {
+    if (ops is! List) throw const _PatchFailed('patch must be a list');
+    var doc = jsonDecode(jsonEncode(target));
+    for (final op in ops) {
+      if (op is! Map) throw const _PatchFailed('bad operation');
+      final path = '${op['path']}'
+          .split('/')
+          .skip(1)
+          .map((s) => s.replaceAll('~1', '/').replaceAll('~0', '~'))
+          .toList();
+      if (path.isEmpty) throw const _PatchFailed('empty path');
+      Object? parent = doc;
+      for (final seg in path.take(path.length - 1)) {
+        parent = parent is Map
+            ? parent[seg]
+            : parent is List
+            ? parent[int.parse(seg)]
+            : null;
+        if (parent == null) throw _PatchFailed('path ${op['path']} missing');
+      }
+      final last = path.last;
+      switch (op['op']) {
+        case 'test':
+          final v = parent is Map ? parent[last] : null;
+          if (jsonEncode(v) != jsonEncode(op['value'])) {
+            throw _PatchFailed('test failed at ${op['path']}');
+          }
+        case 'add' || 'replace':
+          if (parent is Map) {
+            if (op['op'] == 'replace' && !parent.containsKey(last)) {
+              throw _PatchFailed('path ${op['path']} missing');
+            }
+            parent[last] = op['value'];
+          } else if (parent is List) {
+            final i = last == '-' ? parent.length : int.parse(last);
+            if (op['op'] == 'add') {
+              parent.insert(i, op['value']);
+            } else {
+              parent[i] = op['value'];
+            }
+          }
+        case 'remove':
+          if (parent is Map) {
+            if (parent.remove(last) == null) {
+              throw _PatchFailed('path ${op['path']} missing');
+            }
+          } else if (parent is List) {
+            parent.removeAt(int.parse(last));
+          }
+        default:
+          throw _PatchFailed('unsupported op ${op['op']}');
+      }
+    }
+    return doc;
   }
 
   // --- Log, exec, port-forward --------------------------------------------

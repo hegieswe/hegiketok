@@ -43,7 +43,14 @@ enum KubeFailureKind {
 }
 
 class KubeFailure implements Exception {
-  KubeFailure(this.kind, this.message, {this.hint, this.status});
+  KubeFailure(
+    this.kind,
+    this.message, {
+    this.hint,
+    this.status,
+    this.causes = const [],
+    this.retryAfter,
+  });
 
   final KubeFailureKind kind;
 
@@ -56,11 +63,47 @@ class KubeFailure implements Exception {
   /// Kode HTTP bila galat datang dari API server.
   final int? status;
 
+  /// Sebab per field dari `details.causes` (mis. validasi 422), berurutan.
+  final List<KubeCause> causes;
+
+  /// Saran server kapan boleh dicoba lagi (429/503: header `Retry-After`
+  /// atau `details.retryAfterSeconds`).
+  final Duration? retryAfter;
+
   /// Pesan + saran dalam satu baris.
   String get full => hint == null ? message : '$message $hint';
 
   @override
   String toString() => full;
+}
+
+/// Satu sebab penolakan dari `Status.details.causes`.
+class KubeCause {
+  const KubeCause({required this.message, this.field, this.reason});
+
+  /// Pesan server untuk sebab ini.
+  final String message;
+
+  /// Mis. `spec.replicas`; null bila sebabnya tidak menyangkut satu field.
+  final String? field;
+
+  /// Mis. `FieldValueInvalid`.
+  final String? reason;
+
+  @override
+  String toString() => field == null ? message : '$field: $message';
+}
+
+/// Permintaan pengubah yang mungkin sudah diterima server, tetapi jawabannya
+/// tidak sampai (koneksi putus atau batas waktu habis setelah body terkirim).
+/// Perubahannya bisa sudah terjadi atau belum; permintaan itu tidak pernah
+/// dikirim ulang otomatis. Objeknya perlu dibaca ulang.
+class MutationUncertain implements Exception {
+  const MutationUncertain(this.failure);
+  final KubeFailure failure;
+
+  @override
+  String toString() => failure.full;
 }
 
 /// Apa yang sedang diminta saat galat terjadi (untuk pesan 403/404).
@@ -93,6 +136,7 @@ class KubeApiException implements Exception {
     this.text,
     this.request,
     this.location,
+    this.retryAfter,
   });
 
   final int statusCode;
@@ -107,6 +151,9 @@ class KubeApiException implements Exception {
 
   /// Header `Location` untuk respons 3xx (hanya host-nya yang ditampilkan).
   final String? location;
+
+  /// Header `Retry-After` (detik), bila ada.
+  final Duration? retryAfter;
 
   String? get reason => status?['reason'] as String?;
 
@@ -271,6 +318,21 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
   final details = e.status?['details'];
   final d = details is Map ? details : const {};
   final serverMsg = e.serverMessage;
+  final causes = [
+    for (final c in d['causes'] is List ? d['causes'] as List : const [])
+      if (c is Map && c['message'] is String)
+        KubeCause(
+          message: c['message'] as String,
+          field: _nonEmpty(_string(c['field'])),
+          reason: _nonEmpty(_string(c['reason'])),
+        ),
+  ];
+  final retrySeconds = d['retryAfterSeconds'];
+  final retryAfter =
+      e.retryAfter ??
+      (retrySeconds is int && retrySeconds > 0
+          ? Duration(seconds: retrySeconds)
+          : null);
 
   final kind = _nonEmpty(d['kind'] as String?) ?? req?.resource;
   // Hanya untuk 403: yang tidak ditemukan (404) adalah pod-nya.
@@ -336,6 +398,18 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
                   'lalu sambungkan ulang dari sini: kubeconfig dibaca lagi dan '
                   'token barunya dipakai.',
         status: code,
+      );
+    case 403 when serverMsg != null && _admissionDenial(serverMsg):
+      // Webhook/kebijakan admission menolak (API server memakai 403 sebagai
+      // kode bawaannya): bukan soal izin RBAC. Pesannya tampil utuh.
+      return KubeFailure(
+        KubeFailureKind.other,
+        'Perubahan ditolak kebijakan cluster: ${_short(serverMsg, _fullMax)}',
+        hint:
+            'Sesuaikan perubahan dengan kebijakan itu, atau tanyakan admin '
+            'cluster.',
+        status: code,
+        causes: causes,
       );
     case 403:
       if (e.status == null) {
@@ -409,7 +483,8 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
             )
           : KubeFailure(
               KubeFailureKind.conflict,
-              'Objek sudah diubah pihak lain sejak terakhir dimuat.',
+              'Objek sudah berubah di server sejak terakhir dimuat, jadi '
+              'perubahan ini tidak diterapkan.',
               hint: 'Muat ulang, lalu ulangi perubahan.',
               status: code,
             );
@@ -425,15 +500,19 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
       return KubeFailure(
         KubeFailureKind.other,
         'Server menolak permintaan'
-        '${serverMsg == null ? '.' : ': ${_short(serverMsg, 300)}'}',
+        '${serverMsg == null ? _causeList(causes) : ': ${_short(serverMsg, _fullMax)}'}',
         status: code,
+        causes: causes,
       );
     case 429:
       return KubeFailure(
         KubeFailureKind.server,
         'API server sedang sibuk (HTTP 429).',
-        hint: 'Tunggu sebentar, lalu coba lagi.',
+        hint: retryAfter == null
+            ? 'Tunggu sebentar, lalu coba lagi.'
+            : 'Coba lagi setelah ${retryAfter.inSeconds} detik.',
         status: code,
+        retryAfter: retryAfter,
       );
   }
   if (code >= 500) {
@@ -443,6 +522,7 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
       '${serverMsg == null ? '.' : ': ${_short(serverMsg)}'}',
       hint: 'Coba lagi sebentar lagi; bila berulang, hubungi admin cluster.',
       status: code,
+      retryAfter: retryAfter,
     );
   }
   return KubeFailure(
@@ -454,3 +534,17 @@ KubeFailure _fromApi(KubeApiException e, KubeContext? context) {
 }
 
 String? _nonEmpty(String? s) => s == null || s.isEmpty ? null : s;
+
+String? _string(Object? v) => v is String ? v : null;
+
+/// Batas pesan penolakan server (validasi, webhook) yang ditampilkan: cukup
+/// untuk pesan sungguhan secara utuh, tetapi tidak membanjiri layar.
+const _fullMax = 4000;
+
+/// Penolakan oleh webhook admission atau ValidatingAdmissionPolicy.
+bool _admissionDenial(String m) =>
+    (m.contains('admission webhook') && m.contains('denied')) ||
+    m.contains('ValidatingAdmissionPolicy');
+
+String _causeList(List<KubeCause> causes) =>
+    causes.isEmpty ? '.' : ': ${causes.join('; ')}';

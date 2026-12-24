@@ -7,8 +7,6 @@
 // berlaku detik itu: tombol yang telanjur aktif tidak membuka apa-apa.
 import 'package:flutter/foundation.dart';
 
-import 'kube_channel.dart' show kubeSegment;
-import 'kube_client.dart' show KubeResourceType;
 import 'protection.dart';
 
 /// Akses ditolak saat izin dipakai. [reason] layak ditampilkan ke pengguna.
@@ -24,55 +22,8 @@ const _expired = 'Izin akses sudah tidak berlaku. Ulangi dari awal.';
 
 final _verb = RegExp(r'^[a-z]+$');
 
-/// Target izin untuk satu permintaan pengubah (aksi `mutate` atau
-/// `destructive`). `KubeClient.mutate` membandingkannya byte demi byte
-/// dengan target [AccessGrant], jadi keduanya harus memanggil fungsi ini
-/// dengan argumen yang sama. Bentuknya:
-///
-///     <verb> <grup>/<versi>/<resource>/<subresource> <namespace>/<nama>
-///
-/// Setiap bagian di-percent-encode (`Uri.encodeComponent`), jadi garis miring
-/// dan spasi di sebuah nama tidak bisa menggeser bagian lain. Grup inti,
-/// tanpa subresource, dan resource tanpa namespace ditulis sebagai bagian
-/// kosong; jumlah bagiannya selalu sama:
-///
-///     delete /v1/pods/ shop/api-0
-///     patch apps/v1/deployments/scale shop/api
-///     patch /v1/nodes/ /k3d-hegilab-agent-1
-///
-/// [verb] adalah verb HTTP/RBAC dalam huruf kecil (`patch`, `delete`,
-/// `create`, `update`). [ArgumentError] bila [verb] bukan huruf kecil saja,
-/// [namespace] diisi untuk resource tanpa namespace atau kosong untuk resource
-/// ber-namespace, atau [name], [namespace], atau [subresource] kosong, `.`,
-/// atau `..`.
-///
-/// Di Produksi yang harus diketik hanya [name] (lihat [KubeAccess.check]).
-String mutationTarget(
-  String verb,
-  KubeResourceType type, {
-  String? namespace,
-  required String name,
-  String? subresource,
-}) {
-  if (!_verb.hasMatch(verb)) throw ArgumentError('Verb tidak sah.');
-  if (type.namespaced != (namespace != null)) {
-    throw ArgumentError(
-      type.namespaced
-          ? '${type.kind} butuh namespace.'
-          : '${type.kind} tidak ber-namespace.',
-    );
-  }
-  final resource = [
-    Uri.encodeComponent(type.group),
-    kubeSegment(type.version),
-    kubeSegment(type.plural),
-    subresource == null ? '' : kubeSegment(subresource),
-  ].join('/');
-  final ns = namespace == null ? '' : kubeSegment(namespace);
-  return '$verb $resource $ns/${kubeSegment(name)}';
-}
-
-/// Nama objek di [target] buatan [mutationTarget]; null bila bukan.
+/// Nama objek di [target] buatan `mutationTarget` (`kube_client.dart`); null
+/// bila bukan.
 String? _mutationName(String target) {
   final parts = target.split(' ');
   if (parts.length != 3 || !_verb.hasMatch(parts[0])) return null;
@@ -87,7 +38,7 @@ String? _mutationName(String target) {
 }
 
 /// Yang harus diketik untuk [a] pada [target] di Produksi: nama objeknya
-/// bila [target] buatan [mutationTarget], selain itu seluruh target.
+/// bila [target] buatan `mutationTarget`, selain itu seluruh target.
 String _nameToType(KubeAction a, String target) => switch (a) {
   KubeAction.mutate || KubeAction.destructive =>
     _mutationName(target) ?? target,
@@ -260,7 +211,8 @@ final class KubeAccess extends ChangeNotifier {
   /// Keputusan saat ini, untuk menggambar tombol. BUKAN izin.
   ///
   /// Untuk `mutate` dan `destructive`, [target] harus buatan
-  /// [mutationTarget]: di Produksi yang diminta diketik hanya nama objeknya.
+  /// `mutationTarget` (`kube_client.dart`): di Produksi yang diminta diketik
+  /// hanya nama objeknya.
   /// Target lain diketik utuh.
   AccessDecision check(KubeAction a, {String? target}) {
     if (_disposed) {
