@@ -622,13 +622,22 @@ class KubectlButton extends StatelessWidget {
 
   final KubectlLauncher launcher;
 
+  static const label = 'Terminal';
+
+  /// Gaya label [KubeActionButton].
+  static const labelStyle = TextStyle(fontSize: 12);
+
+  /// Lebar tetap [KubeActionButton] selain labelnya: bantalan 2 x 10, ikon
+  /// 14 dan jarak 6.
+  static const chromeWidth = 10.0 + 14 + 6 + 10;
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: launcher,
     builder: (context, _) => KubeActionButton(
       key: const Key('kube.kubectl'),
       icon: Icons.laptop_mac_rounded,
-      label: 'Terminal',
+      label: label,
       tooltip:
           'Buka terminal di komputer ini dengan kubectl untuk '
           '${launcher.session.context.name}/${launcher.namespace}',

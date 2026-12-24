@@ -1327,9 +1327,6 @@ class _ClusterViewState extends State<ClusterView> {
   /// Lebar tombol segarkan di judul toolbar (ikon 16 + bantalan).
   static const _refreshWidth = 32.0;
 
-  /// Lebar tombol Terminal di toolbar, dibulatkan ke atas.
-  static const _terminalWidth = 120.0;
-
   /// Ruang paling sempit untuk nama jenis di judul toolbar satu baris.
   static const _minTitleWidth = 90.0;
 
@@ -1360,13 +1357,31 @@ class _ClusterViewState extends State<ClusterView> {
       return w;
     }
 
+    final countTail = 10 + textWidth(count, countStyle) + 12;
+    final refresh = store.polled ? _refreshWidth : 0;
+    // Dengan label status saat ini: penentu kapan jumlah dan status
+    // diringkas (tinggi toolbar tidak berubah karenanya).
     final tail =
-        10 +
-        textWidth(count, countStyle) +
-        12 +
+        countTail +
         _LiveChip.leadWidth(store) +
         textWidth(live.label, _LiveChip.labelStyle) +
-        (store.polled ? _refreshWidth : 0);
+        refresh;
+    // Dengan label status terlebar yang bisa tampil untuk jenis ini: penentu
+    // satu atau dua baris, supaya pergantian "Memuat…" tiap muat ulang tidak
+    // membuat toolbar (dan tabel di bawahnya) melompat.
+    final widestTail =
+        countTail +
+        _LiveChip.maxLeadWidth +
+        _LiveChip.labels(store)
+            .map((l) => textWidth(l, _LiveChip.labelStyle))
+            .reduce(math.max) +
+        refresh;
+    // Lebar tombol Terminal: bantalan, ikon dan jarak tetap, labelnya diukur
+    // (ikut skala teks), ditambah sedikit cadangan untuk garis tepinya.
+    final terminalWidth =
+        KubectlButton.chromeWidth +
+        textWidth(KubectlButton.label, KubectlButton.labelStyle) +
+        2;
     // Judul satu baris boleh dipotong, tetapi tidak lebih sempit dari ini.
     final title = math.min(
       textWidth(
@@ -1456,12 +1471,12 @@ class _ClusterViewState extends State<ClusterView> {
               10 +
               220 +
               10 +
-              (terminal == null ? 0 : _terminalWidth + 10) +
+              (terminal == null ? 0 : terminalWidth + 10) +
               filterWidth;
           // Sempit, atau judul tidak muat di samping pemilih dan saringan:
           // dua baris (judul, lalu namespace + saringan).
           if (c.maxWidth < (terminal == null ? 640 : 740) ||
-              c.maxWidth - right < tail + title) {
+              c.maxWidth - right < widestTail + title) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1699,6 +1714,21 @@ class _LiveChip extends StatelessWidget {
   /// Lebar titik (atau putaran saat memuat) dan jaraknya ke label.
   static double leadWidth(ResourceStore store) =>
       (store.loading ? 10.0 : 7.0) + 6;
+
+  /// [leadWidth] terlebar (putaran saat memuat).
+  static const maxLeadWidth = 10.0 + 6;
+
+  /// Semua label yang bisa ditampilkan [describe] untuk mode [store]
+  /// (dipantau langsung atau dimuat ulang berkala).
+  static List<String> labels(ResourceStore store) => [
+    'Memuat…',
+    if (store.polled) 'Tidak dipantau langsung',
+    'Langsung',
+    'Gagal',
+    'Sebagian',
+    'Usang',
+    'Menunggu',
+  ];
 
   static ({Color color, String label, String tip, bool loading}) describe(
     ResourceStore store,

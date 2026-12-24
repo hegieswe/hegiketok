@@ -8,15 +8,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:nexus_term/src/features/kube/cluster_dock.dart';
 import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/cluster_view.dart';
 import 'package:nexus_term/src/features/hosts/hosts_home.dart';
+import 'package:nexus_term/src/features/kube/kubectl_terminal.dart';
 import 'package:nexus_term/src/features/kube/namespace_picker.dart';
 import 'package:nexus_term/src/features/kube/protection_banner.dart';
 import 'package:nexus_term/src/features/kube/resource_table.dart';
 import 'package:nexus_term/src/features/settings/settings_providers.dart';
 import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
+import 'package:nexus_term/src/kube/kube_access.dart';
 import 'package:nexus_term/src/kube/kube_client.dart' show KubeResourceType;
 import 'package:nexus_term/src/kube/kube_providers.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
@@ -81,6 +84,7 @@ void main() {
     bool globalReadOnly = false,
     double width = 1280,
     double height = 800,
+    KubectlLauncher? kubectl,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = Size(width, height);
@@ -94,6 +98,7 @@ void main() {
             session: s,
             settings: settings ?? s.settings,
             globalReadOnly: globalReadOnly,
+            kubectl: kubectl,
           ),
         ),
       ),
@@ -924,10 +929,13 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('judul toolbar tidak pernah luber: jenis berjamak panjang yang '
-      'tidak dipantau langsung, dengan panel detail terbuka, di banyak lebar', (
-    tester,
-  ) async {
+  /// Jenis berjamak panjang tanpa watch ("Tidak dipantau langsung"), 12
+  /// objek, daftar sudah tampil. [detail]: panel detail dibuka.
+  Future<ClusterSession> openHpa(
+    WidgetTester tester, {
+    bool detail = false,
+    bool terminal = false,
+  }) async {
     const hpa = KubeResourceType(
       group: 'autoscaling',
       version: 'v2',
@@ -946,7 +954,26 @@ void main() {
         },
     ]);
     final s = session();
-    await pumpView(tester, s, width: 1400, height: 800);
+    KubectlLauncher? kubectl;
+    if (terminal) {
+      final access = KubeAccess(
+        level: () => ProtectionLevel.careful,
+        globalReadOnly: () => false,
+        routeIdentity: () => s.routeIdentity,
+      );
+      final dock = DockController();
+      kubectl = KubectlLauncher(
+        session: s,
+        access: access,
+        dock: dock,
+        host: () => throw StateError('tes ini tidak membuka terminal'),
+      );
+      addTearDown(() {
+        kubectl!.dispose();
+        dock.dispose();
+      });
+    }
+    await pumpView(tester, s, width: 1400, height: 800, kubectl: kubectl);
     await pumpUntil(
       tester,
       () => navItem('autoscaling', 'horizontalpodautoscalers')
@@ -963,11 +990,20 @@ void main() {
       () => find.text('hpa-3').evaluate().isNotEmpty,
       reason: 'daftar HPA',
     );
-    await tester.tap(find.text('hpa-3'));
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    if (detail) {
+      await tester.tap(find.text('hpa-3'));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    }
     await pumpReal(tester);
-    // Lebar yang dulu meluberkan judul (pemilih namespace + saringan di satu
-    // baris menyisakan ruang terlalu sempit untuk jumlah dan status).
+    if (terminal) {
+      expect(find.byKey(const Key('kube.kubectl')), findsOneWidget);
+    }
+    return s;
+  }
+
+  /// Lebar-lebar yang dulu meluberkan judul (pemilih namespace + saringan di
+  /// satu baris menyisakan ruang terlalu sempit untuk jumlah dan status).
+  Future<void> sweepWidths(WidgetTester tester) async {
     for (var w = 700.0; w <= 1700; w += 40) {
       tester.view.physicalSize = Size(w, 800);
       await tester.pump();
@@ -975,6 +1011,90 @@ void main() {
       expect(tester.takeException(), isNull, reason: 'lebar $w');
     }
     expect(find.byKey(const Key('kube.title')), findsOneWidget);
+  }
+
+  testWidgets('judul toolbar tidak pernah luber: jenis berjamak panjang yang '
+      'tidak dipantau langsung, dengan panel detail terbuka, di banyak lebar', (
+    tester,
+  ) async {
+    await openHpa(tester, detail: true);
+    await sweepWidths(tester);
+    await finish(tester);
+  });
+
+  testWidgets('judul toolbar tidak pernah luber juga dengan tombol Terminal, '
+      'dengan dan tanpa panel detail, juga dengan teks diperbesar', (
+    tester,
+  ) async {
+    await openHpa(tester, terminal: true);
+    await sweepWidths(tester);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await sweepWidths(tester);
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
+    tester.view.physicalSize = const Size(1400, 800);
+    await tester.pump();
+    await tester.tap(find.text('hpa-3'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpReal(tester);
+    await sweepWidths(tester);
+    await finish(tester);
+  });
+
+  testWidgets('susunan toolbar tidak berganti saat daftar dimuat ulang: '
+      '"Memuat…" yang lebih pendek tidak membuatnya jadi satu baris', (
+    tester,
+  ) async {
+    await openHpa(tester);
+    final filter = find.byKey(const Key('kube.filter'));
+    final title = find.byKey(const Key('kube.title'));
+    bool oneRow() =>
+        (tester.getCenter(filter).dy - tester.getCenter(title).dy).abs() < 12;
+    // Lebar satu baris tersempit saat diam; sedikit di bawahnya dua baris.
+    // Dulu, selama LIST ulang, label "Memuat…" yang jauh lebih pendek
+    // membuat lebar ini cukup untuk satu baris: toolbar dan tabel melompat.
+    double? narrowest;
+    for (var w = 1900.0; w >= 700; w -= 10) {
+      tester.view.physicalSize = Size(w, 800);
+      await tester.pump();
+      if (!oneRow()) break;
+      narrowest = w;
+    }
+    expect(narrowest, isNotNull, reason: 'ada lebar satu baris');
+    final width = narrowest! - 20;
+    tester.view.physicalSize = Size(width, 800);
+    await tester.pump();
+    expect(find.text('Tidak dipantau langsung'), findsOneWidget);
+    expect(oneRow(), isFalse);
+    final filterAt = tester.getTopLeft(filter);
+    final row = find.text('hpa-0');
+    final rowAt = tester.getTopLeft(row);
+
+    api.latency = const Duration(milliseconds: 800);
+    await tester.tap(find.byKey(const Key('kube.refresh')));
+    // Awal LIST sendiri tidak memberi tahu tampilan; pembangunan ulang apa
+    // pun selama LIST (di sini: mengetik di saringan) menampilkan "Memuat…".
+    await tester.enterText(
+      find.descendant(of: filter, matching: find.byType(EditableText)),
+      'hpa',
+    );
+    await pumpUntil(
+      tester,
+      () => find.text('Memuat…').evaluate().isNotEmpty,
+      reason: 'muat ulang mulai',
+    );
+    expect(oneRow(), isFalse, reason: 'selama memuat, lebar $width');
+    expect(tester.getTopLeft(filter), filterAt);
+    expect(tester.getTopLeft(row), rowAt, reason: 'tabel tidak bergeser');
+    await pumpUntil(
+      tester,
+      () => find.text('Tidak dipantau langsung').evaluate().isNotEmpty,
+      reason: 'muat ulang selesai',
+    );
+    api.latency = Duration.zero;
+    expect(oneRow(), isFalse);
+    expect(tester.getTopLeft(row), rowAt);
+    expect(tester.takeException(), isNull);
     await finish(tester);
   });
 }
