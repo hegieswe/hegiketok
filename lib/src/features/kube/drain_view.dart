@@ -566,7 +566,7 @@ class DrainDockItem extends ChangeNotifier implements DockItem {
 
   @override
   String get title => switch (run.phase) {
-    DrainPhase.done when run.remaining.isEmpty =>
+    DrainPhase.done when run.clean =>
       'Drain ${run.nodeName}: selesai',
     DrainPhase.done ||
     DrainPhase.timedOut ||
@@ -665,12 +665,8 @@ class _DrainProgressViewState extends State<DrainProgressView> {
   Widget build(BuildContext context) {
     final run = _run;
     final states = run.states;
-    final done = states.values
-        .where(
-          (s) =>
-              s.phase == PodDrainPhase.evicted || s.phase == PodDrainPhase.gone,
-        )
-        .length;
+    // Diganti pod di node lain juga sudah ditangani.
+    final done = run.handled;
     return Focus(
       focusNode: widget.item.focusNode,
       child: Column(
@@ -711,7 +707,7 @@ class _DrainProgressViewState extends State<DrainProgressView> {
       run.cancelRequested
           ? 'Membatalkan: menunggu permintaan yang sedang dikirim…'
           : 'Mengevakuasi pod',
-    DrainPhase.done when run.remaining.isEmpty => 'Selesai',
+    DrainPhase.done when run.clean => 'Selesai',
     DrainPhase.done => 'Selesai dengan sisa',
     DrainPhase.cancelled => 'Dibatalkan',
     DrainPhase.timedOut => 'Berhenti: batas waktu habis',
@@ -720,7 +716,7 @@ class _DrainProgressViewState extends State<DrainProgressView> {
   };
 
   Color _phaseColor(DrainRun run) => switch (run.phase) {
-    DrainPhase.done when run.remaining.isEmpty => AppTheme.success,
+    DrainPhase.done when run.clean => AppTheme.success,
     DrainPhase.done ||
     DrainPhase.cancelled ||
     DrainPhase.timedOut => AppTheme.warning,

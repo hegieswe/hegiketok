@@ -373,7 +373,7 @@ void main() {
       expect(item()!.run.phase, DrainPhase.done, reason: item()!.run.note);
       await pumpReal(tester);
       expect(find.byKey(const Key('kube.drain.result')), findsOneWidget);
-      expect(find.textContaining('Semua pod sudah dievakuasi'), findsOneWidget);
+      expect(find.textContaining('Eviction diterima untuk semua pod'), findsOneWidget);
       expect(
         find.byKey(const Key('kube.drain.pod.shop/web-1')),
         findsOneWidget,

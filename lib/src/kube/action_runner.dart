@@ -228,6 +228,12 @@ class ActionRunner extends ChangeNotifier {
   /// Judul aksi yang sedang berjalan.
   String? get runningTitle => _running;
 
+  /// Yang berjalan adalah persetujuan bercakupan ([approveScoped]) yang
+  /// sudah diserahkan ke pemanggilnya (drain): ia punya tampilan dan
+  /// peringatan tutupnya sendiri di dock.
+  bool get scopedBusy => _scopedOpen;
+  bool _scopedOpen = false;
+
   /// Cluster tab ini sedang bertingkat Produksi: tampilan aksi ditandai
   /// merah.
   bool get production => _access.production;
@@ -838,6 +844,7 @@ class ScopedApproval {
     this._client,
   ) {
     _runner._access.addListener(_watch);
+    _runner._scopedOpen = true;
   }
 
   final ActionRunner _runner;
@@ -966,12 +973,50 @@ class ScopedApproval {
     return go != null && deniedReason == null;
   }
 
+  /// Baca [type] bernama [name] (GET, tanpa izin pengubah), untuk
+  /// memastikan jawaban yang meragukan (mis. 409 eviction); null bila sudah
+  /// tidak ada. Galat lain dilempar sebagai [KubeFailure].
+  Future<Map<String, dynamic>?> read(
+    KubeResourceType type, {
+    String? namespace,
+    required String name,
+  }) async {
+    try {
+      return await _client.getJson(
+        type.path(namespace: namespace, name: name),
+      );
+    } catch (e) {
+      final f = ActionRunner._failureOf(e);
+      if (f.kind == KubeFailureKind.notFound) return null;
+      throw f;
+    }
+  }
+
+  /// Semua [type] dengan [fieldSelector] (LIST, tanpa izin pengubah).
+  Future<List<Map<String, dynamic>>> list(
+    KubeResourceType type, {
+    String? fieldSelector,
+  }) async {
+    try {
+      return [
+        await for (final page in _client.listPages(
+          type,
+          fieldSelector: fieldSelector,
+        ))
+          ...page.items,
+      ];
+    } catch (e) {
+      throw ActionRunner._failureOf(e);
+    }
+  }
+
   /// Akhiri persetujuan: sewanya gugur, dan tab boleh menjalankan aksi lain.
   void close() {
     if (_closed) return;
     _closed = true;
     _lease.revoke();
     _runner._access.removeListener(_watch);
+    _runner._scopedOpen = false;
     _runner._running = null;
     _runner._notify();
   }

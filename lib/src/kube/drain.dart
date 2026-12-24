@@ -465,6 +465,20 @@ class DrainRun extends ChangeNotifier {
 
   final _states = <PodRef, PodDrainState>{};
 
+  /// Pod yang tidak boleh dicoba sebelum waktu ini ([elapsed]): 429 bukan
+  /// PDB dengan `Retry-After` lebih lama dari [retryDelay].
+  final _notBefore = <PodRef, Duration>{};
+
+  /// Pod yang muncul di node setelah rencana dibuat (dilihat sesudah cordon
+  /// dan di akhir): tidak dievakuasi, karena tidak ada di rencana yang
+  /// disetujui, tetapi dilaporkan.
+  List<PodRef> get newcomers => List.unmodifiable(_newcomers.values);
+  final _newcomers = <String, PodRef>{};
+
+  /// Daftar pod di node tidak bisa dibaca ulang; pesannya.
+  String? get newcomerProblem => _newcomerProblem;
+  String? _newcomerProblem;
+
   /// Keadaan tiap pod yang dievakuasi, urut seperti rencananya.
   Map<PodRef, PodDrainState> get states => Map.unmodifiable(_states);
 
@@ -495,6 +509,21 @@ class DrainRun extends ChangeNotifier {
     DrainPhase.denied,
     DrainPhase.failed,
   }.contains(_phase);
+
+  /// Selesai tanpa sisa: semua pod di rencana ditangani dan tidak ada pod
+  /// baru di node (atau daftarnya tidak terbaca).
+  bool get clean =>
+      remaining.isEmpty && _newcomers.isEmpty && _newcomerProblem == null;
+
+  /// Pod yang hasilnya tidak pasti (tidak dikirim ulang).
+  List<PodRef> get uncertain => [
+    for (final e in _states.entries)
+      if (e.value.phase == PodDrainPhase.uncertain) e.key,
+  ];
+
+  /// Pod yang eviction-nya diterima, sudah tidak ada, atau sudah diganti pod
+  /// di node lain.
+  int get handled => _states.length - remaining.length;
 
   /// Pod yang belum berhasil dievakuasi: tidak dikirim, ditolak, atau tidak
   /// pasti.
@@ -561,6 +590,15 @@ class DrainRun extends ChangeNotifier {
     }
     try {
       await _drive(c, approval, cordon, specs);
+    } catch (e) {
+      // Galat yang tidak terduga tidak boleh meninggalkan drain "berjalan"
+      // selamanya, atau tab sibuk sampai ditutup.
+      _markRemaining('Tidak dikirim: drain berhenti karena galat.');
+      _end(
+        DrainPhase.failed,
+        'Drain berhenti karena galat ($e).'
+        '${_cordoned ? ' Node $nodeName tetap di-cordon.' : ''}',
+      );
     } finally {
       approval.close();
       _notify();
@@ -581,6 +619,9 @@ class DrainRun extends ChangeNotifier {
       return _end(_phaseOf(f), 'Dry-run cordon tidak berhasil: ${_why(f)}');
     }
     final ready = <PodRef, ScopedStep>{};
+    // Peringatan server dari dry-run eviction tiap pod (mis. kebijakan dalam
+    // mode warn), ditampilkan di langkah 2 bersama peringatan cordon.
+    final warnings = [...cordonStep.dry!.warnings];
     for (final p in specs.keys) {
       if (_cancelled) return _cancelEnd();
       _put(p, const PodDrainState(PodDrainPhase.checking));
@@ -590,13 +631,27 @@ class DrainRun extends ChangeNotifier {
         _markRemaining('Tidak dikirim: izin berhenti berlaku.');
         return _end(DrainPhase.denied, reason);
       }
-      if (step.failure case ActionFailed(failure: final f)) {
-        _put(p, _refusedState(f, dryRun: true, previous: 0));
+      if (step.failure case final ActionFailed r) {
+        _put(
+          p,
+          _withLog(
+            await _refusedState(approval, p, r.failure, dryRun: true),
+            r,
+          ),
+        );
       } else if (step.failure != null) {
         _put(p, const PodDrainState(PodDrainPhase.failed));
       } else {
         ready[p] = step;
-        _put(p, const PodDrainState(PodDrainPhase.checked));
+        final w = step.dry!.warnings;
+        warnings.addAll([for (final x in w) '${p.label}: $x']);
+        _put(
+          p,
+          PodDrainState(
+            PodDrainPhase.checked,
+            message: w.isEmpty ? null : 'Peringatan server: ${w.join(' · ')}',
+          ),
+        );
       }
     }
     if (_cancelled) return _cancelEnd();
@@ -607,7 +662,11 @@ class DrainRun extends ChangeNotifier {
     final go = await approval.confirmDryRun(
       c,
       _reviewSpec(approval.spec),
-      cordonStep.dry!,
+      MutationResult(
+        object: cordonStep.dry!.object,
+        warnings: warnings,
+        dryRun: true,
+      ),
     );
     if (!go || _cancelled) {
       _markRemaining('Tidak dikirim.');
@@ -624,7 +683,11 @@ class DrainRun extends ChangeNotifier {
     // 3. Cordon.
     _set(DrainPhase.cordoning);
     _startedAt = _clock();
-    switch (await cordonStep.apply()) {
+    final cordoned = await cordonStep.apply();
+    if (cordoned.logProblem case final problem?) {
+      _cordonLogProblem = problem;
+    }
+    switch (cordoned) {
       case ActionDone():
         _cordoned = true;
       case ActionDenied(:final reason):
@@ -643,6 +706,10 @@ class DrainRun extends ChangeNotifier {
         return _end(DrainPhase.failed, 'Cordon gagal: ${_why(r)}');
     }
 
+    // Pod yang dijadwalkan ke node selagi dialog terbuka (sebelum cordon)
+    // tidak ada di rencana: dilaporkan, tidak dievakuasi.
+    await _findNewcomers(approval);
+
     // 4. Eviction, bergiliran; yang ditahan 429 dicoba lagi di putaran
     //    berikutnya sesudah jeda, jadi satu PDB tidak menahan pod lain.
     _set(DrainPhase.evicting);
@@ -655,6 +722,7 @@ class DrainRun extends ChangeNotifier {
       for (final p in pending) {
         if (_cancelled) return _cancelEnd();
         if (_overdue) return _timeoutEnd();
+        if (_notBefore[p] case final at? when elapsed < at) continue;
         final stop = await _attempt(approval, p, specs[p]!, ready.remove(p));
         if (stop != null) {
           _markRemaining('Tidak dikirim: izin berhenti berlaku.');
@@ -667,15 +735,72 @@ class DrainRun extends ChangeNotifier {
       if (_cancelled) return _cancelEnd();
       if (_overdue) return _timeoutEnd();
     }
-    final bad = remaining.length;
-    _end(
-      DrainPhase.done,
-      bad == 0
-          ? 'Semua pod sudah dievakuasi. Node $nodeName tetap di-cordon sampai '
-                'di-uncordon.'
-          : '$bad pod tidak berhasil dievakuasi; lihat daftarnya. Node '
-                '$nodeName tetap di-cordon.',
-    );
+    await _findNewcomers(approval);
+    _end(DrainPhase.done, _doneNote());
+  }
+
+  String? _cordonLogProblem;
+
+  /// Ringkasan akhir: eviction yang diterima (pod mungkin masih berhenti),
+  /// yang tidak pasti dan yang gagal dipisah, lalu pod yang baru muncul.
+  String _doneNote() {
+    final unsure = uncertain;
+    final failed = remaining.length - unsure.length;
+    final fresh = newcomers;
+    String names(List<PodRef> l) => l.map((p) => p.label).join(', ');
+    return [
+      if (failed == 0 && unsure.isEmpty)
+        _states.isEmpty
+            ? 'Tidak ada pod yang perlu dievakuasi.'
+            : 'Eviction diterima untuk semua pod di rencana; pod mungkin '
+                  'masih berhenti.'
+      else ...[
+        if (failed > 0)
+          '$failed pod tidak berhasil dievakuasi; lihat daftarnya.',
+        if (unsure.isNotEmpty)
+          '${unsure.length} pod tidak pasti (tidak dikirim ulang): '
+              '${names(unsure)}.',
+      ],
+      if (fresh.isNotEmpty)
+        '${fresh.length} pod baru muncul di node setelah rencana dibuat dan '
+            'tidak dievakuasi: ${names(fresh)}. Jalankan drain lagi untuk '
+            'rencana baru.',
+      ?_newcomerProblem,
+      if (_cordonLogProblem case final problem?) 'Catatan aksi: $problem',
+      'Node $nodeName tetap di-cordon sampai di-uncordon.',
+    ].join(' ');
+  }
+
+  /// Daftar ulang pod di node; yang tidak ada di rencana masuk [newcomers].
+  Future<void> _findNewcomers(ScopedApproval approval) async {
+    final known = {
+      for (final p in [
+        ...plan.evict,
+        ...plan.skippedDaemonSet,
+        ...plan.skippedMirror,
+        ...plan.blockedUnmanaged,
+      ])
+        p.uid,
+    };
+    try {
+      final now = planDrain(
+        nodeName,
+        await approval.list(_podType, fieldSelector: 'spec.nodeName=$nodeName'),
+      );
+      _newcomerProblem = null;
+      // Pengganti bernama sama sudah dilaporkan di baris pod-nya.
+      final planned = {for (final p in _states.keys) p.label};
+      for (final p in [...now.evict, ...now.blockedUnmanaged]) {
+        if (!known.contains(p.uid) && !planned.contains(p.label)) {
+          _newcomers[p.uid] = p;
+        }
+      }
+    } on KubeFailure catch (f) {
+      _newcomerProblem =
+          'Daftar pod di node tidak bisa dibaca ulang (${f.message}), jadi pod '
+          'yang baru muncul sesudah rencana dibuat tidak diperiksa.';
+    }
+    _notify();
   }
 
   /// Satu percobaan [p]; alasan bila izin berhenti (drain dihentikan).
@@ -702,8 +827,20 @@ class DrainRun extends ChangeNotifier {
         _put(p, before);
         return reason;
       }
-      if (step.failure case ActionFailed(failure: final f)) {
-        _put(p, _refusedState(f, dryRun: true, previous: before.attempts));
+      if (step.failure case final ActionFailed r) {
+        _put(
+          p,
+          _withLog(
+            await _refusedState(
+              approval,
+              p,
+              r.failure,
+              dryRun: true,
+              previous: before.attempts,
+            ),
+            r,
+          ),
+        );
         return null;
       }
       if (step.failure != null) {
@@ -731,10 +868,13 @@ class DrainRun extends ChangeNotifier {
       case ActionDone():
         _put(
           p,
-          PodDrainState(
-            PodDrainPhase.evicted,
-            attempts: attempts,
-            message: 'Dievakuasi; pod sedang berhenti.',
+          _withLog(
+            PodDrainState(
+              PodDrainPhase.evicted,
+              attempts: attempts,
+              message: 'Eviction diterima; pod sedang berhenti.',
+            ),
+            r,
           ),
         );
       case ActionDenied(:final reason):
@@ -753,44 +893,91 @@ class DrainRun extends ChangeNotifier {
             : _str(_map(current['metadata'])['uid']);
         _put(
           p,
-          PodDrainState(
-            PodDrainPhase.uncertain,
-            attempts: attempts,
-            message: gone || (now != null && now != p.uid)
-                ? 'Eviction terkirim tetapi jawabannya tidak sampai. Pod-nya '
-                      'kini sudah tidak ada (atau sudah diganti), jadi '
-                      'kemungkinan sudah dievakuasi. Tidak dikirim ulang.'
-                : 'Eviction terkirim tetapi jawabannya tidak sampai, jadi '
-                      'tidak bisa dipastikan. Tidak dikirim ulang; lihat '
-                      'pod-nya.',
+          _withLog(
+            PodDrainState(
+              PodDrainPhase.uncertain,
+              attempts: attempts,
+              message: gone || (now != null && now != p.uid)
+                  ? 'Eviction terkirim tetapi jawabannya tidak sampai. '
+                        'Pod-nya kini sudah tidak ada (atau sudah diganti), '
+                        'jadi kemungkinan sudah dievakuasi. Tidak dikirim '
+                        'ulang.'
+                  : 'Eviction terkirim tetapi jawabannya tidak sampai, jadi '
+                        'tidak bisa dipastikan. Tidak dikirim ulang; lihat '
+                        'pod-nya.',
+            ),
+            r,
           ),
         );
       case ActionFailed(:final failure):
-        _put(p, _refusedState(failure, dryRun: false, previous: attempts));
+        _put(
+          p,
+          _withLog(
+            await _refusedState(
+              approval,
+              p,
+              failure,
+              dryRun: false,
+              previous: attempts,
+            ),
+            r,
+          ),
+        );
       case ActionCancelled():
-        _put(p, PodDrainState(PodDrainPhase.notSent, attempts: attempts));
+        // Tidak ada yang dikirim.
+        _put(
+          p,
+          PodDrainState(PodDrainPhase.notSent, attempts: before.attempts),
+        );
     }
     return null;
   }
 
-  /// Keadaan pod setelah server menolak [f].
-  PodDrainState _refusedState(
+  /// [s] dengan pesan catatan aksi yang gagal ditulis dari [r], bila ada.
+  static PodDrainState _withLog(PodDrainState s, ActionResult r) {
+    final problem = r.logProblem;
+    if (problem == null) return s;
+    return PodDrainState(
+      s.phase,
+      message: [?s.message, 'Catatan aksi: $problem'].join(' '),
+      pdb: s.pdb,
+      attempts: s.attempts,
+    );
+  }
+
+  /// Keadaan pod [p] setelah server menolak [f]. 409 tidak selalu berarti
+  /// prasyarat uid gagal (eviction juga menjawab 409 saat PDB atau pod-nya
+  /// berubah bersamaan), jadi pod-nya dibaca ulang dulu.
+  Future<PodDrainState> _refusedState(
+    ScopedApproval approval,
+    PodRef p,
     KubeFailure f, {
     required bool dryRun,
-    required int previous,
-  }) {
+    int previous = 0,
+  }) async {
+    final wait = 'dicoba lagi tiap ${retryDelay.inSeconds} detik';
     if (f.status == 429) {
       final pdb = pdbNameOf(f);
-      final wait = 'dicoba lagi tiap ${retryDelay.inSeconds} detik';
+      final blocked = _pdbBlocked(f);
+      final after = f.retryAfter;
+      final longer = !blocked && after != null && after > retryDelay;
+      if (longer) {
+        _notBefore[p] = elapsed + after;
+      } else {
+        _notBefore.remove(p);
+      }
       return PodDrainState(
         PodDrainPhase.waiting,
         attempts: previous,
         pdb: pdb,
-        message: _pdbBlocked(f)
+        message: blocked
             ? pdb == null
                   ? 'Ditahan PodDisruptionBudget (namanya tidak disebut '
                         'server); $wait.'
                   : 'Ditahan PodDisruptionBudget $pdb; $wait.'
+            : longer
+            ? 'API server sedang sibuk (HTTP 429); dicoba lagi dalam '
+                  '${after.inSeconds} detik, sesuai permintaan server.'
             : 'API server sedang sibuk (HTTP 429); $wait.',
       );
     }
@@ -802,12 +989,52 @@ class DrainRun extends ChangeNotifier {
       );
     }
     if (f.kind == KubeFailureKind.conflict) {
+      final Map<String, dynamic>? now;
+      try {
+        now = await approval.read(_podType, namespace: p.namespace, name: p.name);
+      } on KubeFailure catch (e) {
+        return PodDrainState(
+          PodDrainPhase.failed,
+          attempts: previous,
+          message:
+              'Server menjawab konflik (HTTP 409) dan pod-nya tidak bisa '
+              'dibaca ulang (${e.message}), jadi tidak bisa dipastikan sudah '
+              'pergi. Lihat pod-nya.',
+        );
+      }
+      if (now == null) {
+        return PodDrainState(
+          PodDrainPhase.gone,
+          attempts: previous,
+          message: 'Pod-nya sudah tidak ada.',
+        );
+      }
+      final meta = _map(now['metadata']);
+      if (_str(meta['uid']) == p.uid) {
+        return PodDrainState(
+          PodDrainPhase.waiting,
+          attempts: previous,
+          message:
+              'Server menjawab konflik (HTTP 409) karena pod atau '
+              'PodDisruptionBudget-nya sedang berubah; $wait.',
+        );
+      }
+      if (_str(_map(now['spec'])['nodeName']) == nodeName) {
+        return PodDrainState(
+          PodDrainPhase.failed,
+          attempts: previous,
+          message:
+              'Diganti pod baru bernama sama yang masih di node ini; tidak '
+              'dievakuasi karena bukan bagian rencana. Jalankan drain lagi '
+              'untuk rencana baru.',
+        );
+      }
       return PodDrainState(
         PodDrainPhase.replaced,
         attempts: previous,
         message:
-            'Pod ini sudah diganti pod baru bernama sama, jadi tidak '
-            'dievakuasi.',
+            'Pod ini sudah diganti pod baru bernama sama di node lain, jadi '
+            'tidak dievakuasi.',
       );
     }
     return PodDrainState(
@@ -970,7 +1197,7 @@ List<String> drainPlanLines(DrainPlan plan, {required bool includeUnmanaged}) {
     if (targets.isEmpty)
       'Tidak ada pod yang perlu dievakuasi; node hanya di-cordon.'
     else
-      'Dievakuasi (${targets.length}): ${names(targets)}.',
+      'Akan dievakuasi (${targets.length}): ${names(targets)}.',
     if (plan.skippedDaemonSet.isNotEmpty)
       'Dilewati, milik DaemonSet (${plan.skippedDaemonSet.length}): '
           '${names(plan.skippedDaemonSet)}.',
@@ -982,5 +1209,9 @@ List<String> drainPlanLines(DrainPlan plan, {required bool includeUnmanaged}) {
           '(${plan.blockedUnmanaged.length}): ${names(plan.blockedUnmanaged)}.',
     if (lost.isNotEmpty)
       'Data emptyDir hilang (${lost.length}): ${names(lost)}.',
+    if (plan.evict.isNotEmpty)
+      'Pengendali pod tidak diperiksa masih ada: pod yang pengendalinya '
+          'sudah dihapus tetap dievakuasi dan tidak dibuat ulang (kubectl '
+          'drain menolaknya tanpa --force).',
   ];
 }

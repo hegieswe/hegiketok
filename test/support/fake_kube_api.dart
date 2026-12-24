@@ -944,6 +944,14 @@ class FakeKubeApi {
   /// (nilai mentah, mis. `299 - "pesan"`).
   final mutationWarnings = <String>[];
 
+  /// Header `Warning` tambahan untuk permintaan pengubah tertentu saja (mis.
+  /// dry-run eviction satu pod), sesudah [mutationWarnings].
+  List<String> Function(FakeMutation m)? warningsFor;
+
+  /// Header tambahan untuk jawaban permintaan pengubah tertentu (mis.
+  /// `Retry-After` pada 429 untuk satu pod), juga untuk [replyTo].
+  Map<String, String> Function(FakeMutation m)? headersFor;
+
   /// Permintaan pengubah berikutnya: body dibaca habis, lalu koneksi diputus
   /// tanpa jawaban, seperti API server atau proxy yang mati setelah
   /// menerima permintaan. Tidak diterapkan. Sekali pakai.
@@ -1032,9 +1040,13 @@ class FakeKubeApi {
       s.destroy();
       return;
     }
-    for (final w in mutationWarnings) {
+    for (final w in [
+      ...mutationWarnings,
+      ...?warningsFor?.call(mutations.last),
+    ]) {
       res.headers.add('warning', w);
     }
+    headersFor?.call(mutations.last).forEach(res.headers.set);
     final reject = _rejectNext;
     if (reject != null) {
       _rejectNext = null;

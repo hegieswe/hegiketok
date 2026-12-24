@@ -396,6 +396,9 @@ void main() {
       ]);
       expect(refused, isNull);
       expect(runner.busy, isTrue);
+      // Drain punya item dock sendiri: tidak disebut dua kali saat tab
+      // ditutup.
+      expect(runner.scopedBusy, isTrue);
       final outside = PodRef(
         namespace: 'team-a',
         name: 'lain',
@@ -416,6 +419,7 @@ void main() {
       );
       approval.close();
       expect(runner.busy, isFalse);
+      expect(runner.scopedBusy, isFalse);
       // Setelah ditutup, pod di rencana pun ditolak.
       expect(
         (await approval.dryRun(evictionSpec(plan0.evict.first, node: _node)))
@@ -707,11 +711,161 @@ void main() {
         final s = run.states.entries
             .firstWhere((e) => e.key.name == 'web-2')
             .value;
-        expect(s.phase, PodDrainPhase.replaced);
+        // Penggantinya masih di node ini: bukan "sudah ditangani".
+        expect(s.phase, PodDrainPhase.failed);
+        expect(s.message, contains('masih di node ini'));
+        expect(run.remaining.map((p) => p.name), contains('web-2'));
+        expect(run.note, contains('tidak berhasil dievakuasi'));
+        expect(run.note, isNot(contains('semua pod')));
         expect(realEvictions('web-2'), isEmpty);
         expect(api.object(_pods, 'shop', 'web-2'), isNotNull);
       },
     );
+
+    test('pod diganti pod baru di node lain: 409, dibaca ulang, diganti '
+        '(sudah ditangani)', () async {
+      final p = plan();
+      api.emit(_pods, api.object(_pods, 'shop', 'web-2')!, event: 'DELETED');
+      api.emit(
+        _pods,
+        _pod('web-2', node: 'worker-2', owner: _owner('ReplicaSet', 'web-7d'))
+          ..['metadata'].remove('uid'),
+      );
+      final run = DrainRun(
+        runner,
+        p,
+        node: node(),
+        includeUnmanaged: false,
+        allowEmptyDir: false,
+      );
+      await run.start(_Ctx());
+      final s = run.states.entries
+          .firstWhere((e) => e.key.name == 'web-2')
+          .value;
+      expect(s.phase, PodDrainPhase.replaced);
+      expect(run.remaining, isEmpty);
+      expect(run.handled, 3);
+    });
+
+    test('409 tanpa teks UID untuk pod yang masih sama: dibaca ulang, '
+        'ditunggu dan dicoba lagi, bukan dianggap diganti', () async {
+      var conflicts = 1;
+      api.replyTo = (m) {
+        if (!m.dryRun && _isEviction(m, 'web-1') && conflicts > 0) {
+          conflicts--;
+          return (
+            code: 409,
+            reason: 'Conflict',
+            message:
+                'Operation cannot be fulfilled on poddisruptionbudgets.policy '
+                '"web-pdb": the object has been modified; please apply your '
+                'changes to the latest version and try again',
+            details: null,
+          );
+        }
+        return null;
+      };
+      final run = drain();
+      await run.start(_Ctx());
+      expect(run.phase, DrainPhase.done, reason: run.note);
+      final s = run.states.entries
+          .firstWhere((e) => e.key.name == 'web-1')
+          .value;
+      expect(s.phase, PodDrainPhase.evicted);
+      expect(realEvictions('web-1'), hasLength(2));
+      expect(run.remaining, isEmpty);
+    });
+
+    test('pod yang dijadwalkan ke node setelah rencana dibuat: dilaporkan, '
+        'tidak dievakuasi', () async {
+      final p = plan();
+      // Muncul selagi dialog izin terbuka (sebelum cordon).
+      ui.answers.add((d) {
+        api.addObjects(_pods, [
+          _pod('baru-1', owner: _owner('ReplicaSet', 'web-7d')),
+        ]);
+        return const Clicked();
+      });
+      final run = DrainRun(
+        runner,
+        p,
+        node: node(),
+        includeUnmanaged: false,
+        allowEmptyDir: false,
+        retryDelay: const Duration(milliseconds: 30),
+      );
+      await run.start(_Ctx());
+      expect(run.phase, DrainPhase.done, reason: run.note);
+      // team-a/lain sengaja tidak ada di rencana fixture ini, jadi ikut
+      // terlapor; pod di rencana tidak.
+      expect(run.newcomers.map((p) => p.name), containsAll(['baru-1']));
+      expect(
+        run.newcomers.map((p) => p.name),
+        isNot(anyOf(contains('web-1'), contains('web-2'), contains('api-0'))),
+      );
+      expect(run.note, contains('pod baru muncul di node'));
+      expect(run.note, contains('shop/baru-1'));
+      expect(realEvictions('baru-1'), isEmpty);
+      expect(api.object(_pods, 'shop', 'baru-1'), isNotNull);
+    });
+
+    test('peringatan server dari dry-run eviction tiap pod tampil di langkah '
+        '2, dengan nama pod-nya', () async {
+      api.warningsFor = (m) => m.dryRun && _isEviction(m, 'web-2')
+          ? const ['299 - "kebijakan: replika terakhir payments"']
+          : const [];
+      final run = drain();
+      await run.start(_Ctx());
+      final step2 = ui.asked.firstWhere((a) => a.$3 != null).$3!;
+      expect(
+        step2.warnings,
+        contains('shop/web-2: kebijakan: replika terakhir payments'),
+      );
+      expect(run.phase, DrainPhase.done, reason: run.note);
+    });
+
+    test('429 bukan PDB dengan Retry-After lebih lama: pod itu menunggu '
+        'selama itu, pod lain tidak', () async {
+      var t = Duration.zero;
+      var refused = 1;
+      api.replyTo = (m) {
+        if (m.dryRun && _isEviction(m, 'web-1') && refused > 0) {
+          refused--;
+          return (
+            code: 429,
+            reason: 'TooManyRequests',
+            message: 'too many requests',
+            details: {'retryAfterSeconds': 1},
+          );
+        }
+        return null;
+      };
+      final run = drain(
+        retryDelay: const Duration(milliseconds: 30),
+        clock: () => t,
+      );
+      final done = run.start(_Ctx());
+      // Jam palsu maju sedikit tiap putaran; web-1 baru dicoba lagi setelah
+      // 1 detik.
+      while (!run.finished) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        if (run.states.entries
+            .where((e) => e.key.name == 'web-1')
+            .any((e) => e.value.phase == PodDrainPhase.waiting)) {
+          expect(
+            run.states.entries
+                .firstWhere((e) => e.key.name == 'web-1')
+                .value
+                .message,
+            contains('1 detik'),
+          );
+        }
+        t += const Duration(milliseconds: 100);
+      }
+      await done;
+      expect(run.phase, DrainPhase.done, reason: run.note);
+      expect(t, greaterThanOrEqualTo(const Duration(seconds: 1)));
+    });
 
     test('pod tanpa pengendali belum dicentang: tidak dimulai, tidak ada '
         'yang dikirim', () async {
