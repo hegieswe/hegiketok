@@ -35,9 +35,12 @@ class EditBase {
     Map<String, dynamic> raw, {
     String? apiVersion,
     String? kind,
-  }) : this._(_shownOf(raw, apiVersion, kind));
+  }) : this._(
+         _shownOf(raw, apiVersion, kind),
+         hiddenAnnotations: _hasLastApplied(raw),
+       );
 
-  EditBase._(this.shown)
+  EditBase._(this.shown, {required this.hiddenAnnotations})
     : text = toYaml(shown),
       resourceVersion = _meta(shown, 'resourceVersion') ?? '',
       secret = isSecret(
@@ -47,6 +50,17 @@ class EditBase {
 
   /// Objek yang dilihat dan diedit pengguna. Jangan diubah.
   final Map<String, dynamic> shown;
+
+  /// `metadata.annotations` di server memuat anotasi yang tidak tampil
+  /// (last-applied). Menghapus seluruh blok anotasi lalu tidak boleh menjadi
+  /// `annotations: null`, yang ikut menghapus anotasi tersembunyi itu.
+  final bool hiddenAnnotations;
+
+  static bool _hasLastApplied(Map<String, dynamic> raw) {
+    final m = raw['metadata'];
+    final a = m is Map ? m['annotations'] : null;
+    return a is Map && a.containsKey(_lastApplied);
+  }
 
   /// [shown] sebagai YAML: isi awal editor.
   final String text;
@@ -262,6 +276,31 @@ EditCheck checkEdit(EditBase base, String edited) {
   }
 
   final patch = _mergeDiff(shown, obj);
+  // Peta yang anaknya disembunyikan tidak pernah dihapus utuh: hanya kunci
+  // yang dilihat pengguna yang jadi null. Satu-satunya peta seperti itu yang
+  // bisa dihapus adalah metadata.annotations (status dan managedFields ada
+  // di akar dan di metadata, yang tidak bisa dihapus: metadata.name wajib).
+  if (base.hiddenAnnotations && patch['metadata'] is Map) {
+    final pm = patch['metadata'] as Map<String, dynamic>;
+    if (pm.containsKey('annotations')) {
+      final a = pm['annotations'];
+      if (a == null) {
+        final seen = (shown['metadata'] as Map?)?['annotations'];
+        pm['annotations'] = {
+          if (seen is Map)
+            for (final k in seen.keys) '$k': null,
+        };
+        if ((pm['annotations'] as Map).isEmpty) pm.remove('annotations');
+        if (pm.isEmpty) patch.remove('metadata');
+      } else if (a is! Map) {
+        return EditInvalid(
+          'metadata.annotations harus berupa daftar kunci: nilai. Hapus '
+          'kuncinya satu per satu untuk menghapus anotasi.',
+          _lineOfPath(root, 'metadata.annotations'),
+        );
+      }
+    }
+  }
   if (patch.isEmpty) return const EditUnchanged();
   if (_markerAt(patch, '') case final path?) {
     return EditInvalid(

@@ -279,6 +279,64 @@ void main() {
       expect(ok.replacesLists, isTrue);
     });
 
+    test('blok annotations dihapus: last-applied yang tersembunyi tetap, '
+        'hanya kunci yang terlihat jadi null', () {
+      final ok = _ok(
+        checkEdit(base, _replace(base.text, '  annotations:\n    team: kasir\n', '')),
+      );
+      expect(ok.patch, {
+        'metadata': {
+          'annotations': {'team': null},
+          'resourceVersion': '41',
+        },
+      });
+    });
+
+    test('annotations dikosongkan (null) juga per kunci', () {
+      final ok = _ok(
+        checkEdit(
+          base,
+          _replace(base.text, '  annotations:\n    team: kasir\n',
+              '  annotations:\n'),
+        ),
+      );
+      expect((ok.patch['metadata'] as Map)['annotations'], {'team': null});
+    });
+
+    test('annotations diganti bukan peta → tidak sah', () {
+      final c = checkEdit(
+        base,
+        _replace(base.text, '  annotations:\n    team: kasir\n',
+            '  annotations: teks\n'),
+      );
+      expect(c, isA<EditInvalid>());
+    });
+
+    test('tanpa anotasi tersembunyi: menghapus blok tetap null utuh', () {
+      final raw = _deployment();
+      (raw['metadata'] as Map)['annotations'] = {'team': 'kasir'};
+      final b = EditBase.fromRaw(raw);
+      final ok = _ok(
+        checkEdit(b, _replace(b.text, '  annotations:\n    team: kasir\n', '')),
+      );
+      expect((ok.patch['metadata'] as Map)['annotations'], isNull);
+      expect((ok.patch['metadata'] as Map).containsKey('annotations'), isTrue);
+    });
+
+    test('Secret: blok annotations dihapus tidak menghapus last-applied', () {
+      final b = EditBase.fromRaw(_secret());
+      // Satu-satunya anotasi Secret contoh adalah last-applied: blok tidak
+      // tampil, jadi menambah anotasi baru tidak menyentuhnya.
+      expect(b.text, isNot(contains('annotations')));
+      final raw = _secret();
+      ((raw['metadata'] as Map)['annotations'] as Map)['team'] = 'kasir';
+      final b2 = EditBase.fromRaw(raw);
+      final ok = _ok(
+        checkEdit(b2, _replace(b2.text, '  annotations:\n    team: kasir\n', '')),
+      );
+      expect((ok.patch['metadata'] as Map)['annotations'], {'team': null});
+    });
+
     test('managedFields dan last-applied tidak ikut patch', () {
       final ok = _ok(checkEdit(base, _replace(base.text, 'team: kasir', 'team: gudang')));
       final s = jsonEncode(ok.patch);
