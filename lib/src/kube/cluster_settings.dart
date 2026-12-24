@@ -339,6 +339,22 @@ class ClusterSettingsRepository {
     return _write(key, () => _prefs.setString(key, jsonEncode(all)));
   }
 
+  static String _debugImageKey(String contextKey) =>
+      'kube.debugImage.${Uri.encodeComponent(contextKey)}';
+
+  /// Image container debug terakhir yang dipakai di cluster [contextKey];
+  /// null = belum pernah (pakai bawaan).
+  String? debugImage(String contextKey) {
+    final v = _read(_debugImageKey(contextKey));
+    return v is String && v.isNotEmpty ? v : null;
+  }
+
+  /// Melempar bila tidak tersimpan (lihat [_write]).
+  Future<void> saveDebugImage(String contextKey, String image) {
+    final key = _debugImageKey(contextKey);
+    return _write(key, () => _prefs.setString(key, image));
+  }
+
   List<String> extraKubeconfigFiles() {
     final raw = _read(_extraKey);
     return raw is List && raw.every((e) => e is String)

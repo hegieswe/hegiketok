@@ -115,6 +115,8 @@ class ClusterTab implements WorkspaceTab {
     access: access,
     dock: dock,
     kubectl: kubectlFallback,
+    runner: actions,
+    debugImages: () => _container?.read(clusterSettingsRepositoryProvider),
   );
 
   /// Tetap jalan selama tab ini tersembunyi, dan selama cluster menyambung

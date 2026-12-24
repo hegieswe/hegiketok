@@ -113,7 +113,8 @@ class ExecSession implements TerminalSession {
     required this.container,
     required this.uid,
     this._kubectl,
-  }) {
+    this.attach = false,
+  }) : assert(!attach || _kubectl == null, 'attach tanpa jalur kubectl') {
     // Dipasang sejak awal: terminal bisa di-layout sebelum [start].
     terminal
       ..onResize = _onResize
@@ -134,6 +135,12 @@ class ExecSession implements TerminalSession {
   /// Pod yang disetujui pengguna. Nama yang sama bisa dipakai lagi oleh pod
   /// lain, dan API exec tidak menerima uid; lihat [_samePod].
   final String uid;
+
+  /// Sambung ke proses utama [container] (`pods/attach`, container debug
+  /// ephemeral) alih-alih menjalankan shell baru lewat exec. Tanpa jalur
+  /// kubectl, dan kode keluar 126/127 tidak berarti "tanpa shell": prosesnya
+  /// sudah berjalan sebelum disambung.
+  final bool attach;
 
   /// Batas memastikan podnya masih yang sama.
   @visibleForTesting
@@ -253,13 +260,20 @@ class ExecSession implements TerminalSession {
   Future<void> _open(AccessLease lease) async {
     KubeChannel channel;
     try {
-      channel = await _client.openExec(
-        namespace: namespace,
-        pod: pod,
-        container: container,
-        command: _command,
-        grant: lease.issue(),
-      );
+      channel = attach
+          ? await _client.openAttach(
+              namespace: namespace,
+              pod: pod,
+              container: container,
+              grant: lease.issue(),
+            )
+          : await _client.openExec(
+              namespace: namespace,
+              pod: pod,
+              container: container,
+              command: _command,
+              grant: lease.issue(),
+            );
     } on AccessDenied catch (e) {
       return _finish(ExecEnd(reason: e.reason));
     } on ChannelRejected catch (e) {
@@ -302,6 +316,15 @@ class ExecSession implements TerminalSession {
     if (channel is KubectlExec) {
       _viaChannel = channel..expired.addListener(_checkLock);
       _checkLock();
+    }
+    if (attach) {
+      // Prompt shell-nya sudah tercetak sebelum disambung, jadi belum tentu
+      // tampil; seperti kubectl attach. Teks app sendiri, bukan dari
+      // container, dan tidak dikirim ke sana.
+      terminal.write(
+        '\x1b[2m[Tersambung ke container debug. Tekan Enter bila prompt '
+        'belum tampil.]\x1b[0m\r\n',
+      );
     }
     _frames = channel.frames.listen(_onFrame, onDone: _complete);
     unawaited(_pump());
@@ -718,7 +741,7 @@ class ExecSession implements TerminalSession {
       // Sebagian runtime melaporkan perintah yang tidak bisa dijalankan
       // sebagai kode keluar. Setelah ada masukan, 127 bisa juga hasil perintah
       // terakhir pengguna.
-      return (code == 126 || code == 127) && !_inputSent
+      return (code == 126 || code == 127) && !_inputSent && !attach
           ? _noShell(code)
           : ExecEnd(exitCode: code);
     }
@@ -726,7 +749,8 @@ class ExecSession implements TerminalSession {
     final raw = json['message'];
     final message = raw is String ? sanitizeLogText(raw).trim() : '';
     final t = message.toLowerCase();
-    if (t.contains(_shell) &&
+    if (!attach &&
+        t.contains(_shell) &&
         (t.contains('no such file') ||
             t.contains('not found') ||
             t.contains('cannot find'))) {

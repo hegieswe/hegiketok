@@ -1094,7 +1094,8 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('tanpa shell: dijelaskan, tanpa tombol yang tidak berguna', (
+  testWidgets('tanpa shell: dijelaskan, tanpa "Buka lagi"; yang ditawarkan '
+      'container debug (tahap 3)', (
     tester,
   ) async {
     await startApi(tester);
@@ -1118,7 +1119,8 @@ void main() {
     await pumpUntil(tester, () => ended.evaluate().isNotEmpty);
     expect(shows('tidak punya shell'), isTrue);
     expect(reopen, findsNothing);
-    expect(shows('debug'), isFalse);
+    expect(find.byKey(const Key('kube.shell.debug')), findsOneWidget);
+    expect(shows('Jalankan container debug'), isTrue);
     expect(tester.takeException(), isNull);
     await finish(tester);
   });

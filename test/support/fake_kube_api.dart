@@ -22,6 +22,10 @@
 //   `deletionTimestamp`),
 //   `rejectNextMutation` (mis. 422, 429), `mutationWarnings` (header
 //   `Warning`), dan `dropNextMutationAfterBody` (putus setelah body diterima).
+// - Container debug: PATCH strategic ke `pods/<nama>/ephemeralcontainers`
+//   (digabung per nama; yang sudah ada tidak boleh diubah, 422 seperti lab),
+//   status awalnya dari `ephemeralState`, `noEphemeralContainers` (404 seperti
+//   server lama), dan `pods/<nama>/attach` lewat WebSocket.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -286,7 +290,14 @@ class FakeKubeApi {
 
   /// Subresource yang diumumkan discovery (harus dibuang klien).
   static const _subresources = {
-    'pods': ['log', 'exec', 'portforward', 'status'],
+    'pods': [
+      'log',
+      'exec',
+      'attach',
+      'portforward',
+      'status',
+      'ephemeralcontainers',
+    ],
     'deployments': ['scale', 'status'],
   };
 
@@ -457,6 +468,17 @@ class FakeKubeApi {
 
   /// true: permintaan upgrade tidak pernah dijawab.
   bool stallUpgrades = false;
+
+  /// Keadaan awal (`state` di `ephemeralContainerStatuses`) container debug
+  /// yang baru ditambahkan; null = belum ada status. Bawaannya berjalan.
+  Map<String, dynamic>? Function(Map<String, dynamic> container)
+  ephemeralState = (_) => {
+    'running': {'startedAt': '2026-12-24T17:55:00Z'},
+  };
+
+  /// true: subresource `ephemeralcontainers` dijawab 404, seperti server
+  /// yang belum mendukungnya.
+  bool noEphemeralContainers = false;
 
   // --- Status ------------------------------------------------------------
 
@@ -1149,7 +1171,12 @@ class FakeKubeApi {
       return _status(res, 405, 'MethodNotAllowed', 'method not allowed');
     }
     final scale = p.sub == 'scale';
-    if (p.sub != null && !scale && p.sub != 'status') {
+    final ephemeral =
+        p.sub == 'ephemeralcontainers' &&
+        p.type.plural == 'pods' &&
+        req.method == 'PATCH' &&
+        !noEphemeralContainers;
+    if (p.sub != null && !scale && !ephemeral && p.sub != 'status') {
       return _notFoundResource(res);
     }
     final view = scale
@@ -1166,8 +1193,57 @@ class FakeKubeApi {
           }
         : _withKind(p.type, current);
     Object? next;
+    final added = <Map<String, dynamic>>[];
+    if (ephemeral) {
+      // Strategic merge: daftar digabung per nama; selain container debug
+      // dan metadata (untuk prasyarat uid), patch-nya diabaikan.
+      final had = [
+        for (final c
+            in (view['spec'] as Map?)?['ephemeralContainers'] as List? ??
+                const [])
+          (c as Map).cast<String, dynamic>(),
+      ];
+      final want = body is Map
+          ? ((body['spec'] as Map?)?['ephemeralContainers'] as List? ??
+                const [])
+          : const [];
+      for (final c in want) {
+        final m = (c as Map).cast<String, dynamic>();
+        final old = had.where((h) => h['name'] == m['name']).firstOrNull;
+        if (old == null) {
+          added.add(m);
+        } else if (jsonEncode(old) != jsonEncode(m)) {
+          return _status(
+            res,
+            422,
+            'Invalid',
+            'Pod "${p.name}" is invalid: spec.ephemeralContainers: '
+                'Forbidden: existing ephemeral containers "${m['name']}" may '
+                'not be changed',
+            details: {
+              'name': p.name,
+              'kind': 'Pod',
+              'causes': [
+                {
+                  'reason': 'FieldValueForbidden',
+                  'field': 'spec.ephemeralContainers',
+                },
+              ],
+            },
+          );
+        }
+      }
+      next = jsonDecode(jsonEncode(view)) as Map<String, dynamic>;
+      (next as Map)['metadata'] = {
+        ...(view['metadata'] as Map).cast<String, dynamic>(),
+        if (body is Map && body['metadata'] is Map)
+          ...(body['metadata'] as Map).cast<String, dynamic>(),
+      };
+      ((next['spec'] ??= <String, dynamic>{}) as Map)['ephemeralContainers'] =
+          [...had, ...added];
+    }
     try {
-      next = req.method == 'PUT'
+      next ??= req.method == 'PUT'
           ? body
           : contentType == 'application/json-patch+json'
           ? _jsonPatch(view, body)
@@ -1230,6 +1306,23 @@ class FakeKubeApi {
               'uid': meta['uid'],
               'resourceVersion': meta['resourceVersion'],
             });
+    if (ephemeral && !dry) {
+      final status = (updated['status'] ??= <String, dynamic>{}) as Map;
+      final list = [...(status['ephemeralContainerStatuses'] as List? ?? [])];
+      for (final c in added) {
+        final state = ephemeralState(c);
+        if (state != null) {
+          list.add({
+            'name': c['name'],
+            'image': c['image'],
+            'ready': false,
+            'restartCount': 0,
+            'state': state,
+          });
+        }
+      }
+      status['ephemeralContainerStatuses'] = list;
+    }
     if (!dry) emit(p.type, updated);
     final stored = dry ? updated : store[key]!;
     if (!scale) return _json(res, _withKind(p.type, stored));
@@ -1358,7 +1451,7 @@ class FakeKubeApi {
   // --- Log, exec, port-forward --------------------------------------------
 
   static final _podSub = RegExp(
-    r'^/api/v1/namespaces/([^/]+)/pods/([^/]+)/(log|exec|portforward)$',
+    r'^/api/v1/namespaces/([^/]+)/pods/([^/]+)/(log|exec|attach|portforward)$',
   );
 
   Future<bool> _podStream(HttpRequest req) async {

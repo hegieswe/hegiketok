@@ -17,6 +17,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import '../terminal/session_view.dart';
 import 'cluster_dock.dart';
+import 'debug_dialog.dart' show DebugTag;
 import 'kube_action_button.dart';
 import 'kubectl_tag.dart';
 import 'log_list.dart' show readableColor;
@@ -45,6 +46,8 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
     required this.container,
     this.kubectl,
     required this._onReopen,
+    this.debug = false,
+    this.debugOffer,
   }) {
     access.addListener(_onAccess);
     _start(client, grant, confirmed);
@@ -62,6 +65,14 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
   /// Pengganti bila server tidak melayani WebSocket; null = tidak ada.
   final KubectlFallback? kubectl;
   final void Function(BuildContext context, ShellDockItem item) _onReopen;
+
+  /// Shell di container debug ephemeral: disambung lewat attach, tanpa
+  /// jalur kubectl, dan tidak dibuka lagi (prosesnya berhenti setelah keluar).
+  final bool debug;
+
+  /// Tawaran "Jalankan container debug" saat image tidak punya shell; null =
+  /// tanpa tawaran.
+  final Widget Function(BuildContext context)? debugOffer;
 
   ExecSession get session => _session!;
   ExecSession? _session;
@@ -86,7 +97,8 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
       pod: pod,
       container: container,
       uid: uid,
-      kubectl: kubectl,
+      kubectl: debug ? null : kubectl,
+      attach: debug,
     )..start();
     for (final n in _signals(s)) {
       n.addListener(_changed);
@@ -158,18 +170,23 @@ class ShellDockItem extends ChangeNotifier implements DockItem {
   // --- DockItem --------------------------------------------------------------
 
   @override
-  String get title => 'Shell $pod · $container';
+  String get title => '${debug ? 'Debug' : 'Shell'} $pod · $container';
   @override
-  IconData get icon => Icons.terminal_rounded;
+  IconData get icon =>
+      debug ? Icons.bug_report_outlined : Icons.terminal_rounded;
   @override
   bool get danger => access.production;
   @override
   bool get needsCloseConfirm => phase == ShellPhase.open;
   @override
-  String get closeWarning =>
-      'Shell, dan apa pun yang berjalan di dalamnya, bisa tetap berjalan di '
-      'container bila ditutup begitu saja. Untuk mengakhirinya, pilih Batal '
-      'lalu ketik exit di shell.';
+  String get closeWarning => debug
+      ? 'Container debug, dan apa pun yang berjalan di dalamnya, tetap '
+            'berjalan bila ditutup begitu saja, dan app tidak bisa '
+            'menyambungnya lagi. Untuk menghentikannya, pilih Batal lalu ketik '
+            'exit di shell.'
+      : 'Shell, dan apa pun yang berjalan di dalamnya, bisa tetap berjalan di '
+            'container bila ditutup begitu saja. Untuk mengakhirinya, pilih '
+            'Batal lalu ketik exit di shell.';
   @override
   Listenable get changes => this;
   @override
@@ -392,6 +409,7 @@ class _ShellViewState extends State<ShellView> {
             const SizedBox(width: 8),
             const KubectlTag(),
           ],
+          if (_item.debug) ...[const SizedBox(width: 8), const DebugTag()],
           const SizedBox(width: 12),
           Expanded(
             child: Tooltip(
@@ -441,13 +459,27 @@ class _ShellViewState extends State<ShellView> {
           ? AppTheme.warning
           : AppTheme.danger,
       title: normal
-          ? 'Shell selesai'
+          ? _item.debug
+                ? 'Shell debug selesai'
+                : 'Shell selesai'
           : end.noShell
           ? 'Tidak ada shell di image ini'
+          : _item.debug
+          ? 'Shell debug berakhir'
           : 'Shell berakhir',
-      text: normal ? 'kode keluar ${code ?? 'tidak diketahui'}' : end.reason!,
-      // Image yang sama tidak akan tiba-tiba punya shell.
+      text: [
+        normal ? 'kode keluar ${code ?? 'tidak diketahui'}' : end.reason!,
+        if (_item.debug)
+          'Container debug ini tidak bisa disambung lagi dari app; jalankan '
+              'container debug baru dari detail pod bila perlu.',
+      ].join('. '),
+      // Image yang sama tidak akan tiba-tiba punya shell: yang ditawarkan
+      // container debug. Container debug tidak dibuka lagi: prosesnya
+      // berhenti setelah keluar, dan menyambung ulang ke yang masih jalan
+      // tidak didukung.
       action: end.noShell
+          ? _item.debugOffer?.call(context)
+          : _item.debug
           ? null
           : KubeActionButton(
               key: const Key('kube.shell.reopen'),

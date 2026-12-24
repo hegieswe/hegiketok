@@ -673,6 +673,14 @@ class _ClusterViewState extends State<ClusterView> {
             onOpen: () => unawaited(shells.open(context, o)),
             deleted: d.deleted,
           ),
+        if (widget.shells case final shells?
+            when isPodType(d.entry.type) && shells.runner != null)
+          DebugButton(
+            key: const Key('kube.detail.debug'),
+            launcher: shells,
+            pod: o,
+            deleted: d.deleted,
+          ),
         if (widget.forwards case final forwards?
             when ForwardTarget.supports(d.entry.type))
           ForwardButton(

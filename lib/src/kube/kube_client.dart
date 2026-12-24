@@ -1507,6 +1507,39 @@ class KubeClient {
     );
   }
 
+  /// Sambungkan ke proses utama [container] yang sudah berjalan (`pods/attach`)
+  /// lewat satu WebSocket, dengan stdin dan tty: untuk container debug
+  /// ephemeral, yang prosesnya sendiri shell. Kanal seperti [openExec].
+  ///
+  /// [grant] harus izin `shell` untuk [execTarget] container itu; izin
+  /// pengubah (mis. yang dipakai menambah container debug) ditolak. Izin dan
+  /// galat seperti [openExec].
+  Future<KubeChannel> openAttach({
+    required String namespace,
+    required String pod,
+    required String container,
+    required AccessGrant grant,
+  }) async {
+    if (execTarget(namespace, pod, container) != grant.target) {
+      throw _wrongTarget;
+    }
+    return _openChannel(
+      namespace,
+      pod,
+      'attach',
+      query: {
+        'container': container,
+        'stdin': 'true',
+        'stdout': 'true',
+        'stderr': 'false',
+        'tty': 'true',
+      },
+      protocols: const ['v5.channel.k8s.io', 'v4.channel.k8s.io'],
+      grant: grant,
+      action: KubeAction.shell,
+    );
+  }
+
   /// Teruskan satu koneksi TCP ke [port] di [pod]. Kanal: 0 data, 1 galat;
   /// pesan pertama tiap kanal hanya berisi nomor port (2 byte).
   ///

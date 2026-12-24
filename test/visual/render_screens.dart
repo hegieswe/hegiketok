@@ -1934,6 +1934,82 @@ void main() {
     });
   }
 
+  // Container debug ephemeral: tawaran saat image tidak punya shell, dialog
+  // image dan sasaran, lalu shell debug di dock bertanda DEBUG.
+  for (final min in [false, true]) {
+    final size = min ? '-min' : '';
+    scene('kube debug${min ? ' jendela terkecil' : ''}', (tester, theme) async {
+      final api = await shellApi(tester, shell: false);
+      api.onChannel = (c) {
+        if (c.uri.path.endsWith('/attach')) {
+          c.send(1, utf8.encode('/ # ps\r\nPID   USER     TIME  COMMAND\r\n'
+              '    1 root      4:11 /layanan\r\n'
+              '   23 root      0:00 sh\r\n/ # '));
+          return;
+        }
+        c.send(
+          3,
+          utf8.encode(
+            '{"status":"Failure","reason":"InternalError","message":"exec: '
+            '\\"/bin/sh\\": stat /bin/sh: no such file or directory"}',
+          ),
+        );
+        unawaited(c.close());
+      };
+      late Directory dir;
+      late ActionLog log;
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('hegi-visual-debug-');
+        log = ActionLog('${dir.path}/kube-actions.jsonl');
+      });
+      await pumpCluster(
+        tester,
+        theme,
+        api,
+        name: 'dev-cluster',
+        namespace: 'default',
+        width: min ? 800 : 1280,
+        height: min ? 520 : 800,
+        waitRows: false,
+        prefs: {
+          _kubeKey('/tes/config', 'dev-cluster'): '{"protection":"careful"}',
+        },
+        extraOverrides: [actionLogProvider.overrideWith((ref) async => log)],
+      );
+      Future<void> until(Key key, String reason) => pumpUntil(
+          tester, () => find.byKey(key).evaluate().isNotEmpty,
+          reason: reason);
+      await pumpUntil(tester, () => find.text('web-1-a').evaluate().isNotEmpty,
+          reason: 'baris pod');
+      await tester.tap(find.text('web-1-a'));
+      await pumpReal(tester, 10);
+      await tester.tap(find.byKey(const Key('kube.detail.shell')));
+      await until(const Key('kube.container.app'), 'pemilih');
+      await enterShell(tester);
+      await until(const Key('kube.shell.debug'), 'tawaran debug');
+      await pumpReal(tester, 20);
+      await shoot(tester, 'kube-debug-offer$size-$theme');
+
+      await tester.tap(find.byKey(const Key('kube.shell.debug')));
+      await until(const Key('kube.debug.dialog'), 'dialog debug');
+      await pumpReal(tester, 15);
+      await shoot(tester, 'kube-debug-dialog$size-$theme');
+      await tester.tap(find.byKey(const Key('kube.debug.submit')));
+      await until(const Key('kube.action.dialog'), 'langkah 1');
+      await pumpReal(tester, 10);
+      await shoot(tester, 'kube-debug-confirm$size-$theme');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.action.dryRunOk'), 'dry-run');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await until(const Key('kube.shell.debugTag'), 'shell debug');
+      await pumpReal(tester, 25);
+      await shoot(tester, 'kube-debug-shell$size-$theme');
+      await tester.pump(const Duration(seconds: 10));
+      await closeCluster(tester, api);
+      await tester.runAsync(() async => deleteTemp(dir, quiet: true));
+    });
+  }
+
   // ── Port-forward ───────────────────────────────────────────────────────
   Map<String, dynamic> forwardPod(String name, String uid) => {
         ...pod(name),
