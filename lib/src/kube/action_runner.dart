@@ -204,6 +204,10 @@ class ActionRunner extends ChangeNotifier {
   /// Judul aksi yang sedang berjalan.
   String? get runningTitle => _running;
 
+  /// Cluster tab ini sedang bertingkat Produksi: tampilan aksi ditandai
+  /// merah.
+  bool get production => _access.production;
+
   /// Pesan untuk konfirmasi menutup tab selagi [busy].
   static const closeWarning =
       'Aksi pengubah sedang berjalan. Menutup tab memutus sambungannya: bila '
@@ -444,6 +448,141 @@ class ActionRunner extends ChangeNotifier {
     }
   }
 
+  /// Satu persetujuan untuk serangkaian aksi [steps] yang sudah ditampilkan
+  /// ke pengguna lewat [approval] (drain: cordon node lalu eviction tiap pod
+  /// di rencananya).
+  ///
+  /// Urutannya sama dengan [run] sampai izin: tingkat, sambungan, RBAC
+  /// ([approval] dan tiap langkah), catatan aksi, lalu dialog izin untuk
+  /// [approval] (di Produksi nama objek [approval] yang diketik). Izinnya
+  /// dijadikan sewa bercakupan ([AccessGrant.scopedLease]) yang hanya
+  /// mengeluarkan izin untuk target [steps]; target lain ditolak.
+  ///
+  /// Selama persetujuan terbuka, [busy] benar dengan judul [approval]; tutup
+  /// dengan [ScopedApproval.close]. Hasilnya: persetujuan, atau
+  /// [ActionResult] penolakan/pembatalan (tanpa dialog hasil).
+  Future<({ScopedApproval? approval, ActionResult? refused})> approveScoped(
+    BuildContext c,
+    KubeActionSpec approval,
+    List<KubeActionSpec> steps,
+  ) async {
+    ({ScopedApproval? approval, ActionResult? refused}) no(ActionResult r) =>
+        (approval: null, refused: r);
+    if (_running != null) {
+      return no(
+        const ActionDenied(
+          'Aksi lain sedang berjalan di tab ini. Tunggu sampai selesai.',
+        ),
+      );
+    }
+    final String target;
+    final List<(KubeActionSpec, MutationRequest, String)> prepared;
+    try {
+      final (_, t) = _prepare(approval);
+      target = t;
+      prepared = [
+        for (final s in steps)
+          switch (_prepare(s)) {
+            (final r, final st) => (s, r, st),
+          },
+      ];
+    } on KubeFailure catch (f) {
+      return no(ActionFailed(f));
+    }
+    if (_access.check(approval.action, target: target)
+        case Denied(:final reason)) {
+      return no(ActionDenied(reason));
+    }
+    final client = _session.client;
+    if (client == null) return no(const ActionDenied(_notConnected));
+
+    _running = approval.title;
+    _notify();
+    var handedOver = false;
+    try {
+      // RBAC: per namespace dulu (satu pertanyaan untuk banyak pod), per
+      // nama bila yang itu ditolak. Galat bertanya dianggap boleh, seperti
+      // [run].
+      final asked = <String, bool>{};
+      Future<bool> allowed(KubeActionSpec s, MutationRequest r) async {
+        final wide = [
+          _rbacVerb(s),
+          s.type.group,
+          s.type.plural,
+          _rbacSub(s, r) ?? '',
+          s.namespace ?? '',
+        ].join('\u0000');
+        try {
+          final ok = asked[wide] ??= await client.can(
+            _rbacVerb(s),
+            s.type,
+            subresource: _rbacSub(s, r),
+            namespace: s.namespace,
+          );
+          return ok || await _can(client, s, r);
+        } catch (_) {
+          return true;
+        }
+      }
+
+      final (approvalRequest, _) = _prepare(approval);
+      if (!await allowed(approval, approvalRequest)) {
+        return no(ActionDenied(_rbacReason(approval, approvalRequest)));
+      }
+      for (final (s, r, _) in prepared) {
+        if (!await allowed(s, r)) return no(ActionDenied(_rbacReason(s, r)));
+      }
+
+      final ActionLog log;
+      try {
+        log = await _log();
+      } catch (e) {
+        return no(ActionDenied(_logReason(e)));
+      }
+
+      Confirmation? answer;
+      final grant = await _access.request(
+        approval.action,
+        target: target,
+        typedName: approval.name,
+        confirm: (d) async => answer = await _confirm(c, d, approval),
+      );
+      if (grant == null) {
+        if (answer case TypedName(:final text) when text != approval.name) {
+          return no(
+            const ActionDenied(
+              'Nama yang diketik tidak sama dengan nama objeknya, jadi tidak '
+              'ada yang dikirim.',
+            ),
+          );
+        }
+        return no(switch (_access.check(approval.action, target: target)) {
+          Denied(:final reason) => ActionDenied(reason),
+          _ when answer == null => const ActionCancelled(),
+          _ => const ActionDenied(_changed),
+        });
+      }
+      final AccessLease lease;
+      try {
+        lease = grant.scopedLease(approval.action, [
+          for (final (_, _, t) in prepared) t,
+        ]);
+      } on AccessDenied catch (e) {
+        return no(ActionDenied(e.reason));
+      }
+      handedOver = true;
+      return (
+        approval: ScopedApproval._(this, approval, target, lease, log, client),
+        refused: null,
+      );
+    } finally {
+      if (!handedOver) {
+        _running = null;
+        _notify();
+      }
+    }
+  }
+
   /// Permintaan [spec] dan targetnya; [KubeFailure] bila tidak bisa dibuat
   /// atau bukan untuk objek [spec].
   (MutationRequest, String) _prepare(KubeActionSpec spec) {
@@ -612,5 +751,214 @@ class ActionRunner extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     super.dispose();
+  }
+}
+
+/// Persetujuan dari [ActionRunner.approveScoped]. Tiap langkah tetap
+/// dry-run dulu lalu permintaan nyata, dengan izin sekali pakai baru dari
+/// sewanya, dan tercatat sendiri-sendiri di catatan aksi.
+class ScopedApproval {
+  ScopedApproval._(
+    this._runner,
+    this.spec,
+    this._target,
+    this._lease,
+    this._log,
+    this._client,
+  );
+
+  final ActionRunner _runner;
+
+  /// Aksi yang disetujui (mis. "Drain node worker-1").
+  final KubeActionSpec spec;
+  final String _target;
+  final AccessLease _lease;
+  final ActionLog _log;
+  final KubeClient _client;
+  bool _closed = false;
+
+  /// Alasan persetujuan ini tidak berlaku lagi sekarang (tingkat, mode
+  /// hanya-baca global, server tab, atau sudah ditutup); null = masih.
+  String? get deniedReason {
+    if (_closed || _lease.expired) return _expiredReason;
+    return switch (_runner._access.check(spec.action, target: _target)) {
+      Denied(:final reason) => reason,
+      _ => null,
+    };
+  }
+
+  static const _expiredReason =
+      'Izin akses sudah tidak berlaku. Ulangi dari awal.';
+
+  /// Dry-run [step] dengan izin baru dari sewa (ditolak bila targetnya di
+  /// luar yang disetujui), tercatat.
+  Future<ScopedStep> dryRun(KubeActionSpec step) async {
+    final MutationRequest request;
+    final String target;
+    try {
+      (request, target) = _runner._prepare(step);
+    } on KubeFailure catch (f) {
+      return ScopedStep._failed(this, step, ActionFailed(f, dryRun: true));
+    }
+    if (_closed) {
+      return ScopedStep._failed(this, step, const ActionDenied(_expiredReason));
+    }
+    final AccessGrant grant;
+    try {
+      grant = _lease.issueFor(target);
+    } on AccessDenied catch (e) {
+      return ScopedStep._failed(this, step, ActionDenied(e.reason));
+    }
+    final String id;
+    try {
+      id = await _log.begin(_runner._record(step, dryRun: true));
+    } on ActionLogUnavailable catch (e) {
+      return ScopedStep._failed(this, step, ActionDenied(e.message));
+    }
+    try {
+      final dry = await _client.mutate(request, grant: grant, dryRun: true);
+      final problem = await ActionRunner._finish(
+        _log,
+        id,
+        ActionOutcome.succeeded,
+        null,
+        sent: false,
+      );
+      if (problem != null) {
+        return ScopedStep._failed(this, step, ActionDenied(problem));
+      }
+      return ScopedStep._(this, step, request, grant, dry);
+    } on AccessDenied catch (e) {
+      final problem = await ActionRunner._finish(
+        _log,
+        id,
+        ActionOutcome.cancelled,
+        'izin tidak berlaku lagi sebelum dry-run dikirim',
+        sent: false,
+      );
+      return ScopedStep._failed(this, step, ActionDenied(problem ?? e.reason));
+    } catch (e) {
+      final f = ActionRunner._failureOf(e);
+      final problem = await ActionRunner._finish(
+        _log,
+        id,
+        ActionOutcome.failed,
+        failureCategory(f),
+        sent: false,
+      );
+      return ScopedStep._failed(
+        this,
+        step,
+        ActionFailed(f, dryRun: true, logProblem: problem),
+      );
+    }
+  }
+
+  /// Tampilkan hasil dry-run ([shown] memuat ringkasannya, [dry] hasil
+  /// langkah pertamanya) dengan keputusan saat ini; true = terapkan.
+  Future<bool> confirmDryRun(
+    BuildContext c,
+    KubeActionSpec shown,
+    MutationResult dry,
+  ) async {
+    if (deniedReason != null) return false;
+    final now = _runner._access.check(spec.action, target: _target);
+    if (!c.mounted) return false;
+    final go = await _runner._confirm(c, now, shown, dryRun: dry);
+    return go != null && deniedReason == null;
+  }
+
+  /// Akhiri persetujuan: sewanya gugur, dan tab boleh menjalankan aksi lain.
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _lease.revoke();
+    _runner._running = null;
+    _runner._notify();
+  }
+}
+
+/// Satu langkah [ScopedApproval]: dry-run-nya sudah dikirim.
+class ScopedStep {
+  ScopedStep._(this._approval, this.spec, this._request, this._grant, this.dry)
+    : failure = null;
+
+  ScopedStep._failed(this._approval, this.spec, ActionResult this.failure)
+    : _request = null,
+      _grant = null,
+      dry = null;
+
+  final ScopedApproval _approval;
+  final KubeActionSpec spec;
+  final MutationRequest? _request;
+  final AccessGrant? _grant;
+
+  /// Hasil dry-run yang berhasil; null bila [failure].
+  final MutationResult? dry;
+
+  /// Dry-run tidak berhasil atau tidak dikirim: [ActionDenied] (izin, mis.
+  /// tingkat turun ke Hanya-baca) atau [ActionFailed] (ditolak server).
+  final ActionResult? failure;
+  bool _applied = false;
+
+  /// Permintaan nyata, persis sama dengan dry-run-nya; sekali saja.
+  /// Tercatat sebelum dikirim. Hasil yang tidak pasti tidak pernah dikirim
+  /// ulang: objeknya dibaca ulang.
+  Future<ActionResult> apply() async {
+    final request = _request;
+    final grant = _grant;
+    if (failure != null || request == null || grant == null || _applied) {
+      return ActionDenied(
+        failure == null
+            ? 'Langkah ini sudah dijalankan.'
+            : 'Dry-run langkah ini tidak berhasil, jadi tidak dikirim.',
+      );
+    }
+    _applied = true;
+    final a = _approval;
+    if (a._closed) return const ActionDenied(ScopedApproval._expiredReason);
+    final runner = a._runner;
+    final String id;
+    try {
+      id = await a._log.begin(runner._record(spec, dryRun: false));
+    } on ActionLogUnavailable catch (e) {
+      return ActionDenied(e.message);
+    }
+    try {
+      final done = await a._client.mutate(request, grant: grant, dryRun: false);
+      final problem = await ActionRunner._finish(
+        a._log,
+        id,
+        ActionOutcome.succeeded,
+        null,
+      );
+      return ActionDone(done, logProblem: problem);
+    } on AccessDenied catch (e) {
+      final problem = await ActionRunner._finish(
+        a._log,
+        id,
+        ActionOutcome.cancelled,
+        'tidak dikirim: izin tidak berlaku lagi',
+        sent: false,
+      );
+      return ActionDenied(problem ?? e.reason);
+    } on MutationUncertain catch (u) {
+      final problem = await ActionRunner._finish(
+        a._log,
+        id,
+        ActionOutcome.uncertain,
+        failureCategory(u.failure),
+      );
+      return runner._reread(a._client, spec, u.failure, problem);
+    } catch (e) {
+      final f = ActionRunner._failureOf(e);
+      final problem = await ActionRunner._finish(
+        a._log,
+        id,
+        ActionOutcome.failed,
+        failureCategory(f),
+      );
+      return ActionFailed(f, logProblem: problem);
+    }
   }
 }

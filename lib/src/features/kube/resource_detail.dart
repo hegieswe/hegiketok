@@ -16,7 +16,9 @@ import '../../kube/resource_store.dart';
 import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'cluster_dock.dart' show DockController;
 import 'delete_flow.dart';
+import 'drain_view.dart' show nodeActions;
 import 'kube_action_button.dart';
 import 'protection_banner.dart' show KubeInlineButton;
 import 'resource_summary.dart';
@@ -67,6 +69,7 @@ class ResourceDetail extends StatefulWidget {
     this.actions = const [],
     this.runner,
     this.onRefreshed,
+    this.dock,
   });
 
   final ClusterSession session;
@@ -100,6 +103,9 @@ class ResourceDetail extends StatefulWidget {
   /// Jalur aksi pengubah tab: tombol "Edit" di tab YAML, aksi workload
   /// (restart, scale, rollback), dan "Hapus"; null = tanpa.
   final ActionRunner? runner;
+
+  /// Dock tab cluster, untuk kemajuan drain node; null = Drain nonaktif.
+  final DockController? dock;
 
   /// Isi objek yang dibaca ulang setelah dihapus atau ditolak karena
   /// konflik (null = sudah tidak ada), agar panel tidak menunggu watch.
@@ -141,6 +147,16 @@ class _ResourceDetailState extends State<ResourceDetail> {
     final actions = [
       ...widget.actions,
       ..._workloadActions(),
+      if (widget.runner case final runner?
+          when type.group.isEmpty && type.plural == 'nodes')
+        ...nodeActions(
+          context,
+          runner: runner,
+          session: widget.session,
+          dock: widget.dock,
+          node: widget.object,
+          deleted: widget.deleted,
+        ),
       if (widget.runner case final runner? when deleteOffered(type))
         DeleteButton(
           runner: runner,

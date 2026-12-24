@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../kube/kube_client.dart';
 import '../../kube/kube_yaml.dart';
+import '../../kube/overview.dart' show nodeTaints;
 import '../../kube/relations.dart';
 import '../../kube/resource_columns.dart';
 import '../../theme/app_theme.dart';
@@ -142,6 +143,18 @@ class _ResourceSummaryState extends State<ResourceSummary> {
                 _muted('Isi lengkapnya ada di tab YAML.'),
               ]),
             if (containers.isNotEmpty) _section('Container', containers),
+            if (widget.type.group.isEmpty && widget.type.plural == 'nodes')
+              _section('Taint', [
+                if (nodeTaints(o) case final taints when taints.isNotEmpty)
+                  Wrap(
+                    key: const Key('kube.summary.taints'),
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [for (final t in taints) _chip(t)],
+                  )
+                else
+                  _muted('Node ini tidak punya taint.'),
+              ]),
             if (conditions.isNotEmpty)
               _section('Kondisi', [for (final c in conditions) _condition(c)]),
             if (labels.isNotEmpty)

@@ -583,6 +583,9 @@ KubeFailure _describeApi(KubeApiException e, KubeContext? context) {
             : 'Coba lagi setelah ${retryAfter.inSeconds} detik.',
         status: code,
         retryAfter: retryAfter,
+        // Eviction yang ditahan PodDisruptionBudget menyebut PDB-nya di
+        // sini (reason `DisruptionBudget`).
+        causes: causes,
       );
   }
   if (code >= 500) {

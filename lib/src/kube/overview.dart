@@ -161,18 +161,33 @@ Status nodeStatus(Map<String, dynamic> node) {
   );
 }
 
-/// Penjelasan masalah node (pesan kubelet); '' bila tidak ada.
+/// Taint node seperti kubectl: `key=value:effect`, atau `key:effect` bila
+/// tanpa nilai.
+List<String> nodeTaints(Map<String, dynamic> node) => [
+  for (final t in _maps(node, ['spec', 'taints']))
+    if (_str(t, ['key']).isNotEmpty)
+      '${_str(t, ['key'])}'
+          '${_str(t, ['value']).isEmpty ? '' : '=${_str(t, ['value'])}'}'
+          ':${_str(t, ['effect'])}',
+];
+
+/// Penjelasan masalah node (pesan kubelet), lalu taint-nya; '' bila tidak
+/// ada.
 String nodeProblemDetail(Map<String, dynamic> node) {
   final ready = _readyCondition(node);
+  final taints = nodeTaints(node);
   return [
-    if (ready != null && ready['status'] != 'True')
-      ready
-    else
-      ..._pressures(node),
-  ].map((c) {
-    final message = _str(c, ['message']);
-    return message.isEmpty ? _str(c, ['reason']) : message;
-  }).where((s) => s.isNotEmpty).join('; ');
+    ...[
+      if (ready != null && ready['status'] != 'True')
+        ready
+      else
+        ..._pressures(node),
+    ].map((c) {
+      final message = _str(c, ['message']);
+      return message.isEmpty ? _str(c, ['reason']) : message;
+    }),
+    if (taints.isNotEmpty) 'taint: ${taints.join(', ')}',
+  ].where((s) => s.isNotEmpty).join('; ');
 }
 
 /// Alasan yang lebih rinci daripada teks status: pesan container yang
@@ -314,7 +329,8 @@ class NodesHealth extends ScannedSection {
   int get total => scanned;
 
   /// Node yang tidak siap, tertekan (memori/disk/PID/jaringan), di-cordon,
-  /// atau sedang dihapus. Taint tidak diperiksa.
+  /// atau sedang dihapus. Taint tidak membuat node bermasalah, tetapi
+  /// ditampilkan di keterangannya ([nodeProblemDetail]).
   final List<Map<String, dynamic>> problems;
 
   /// Nama semua node yang terbaca.

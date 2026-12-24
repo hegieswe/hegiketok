@@ -648,6 +648,7 @@ class _ClusterViewState extends State<ClusterView> {
       onReopen: d.replacement == null ? null : _reopen,
       paused: _paused,
       runner: widget.runner,
+      dock: widget.dock,
       onRefreshed: (latest) => _refreshed(d, latest),
       actions: [
         if (widget.logs case final logs? when LogSession.supports(d.entry.type))

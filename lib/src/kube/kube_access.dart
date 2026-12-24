@@ -53,8 +53,10 @@ final class AccessGrant {
     this.target,
     this._epoch,
     this._lease,
-    this.typedName,
-  ) : _issuedAt = _access._clock();
+    this.typedName, {
+    String? scope,
+  }) : _scope = scope ?? target,
+       _issuedAt = _access._clock();
 
   /// Umur izin yang belum dipakai.
   static const lifetime = Duration(seconds: 30);
@@ -70,6 +72,12 @@ final class AccessGrant {
   final String? typedName;
   final int _epoch;
   final AccessLease? _lease;
+
+  /// Target yang keputusannya ditegakkan saat izin dipakai: [target] itu
+  /// sendiri, kecuali izin dari sewa bercakupan ([AccessGrant.scopedLease]),
+  /// yang ditegakkan pada target persetujuan asalnya (mis. node yang
+  /// di-drain), dengan nama yang diketik untuk target itu.
+  final String _scope;
   final Duration _issuedAt;
   bool _used = false;
 
@@ -86,7 +94,7 @@ final class AccessGrant {
         _access._clock() - _issuedAt > lifetime) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, target, _epoch, typedName);
+    _access._ensure(action, _scope, _epoch, typedName);
     _used = true;
   }
 
@@ -98,7 +106,7 @@ final class AccessGrant {
     if (!_used || (_lease?._revoked ?? false)) {
       throw const AccessDenied(_expired);
     }
-    _access._ensure(action, target, _epoch, typedName);
+    _access._ensure(action, _scope, _epoch, typedName);
   }
 
   /// Pakai izin ini (pemeriksaan sama dengan [consume]) untuk akses yang
@@ -116,6 +124,43 @@ final class AccessGrant {
     consume(expected);
     return AccessLease._(_access, action, target, _epoch, typedName);
   }
+
+  /// Seperti [lease], tetapi sewanya hanya mengeluarkan izin untuk target di
+  /// [targets] lewat [AccessLease.issueFor]: satu persetujuan untuk
+  /// serangkaian permintaan yang sudah ditampilkan ke pengguna (drain: cordon
+  /// node lalu eviction tiap pod di rencananya).
+  ///
+  /// Rancangannya:
+  /// - Cakupannya dibekukan saat sewa dibuat. Target di luarnya (pod yang
+  ///   tidak ada di rencana yang disetujui) ditolak [AccessDenied].
+  /// - Tiap izin turunan tetap sekali pakai dan bertarget persis satu
+  ///   permintaan, jadi `KubeClient.mutate` tetap memeriksa targetnya dan
+  ///   tetap meminta dry-run yang sama sebelum permintaan nyata.
+  /// - Keputusan tingkat ditegakkan pada target izin ini (persetujuannya),
+  ///   setiap kali izin turunan keluar, dipakai, atau diperiksa ulang: tingkat
+  ///   yang turun ke Hanya-baca, mode hanya-baca global, atau pindah server
+  ///   menghentikan sisanya. Di Produksi nama yang diketik adalah nama objek
+  ///   persetujuan (node), bukan nama tiap pod.
+  AccessLease scopedLease(KubeAction expected, Iterable<String> targets) {
+    if (_lease != null) {
+      throw const AccessDenied(
+        'Izin ini hanya untuk satu koneksi. Ulangi dari awal.',
+      );
+    }
+    final scope = Set<String>.unmodifiable(targets);
+    if (scope.isEmpty) {
+      throw const AccessDenied('Tidak ada yang disetujui. Ulangi dari awal.');
+    }
+    consume(expected);
+    return AccessLease._(
+      _access,
+      action,
+      target,
+      _epoch,
+      typedName,
+      scope: scope,
+    );
+  }
 }
 
 /// Persetujuan yang bertahan selama satu shell/pendengar terbuka.
@@ -130,8 +175,9 @@ final class AccessLease {
     this.action,
     this.target,
     this._epoch,
-    this.typedName,
-  );
+    this.typedName, {
+    Set<String>? scope,
+  }) : _allowed = scope;
 
   final KubeAccess _access;
   final KubeAction action;
@@ -140,7 +186,13 @@ final class AccessLease {
   /// Dari izin asalnya; lihat [AccessGrant.typedName].
   final String? typedName;
   final int _epoch;
+
+  /// Cakupan sewa dari [AccessGrant.scopedLease]; null = sewa biasa.
+  final Set<String>? _allowed;
   bool _revoked = false;
+
+  /// Target yang boleh diminta lewat [issueFor]; kosong untuk sewa biasa.
+  Set<String> get scope => _allowed ?? const {};
 
   /// Gugur selamanya: [issue] tidak akan pernah berfungsi lagi.
   bool get expired => _revoked || _access._currentEpoch() != _epoch;
@@ -148,8 +200,32 @@ final class AccessLease {
   /// Izin sekali pakai yang baru, tanpa bertanya lagi.
   AccessGrant issue() {
     if (_revoked) throw const AccessDenied(_expired);
+    if (_allowed != null) return issueFor(target);
     _access._ensure(action, target, _epoch, typedName);
     return AccessGrant._(_access, action, target, _epoch, this, typedName);
+  }
+
+  /// Izin sekali pakai untuk [requested], hanya dari sewa bercakupan dan
+  /// hanya bila [requested] ada di cakupannya; lihat
+  /// [AccessGrant.scopedLease].
+  AccessGrant issueFor(String requested) {
+    if (_revoked) throw const AccessDenied(_expired);
+    final allowed = _allowed;
+    if (allowed == null || !allowed.contains(requested)) {
+      throw const AccessDenied(
+        'Permintaan ini tidak termasuk yang disetujui, jadi tidak dikirim.',
+      );
+    }
+    _access._ensure(action, target, _epoch, typedName);
+    return AccessGrant._(
+      _access,
+      action,
+      requested,
+      _epoch,
+      this,
+      typedName,
+      scope: target,
+    );
   }
 
   /// Akhiri sewa ini, berikut izin darinya yang belum dipakai.
