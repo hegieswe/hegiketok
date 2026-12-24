@@ -118,10 +118,14 @@ See [Kubernetes clusters](#kubernetes-clusters) for access levels and limits.
 - **Port forwarding** to a pod, a Service, or a workload.
 - **kubectl terminal**: your own shell, with `kubectl` already pointing at the
   cluster and namespace of the tab.
+- **Guarded changes**: edit YAML, restart, scale, roll back a Deployment,
+  delete, cordon, uncordon, and drain a node, suspend or resume a CronJob or
+  run it now, and add a debug container to a pod whose image has no shell.
+  Each one checks your permissions first, asks for confirmation according to
+  the cluster's access level, is sent as a server dry run before the real
+  change, and is written to a local action log. See
+  [Changing the cluster](#changing-the-cluster).
 - All of these also work through an SSH bastion.
-- **No changes to cluster objects yet**: there is no edit, scale, restart, or
-  delete button. Commands you type in a shell or a kubectl terminal can of
-  course change things.
 
 ### Data and updates
 
@@ -162,9 +166,9 @@ does not read your kubeconfig; it only offers *Tampilkan cluster Kubernetes…*
 (show Kubernetes clusters).
 
 **What works today:** browsing, logs, a shell in a container, port forwarding,
-and a kubectl terminal. **Not available yet:** buttons that change the cluster
-(edit, scale, restart, delete, debug containers), planned next, and after that
-usage history, a relation map, and Helm.
+a kubectl terminal, and guarded changes (see
+[Changing the cluster](#changing-the-cluster)). **Not available yet:** usage
+history, a relation map, and Helm.
 
 `kubectl` is only needed for the kubectl terminal, and for shells and port
 forwards on servers that do not accept WebSocket connections. The old
@@ -264,6 +268,103 @@ ahead, followed by Enter on an empty line while the first one runs.
 the app until the program ends, so the kubectl terminal asks first. The ordinary
 local terminal has the same limit but does not ask.
 
+### Changing the cluster
+
+Actions sit in the detail panel of an object. In the table, `e` opens the YAML
+editor and `Ctrl+D` the delete dialog for the selected row.
+
+| Action | For | Kind |
+| --- | --- | --- |
+| *Edit* (YAML) | any object you may `patch` | change |
+| *Restart* (rollout restart) | Deployment, StatefulSet, DaemonSet | change |
+| *Scale* | Deployment, StatefulSet, ReplicaSet | change; to 0 is destructive |
+| *Rollback* to an earlier revision | Deployment | destructive |
+| *Hapus* (delete) | any object you may `delete` | destructive |
+| *Cordon* / *Uncordon* | Node | change |
+| *Drain* | Node | destructive |
+| *Suspend* / *Lanjutkan* (resume), *Jalankan sekarang* (run now) | CronJob | change |
+| *Debug* (ephemeral debug container) | Pod | change |
+
+Every action goes the same way:
+
+1. Your Kubernetes permissions (RBAC) are checked before you click. A button
+   that is not allowed stays visible and says why.
+2. You confirm according to the access level (below), in a dialog that shows
+   what will happen.
+3. The action is written to the action log. If the log cannot be written, the
+   action does not run.
+4. The change is sent as a server dry run. Validation errors, webhook
+   rejections, and server warnings are shown in full; nothing has changed yet.
+5. A second dialog shows the dry-run result, and you apply it from there. The
+   real change is only sent if the access level and the global read-only
+   switch still allow it and the tab still points at the same server.
+
+| Level | Change | Destructive (delete, drain, scale to 0, rollback) |
+| --- | --- | --- |
+| Read-only (*Hanya-baca*) | not allowed | not allowed |
+| Careful (*Hati-hati*) | confirm in a dialog | firm confirmation: a red button that names the action, such as "Hapus pod api-0"; Enter does not confirm |
+| Production (*Produksi*) | type the object's name | type the object's name |
+
+In Production you type the name of the object itself (for example the pod,
+Deployment, node, or namespace), exactly, with matching case. Pasting is allowed;
+the field is never filled in for you. The dialog also shows the cluster,
+namespace, kind, and name. `Esc` always cancels.
+
+**Every change refers to the object you saw.** Edits, scale, rollback, and
+delete send the object's `resourceVersion` (delete also its `uid`). If the
+object changed on the server in the meantime, even only its status, the server
+refuses and nothing is changed; reload and try again. Restart, cordon,
+suspend, and debug containers only check that it is still the same object (its
+`uid`), so a running rollout does not get in their way.
+
+**Nothing is sent twice.** If the connection drops after a change was sent, or
+the server or a proxy answers with an error that leaves this open (500, 502,
+504, or 503 without a retry hint), HegiKetok does not retry. It says the
+result is *tidak bisa dipastikan* (cannot be confirmed), reads the object
+again, and logs the action as uncertain. Check before you try again.
+
+- **Edit**: the editor starts from the object without `status`,
+  `managedFields`, and the `last-applied` annotation, and you see a diff before
+  saving. Only what you changed is sent, as a merge patch, so hidden parts are
+  never overwritten. Secret values stay masked; a masked value you leave alone
+  keeps its old value. New and changed values are masked in the diff and the
+  log too. Objects over 1 MB cannot be edited here.
+- **Scale** warns when an HPA controls the workload; the HPA will change the
+  number again.
+- **Delete** removes one object, in the background like `kubectl delete`.
+  There is no force delete and no bulk delete. An object waiting for a
+  finalizer is shown as *sedang dihapus* (being deleted).
+- **Drain** shows which pods will be evicted and which are skipped (DaemonSet
+  and static pods). Pods without a controller and pods with `emptyDir` data
+  need a tick first. One confirmation covers the node and the pods in that
+  plan. A pod held by a PodDisruptionBudget is tried again every 5 seconds;
+  the drain stops after 10 minutes with a list of what is left. Cancelling
+  leaves the node cordoned.
+- **CronJob**: the tooltip of *Suspend* / *Lanjutkan* shows the next run.
+  *Jalankan sekarang* creates a Job `<cronjob>-manual-…` from the CronJob's
+  template, like `kubectl create job --from=cronjob/…`.
+- **Debug container**: offered when an image has no shell, and as a button on
+  a pod. The default image is `busybox:1.36`; you can change it, and it is
+  remembered per cluster. Opening the shell inside it is a separate shell
+  permission (one more click in Production). A debug container cannot be
+  removed from the pod again; it stays until the pod is deleted.
+
+### Action log
+
+The dry run and the real change are logged as separate entries, each with
+time, cluster (kubeconfig file and context
+name), server address, namespace, kind, name, verb, and the result (succeeded,
+failed, uncertain, or cancelled). The log never contains request bodies, YAML,
+Secret values, tokens, or the server's error messages, which can echo what was
+sent; only an error category is kept.
+
+Open it in **Settings → Catatan aksi** (action log), with filters per cluster
+and per result. The file is `kube-actions.jsonl` (one JSON object per line) in
+the app support folder, `~/Library/Application Support/app.nexusterm.nexusTerm/`
+on macOS, readable only by you. At 5 MB it is renamed to
+`kube-actions.jsonl.1`, so at most two files are kept. Commands you type in a
+shell or a kubectl terminal are not logged.
+
 ### Known limits
 
 - **Server certificates valid for more than 825 days do not work on macOS.**
@@ -276,32 +377,46 @@ local terminal has the same limit but does not ask.
 - Types that the cluster cannot watch are reloaded every minute instead of
   live. APIs that the server lists but cannot serve are shown under *API tidak
   tersedia* (unavailable APIs).
+- **Actions**: one object per action and one action at a time per tab; no
+  force delete and no bulk delete. Because edits, scale, rollback, and delete
+  refer to the object you saw, a very busy object (a pod that keeps
+  restarting, a Deployment in the middle of a rollout) can be refused until it
+  is quiet for a moment. Rollback is also offered for a paused Deployment; the
+  new template only rolls out after you resume it.
+- **Debug containers** cannot be removed from a pod. A debug shell closed
+  without `exit` keeps running, but cannot be reopened from HegiKetok
+  (`kubectl attach` still can); each *Debug* adds a new container. They need
+  Kubernetes 1.23 or later.
+- The next run of a CronJob whose time zone uses daylight saving time shows
+  *tidak bisa dihitung* (cannot be calculated). Without `spec.timeZone` it is
+  calculated in UTC.
 
 ### Access levels
 
 Each cluster has an access level, set in its settings. The interface shows
 these names in Indonesian:
 
-| Level | Logs | Port forward | Shell and kubectl terminal | Changes (planned) |
+| Level | Logs | Port forward | Shell and kubectl terminal | Changes |
 | --- | --- | --- | --- | --- |
 | Read-only (*Hanya-baca*) | yes | yes | no | no |
-| Careful (*Hati-hati*), the default | yes | yes | yes | after confirmation |
-| Production (*Produksi*) | yes | after one confirmation | after one confirmation, marked in red | after typing the name |
+| Careful (*Hati-hati*), the default | yes | yes | yes | after confirmation; destructive ones after a firm confirmation |
+| Production (*Produksi*) | yes | after one confirmation | after one confirmation, marked in red | after typing the object's name |
 
 A button that is not allowed stays visible and says why. If a cluster becomes
 read-only while a shell or kubectl terminal is open, typing into it is locked at
 once; what already runs there goes on. Logs and port forwards stay open.
 
 A cluster whose name or server contains `prod`, `prd`, `production`, or `live`
-as a separate word is suggested as Production until you decide. Once you have
-saved a cluster's settings, HegiKetok asks you to review them if the context
-later points to a different server. Clusters whose settings you never saved get
-no such notice, so save the level of the ones that matter.
+as a separate word is suggested as Production until you decide. HegiKetok
+remembers a cluster's server the first time you open it, and asks you to
+review the settings if the context later points to a different server.
+Settings saved by an older version without a server get the current server
+without a question.
 
 A **global read-only** switch in the title bar blocks shells, kubectl terminals,
-and changes on all clusters at once. A cluster's own level still applies where it
-is stricter: a port forward to a Production cluster asks for confirmation either
-way.
+and all actions that change a cluster, on all clusters at once. A cluster's own
+level still applies where it is stricter: a port forward to a Production
+cluster asks for confirmation either way.
 
 The levels limit what you can open in HegiKetok. They do not check the commands
 you type in a shell or a kubectl terminal. They are a guard against mistakes,
@@ -379,8 +494,11 @@ flutter test test/kube/lab_*_test.dart
 
 Run `k8s-wait` first: while the lab is still starting, these tests fail. They
 only accept the lab's own kubeconfig in `testlab/kube/` and refuse any server
-that is not the local lab, so they never touch your other clusters. To try the
-lab in the app, add `testlab/kube/config` as an extra kubeconfig file. See
+that is not the local lab, so they never touch your other clusters.
+`lab_actions_test.dart` changes the lab: it creates and deletes the namespace
+`hegi-uji-aksi`, and briefly cordons and drains the node
+`k3d-hegilab-agent-1`, which it always uncordons again. To try the lab in the
+app, add `testlab/kube/config` as an extra kubeconfig file. See
 [testlab/README.md](testlab/README.md) (in Indonesian) for details.
 
 ### Visual review
@@ -414,9 +532,12 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
   them, or at the next start after a crash. One small file without credentials
   (`kubectl-terminal-ditutup.yaml`) stays in the app support folder.
 - Kubernetes settings are stored on your device: the access level, server
-  address, and bastion of each cluster you saved, the paths of the extra
-  kubeconfig files you added, and log view choices per workload (not the filter
-  text).
+  address, and bastion of each cluster you opened or saved, the debug
+  container image per cluster, the paths of the extra kubeconfig files you
+  added, and log view choices per workload (not the filter text).
+- The action log (`kube-actions.jsonl`) stays on your device, readable only
+  by you, and contains no request bodies, YAML, Secret values, or tokens. See
+  [Action log](#action-log).
 - Network traffic is limited to the servers and clusters you connect to and
   the update check. The automatic check sends one public request to `api.github.com` at
   most once a day, carries no user data, and can be turned off in Settings.
@@ -437,14 +558,14 @@ lib/
     ├── session/            # terminal session and workspace tab interfaces
     ├── data/               # host/snippet repositories, credentials, encrypted vault
     ├── ssh/                # connector, known hosts, key tools, tmux protocol
-    ├── kube/               # kubeconfig, Kubernetes API client, logs, exec, port forwards
+    ├── kube/               # kubeconfig, Kubernetes API client, logs, exec, port forwards, actions, action log
     └── features/
         ├── workspace/      # tabs, splits, title bar, keyboard shortcuts
         ├── hosts/          # host list, editor, key tools, ssh config import
         ├── terminal/       # local shell and terminal view
         ├── ssh/            # SSH sessions, port forwarding, tmux control mode
         ├── sftp/           # dual-pane file manager
-        ├── kube/           # cluster list, tables, object details, dock (logs, shell, forwards)
+        ├── kube/           # cluster list, tables, object details, actions, dock (logs, shell, forwards)
         ├── server_info/ docker/ services/ cron/ users/
         ├── snippets/ command_palette/
         ├── settings/       # themes, backup, known hosts
@@ -467,8 +588,7 @@ The interface is currently in Indonesian.
 
 ## Roadmap
 
-- Kubernetes: guarded changes (YAML edit, scale, restart, delete), then metrics,
-  a relation map, and Helm
+- Kubernetes: metrics, a relation map, and Helm
 - Run one command across a group of hosts
 - Session recording to a file
 - Dynamic (SOCKS) and remote port forwarding

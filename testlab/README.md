@@ -68,7 +68,7 @@ jadi tidak di-commit. Skrip ini tidak menyentuh `~/.kube`.
 | Berkas | Akses | Untuk menguji |
 | --- | --- | --- |
 | `config` | Admin, `https://127.0.0.1:6550` | Semua fitur |
-| `limited.config` | Hanya melihat namespace `team-a` | Izin ditolak dan alasannya |
+| `limited.config` | Hanya melihat namespace `team-a` | Izin ditolak dan alasannya; semua aksi pengubah nonaktif |
 | `via-bastion.config` | Admin, `https://k3d-hegilab-server-0:6443` | Server yang hanya terjangkau lewat bastion |
 
 Di HegiKetok: beranda → **Kubernetes** → **Berkas kubeconfig…** → **Tambah
@@ -76,10 +76,15 @@ berkas…**, lalu pilih berkas itu. Untuk `via-bastion.config`, simpan dulu
 `lab-bastion` sebagai host SSH, lalu pilih host itu sebagai bastion di
 pengaturan cluster.
 
-Dengan kubectl, selalu sebut berkasnya:
+Dengan kubectl, **setiap** panggilan menyebut berkasnya dengan
+`--kubeconfig testlab/kube/config` dan memakai HOME serta `KUBECACHEDIR`
+sementara, juga untuk satu perintah pemeriksaan saja. kubectl tetap menulis
+cache dan membaca `~/.kube` walau diberi `--kubeconfig`:
 
 ```bash
-kubectl --kubeconfig testlab/kube/config get pods -A
+T=$(mktemp -d)
+HOME=$T KUBECACHEDIR=$T/cache kubectl --kubeconfig testlab/kube/config get pods -A
+rm -rf "$T"
 ```
 
 ### Isi contoh
@@ -107,6 +112,7 @@ flutter test test/kube/lab_*_test.dart
 | `lab_ui_integration_test.dart` | Tab cluster: ringkasan, tabel, detail, akun terbatas |
 | `lab_interactive_test.dart` | Log, shell, port-forward, dan terminal kubectl (zsh dan kubectl sungguhan), langsung dan lewat bastion; tombol yang nonaktif untuk akun terbatas |
 | `lab_kubectl_fallback_test.dart` | Shell dan port-forward lewat kubectl sungguhan. Server yang menolak WebSocket ditirukan di sisi app |
+| `lab_actions_test.dart` | Aksi tahap 3 lewat jalur yang sama dengan tombolnya (izin, catatan aksi, dry-run, permintaan nyata): edit YAML termasuk Secret, restart, scale, rollback, hapus, cordon dan drain, CronJob, dan container debug. Langsung dan lewat bastion; akun terbatas ditolak; catatan aksi tidak memuat nilai Secret. Lihat [Tes aksi](#tes-aksi-tahap-3) |
 
 Satu berkas saja, atau satu kelompok tes:
 
@@ -121,21 +127,58 @@ dilewati. Bila cluster menjawab tetapi klien HegiKetok gagal memakainya, tes
 gagal, bukan dilewati.
 
 **Lab belum siap.** Dua berkas pertama gagal dengan pesan "lab masih
-menyiapkan: …". Dua berkas lain tidak memeriksanya dan gagal dengan pesan yang
+menyiapkan: …". Berkas lain tidak memeriksanya dan gagal dengan pesan yang
 kurang jelas, jadi jalankan `k8s-wait` dulu. Beberapa tes menunggu sampai 3
 menit agar pod yang sengaja gagal tidak sedang dimulai ulang.
 
-**Yang diubah di lab.** Hanya pod `hegi-probe-…` berlabel `hegiketok-test=probe`
-di `team-a`. Pod itu dihapus setelah tes yang membuatnya, juga bila tesnya
-gagal. Bila prosesnya dihentikan paksa, pod dari `lab_interactive_test.dart` dan
-`lab_kubectl_fallback_test.dart` berhenti sendiri setelah 30 menit, tetapi tetap
-ada sebagai pod yang sudah berhenti. Sisa yang berumur lebih dari 10 menit
+**Yang diubah di lab.** Selain [tes aksi](#tes-aksi-tahap-3), hanya pod
+`hegi-probe-…` berlabel `hegiketok-test=probe` di `team-a`. Pod itu dihapus
+setelah tes yang membuatnya, juga bila tesnya gagal. Bila prosesnya dihentikan
+paksa, pod dari `lab_interactive_test.dart` dan `lab_kubectl_fallback_test.dart`
+berhenti sendiri setelah 30 menit, tetapi tetap ada sebagai pod yang sudah
+berhenti. Sisa yang berumur lebih dari 10 menit
 dihapus oleh tes lab berikutnya yang membersihkan pod ujinya.
 
 **Pengaman.** Server selain lab ini ditolak sebelum ada koneksi. kubectl
 sungguhan selalu memakai kubeconfig lab dan HOME sementara; di terminal, ia baru
 diketik setelah shell itu menunjukkan keduanya. Tes dengan terminal sungguhan
 hanya berjalan di macOS dan butuh `clang` (Xcode Command Line Tools).
+
+### Tes aksi (tahap 3)
+
+```bash
+./testlab/lab.sh k8s-wait
+flutter test test/kube/lab_actions_test.dart
+```
+
+Jalankan seluruh berkas sekaligus. Tes "catatan aksi" memeriksa catatan dari
+semua tes aksi, jadi bila hanya sebagian yang dipilih (`--name`,
+`--plain-name`) tes itu dilewati dengan alasannya. Grup "lewat bastion" butuh
+`./testlab/lab.sh up`. Satu tes boleh berjalan sampai 8 menit, karena restart,
+rollback, dan drain menunggu objeknya tenang.
+
+Tes ini **mengubah lab**, tetapi hanya:
+
+- namespace `hegi-uji-aksi`: dibuat di awal (sisa tes lama dihapus dulu) dan
+  dihapus di akhir sampai benar-benar hilang, juga bila tesnya gagal;
+- node `k3d-hegilab-agent-1`: di-cordon dan di-drain sebentar, lalu selalu
+  di-uncordon lagi, juga bila tesnya gagal. Drain hanya mengevakuasi pod di
+  `hegi-uji-aksi`; pod namespace lain di node itu tidak disentuh, dan itu
+  diperiksa.
+
+Catatan aksinya ditulis ke folder sementara, bukan ke catatan app. Setiap
+dry-run diperiksa: tidak boleh meninggalkan jejak di server.
+
+Bila prosesnya dihentikan paksa, node itu bisa tertinggal dalam keadaan
+cordon. Jalankan tesnya sekali lagi (ia mulai dengan uncordon dan menghapus
+namespace lama), atau bersihkan sendiri:
+
+```bash
+T=$(mktemp -d)
+HOME=$T KUBECACHEDIR=$T/cache kubectl --kubeconfig testlab/kube/config uncordon k3d-hegilab-agent-1
+HOME=$T KUBECACHEDIR=$T/cache kubectl --kubeconfig testlab/kube/config delete namespace hegi-uji-aksi --ignore-not-found
+rm -rf "$T"
+```
 
 ### Tes pilihan
 

@@ -336,10 +336,10 @@ Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
 2. **[Selesai, 13 Des 2026] Log, shell, terminal, port-forward** — termasuk
    lewat bastion, dan cadangan lewat kubectl untuk server yang menolak
    WebSocket.
-3. **[Belum dimulai] Aksi dengan pengaman** — konfirmasi bertingkat, diff,
-   dry-run, RBAC, catatan aksi, edit YAML,
+3. **[Selesai, 25 Des 2026] Aksi dengan pengaman** — konfirmasi bertingkat,
+   diff, dry-run, RBAC, catatan aksi, edit YAML,
    restart/scale/hapus/cordon/drain/CronJob, rollback Deployment, container
-   debug ephemeral.
+   debug ephemeral. Lihat "Keputusan tahap 3" di bawah.
 4. **[Belum dimulai] Metrik, peta relasi, Helm (baca + rollback), notifikasi,
    perintah
    keyboard lengkap.**
@@ -358,6 +358,37 @@ Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
 | Saringan log memakai mesin ekspresi sendiri (`log_filter.dart`) | `RegExp` Dart tidak bisa dihentikan di tengah jalan dan bisa membekukan app |
 | Menutup tab cluster atau item dock yang masih dipakai minta konfirmasi; keluar dari app tidak | Sama dengan terminal SSH yang sudah ada |
 | Cadangan lewat kubectl hanya bila server menolak WebSocket, tidak untuk 401, 403, 404, atau jaringan putus | Galat lain tidak sembuh dengan kubectl |
+
+### Keputusan tahap 3
+
+Disetujui pemilik 24 Des 2026, lalu disesuaikan dengan yang dibangun.
+
+| Keputusan | Alasan |
+| --- | --- |
+| Semua aksi lewat satu jalur (`ActionRunner`): RBAC → izin sesuai tingkat → catatan aksi → dry-run server → dialog hasil dry-run → permintaan nyata → hasil dicatat. Satu-satunya pintu ke POST (selain `SelfSubjectAccessReview`), PUT, PATCH, dan DELETE adalah `KubeClient.mutate`, yang menolak tanpa izin untuk target yang sama | Satu tempat untuk diperiksa; tombol tidak bisa melompati pengaman |
+| Di Produksi yang diketik adalah **nama objeknya** (pod, Deployment, node; untuk Namespace nama namespace-nya), persis, huruf besar-kecil dibedakan, tanpa isi otomatis. Dialog tetap menampilkan cluster, namespace, jenis, dan nama | Spec meminta "nama resource/namespace"; target lengkap terlalu panjang untuk diketik dan mendorong salin-tempel |
+| Dua dialog: langkah 1 persetujuan (klik, konfirmasi tegas, atau ketik nama), langkah 2 hasil dry-run dan peringatan server lalu "terapkan". Nama tidak diketik ulang di langkah 2. Aksi pengubah di Hati-hati jadi dua tekan | Persetujuan harus ada sebelum dry-run dikirim, dan permintaan nyata hanya setelah hasil dry-run dilihat |
+| "Konfirmasi tegas" di Hati-hati: tombol merah yang menyebut aksinya ("Hapus pod api-0"); Enter tidak pernah mengonfirmasi (fokus awal di Batal atau di kolom nama), Esc selalu membatalkan; ringkasan akibat selalu tampil | Membedakan aksi destruktif tanpa membuat Hati-hati serepot Produksi |
+| Aksi destruktif: hapus, drain, scale ke 0, rollback. Lainnya (edit, restart, scale, cordon/uncordon, suspend/lanjutkan, jalankan Job, container debug) aksi pengubah | Mengikuti §7.2; rollback mengganti template yang sedang berjalan |
+| Setiap aksi dikirim sebagai dry-run server dulu, termasuk hapus dan eviction. Untuk DELETE dan eviction, `dryRun` juga ditulis di body `DeleteOptions` | k3s v1.31.5 mengabaikan `?dryRun=All` pada DELETE yang ber-body dan benar-benar menghapus (ditemukan di lab) |
+| Prasyarat objek: edit, scale, dan hapus memakai `resourceVersion` (hapus juga `uid`); rollback memakai JSON patch `test /metadata/resourceVersion`. Restart, cordon/uncordon, suspend/lanjutkan, dan container debug memakai `metadata.uid` | Yang pertama mengubah isi yang dilihat pengguna. Yang kedua aditif atau idempoten, sedangkan status objeknya berubah terus, jadi `resourceVersion` akan sering menolak tanpa alasan; uid tetap menolak objek pengganti bernama sama |
+| Penolakan karena objek berubah tidak dinilai dari teks galat server, tetapi dari GET ulang yang membandingkan uid dan `resourceVersion` | Di lab, `test` yang gagal dijawab 422 berpesan umum, dan uid lain dijawab 422 "field is immutable", bukan 409 |
+| Permintaan pengubah tidak pernah diulang otomatis setelah body mungkin terkirim, juga setelah 500, 502, 504, atau 503 tanpa petunjuk coba lagi. Hasilnya dilaporkan "tidak bisa dipastikan", objeknya dibaca ulang, dan catatan aksi menyimpannya sebagai tidak pasti | Mengulang hapus atau scale bisa menggandakan efek |
+| Catatan aksi gagal ditulis → aksi tidak dijalankan. Bila hasilnya yang gagal dicatat setelah perubahan nyata, hasil itu tetap ditampilkan, dengan peringatan bahwa catatannya tidak lengkap | §7.2 butir 7 berlaku untuk setiap aksi |
+| Catatan aksi memuat kategori galat saja (kode HTTP, jenis, nama field), tidak pernah pesan server atau webhook. Pesan utuhnya hanya tampil di dialog | Pesan server bisa memantulkan nilai yang dikirim, mis. isi Secret |
+| Edit YAML mulai dari objek mentah tanpa `managedFields`, anotasi last-applied, dan `status`; dikirim sebagai JSON merge patch dari yang ditampilkan ke hasil edit, dengan `resourceVersion` yang dimuat. `resourceVersion` yang diketik di editor diabaikan | Bagian yang disembunyikan tidak ikut terkirim dan tidak tertimpa. Setelah 409, diff dihitung ulang terhadap versi terbaru |
+| Edit Secret boleh: nilainya tetap tersamar di editor sebagai penanda; penanda yang tidak diubah tidak dikirim, jadi nilai lama tetap. Nilai baru dan yang diganti tersamar di diff, dialog, dan catatan | Nilai tidak pernah tampil tanpa "Tampilkan", dan tidak bisa tertimpa `••••••` |
+| Jenis `Secret` dari grup API mana pun disamarkan, juga CRD | CRD bernama Secret hampir pasti berisi rahasia |
+| Satu objek per aksi; hapus banyak sekaligus tidak ada. Hapus memakai `propagationPolicy: Background`, tanpa hapus paksa dan tanpa melepas finalizer | Satu klik salah tidak boleh menghapus banyak objek (§4) |
+| Drain: satu persetujuan destruktif untuk node itu menjadi sewa yang hanya berlaku untuk cordon node itu dan eviction pod di rencana yang disetujui. Tiap langkah tetap dry-run dulu dan tercatat sendiri. Pod yang ditahan PodDisruptionBudget (429) dicoba lagi tiap 5 detik dengan dry-run baru, paling lama 10 menit. Batal: node tetap di-cordon | Mengetik nama node sekali, bukan sekali per pod; daftar pod dibekukan saat disetujui |
+| Rollback Deployment membaca ReplicaSet milik Deployment itu, lalu mengganti `spec.template` tanpa label `pod-template-hash` | Sama dengan `kubectl rollout undo` |
+| "Jalankan sekarang" membuat Job `<cronjob>-manual-<akhiran>` dari `jobTemplate`, dengan pemilik CronJob dan anotasi `cronjob.kubernetes.io/instantiate: manual` (menimpa nilai template) | Sama dengan `kubectl create job --from=cronjob/…`; Job-nya memang manual |
+| Jadwal berikutnya CronJob dihitung pengurai cron sendiri. Tanpa `spec.timeZone` dihitung sebagai UTC dan disebut begitu; zona dengan musim panas atau yang tidak dikenal tampil "tidak bisa dihitung" | Tanpa dependensi baru; lebih baik tidak tahu daripada waktu yang salah |
+| Container debug: image bawaan `busybox:1.36`, bisa diganti dan diingat per cluster. Dialog menyebut bahwa container debug tidak bisa dilepas lagi dari pod. Menambahkannya aksi pengubah; shell-nya lewat `pods/attach` dengan izin shell tersendiri (di Produksi satu klik lagi) | Sama dengan `kubectl debug`; registry privat butuh image sendiri |
+| Container debug yang sudah ditambahkan selalu dilaporkan, juga bila tampilan yang memulainya sudah ditutup. Di Hati-hati shell-nya tetap dibuka di dock; di Produksi hanya diberitahukan | Pengguna harus tahu container-nya tetap ada; shell di Hati-hati memang tanpa klik |
+| Server cluster dicatat saat cluster pertama dibuka, sebelum ada aksi. Entri lama tanpa server diisi server yang sekarang | Supaya konteks yang kemudian menunjuk server lain selalu ketahuan, juga untuk cluster yang pengaturannya tidak pernah disimpan |
+| Taint node tampil di detail node, dan di keterangan node bermasalah di ringkasan | Titipan §12: perlu dilihat sebelum cordon dan drain |
+| Tes lab boleh mengubah lab: hanya namespace `hegi-uji-aksi` yang dibuat dan dihapus tes, dan cordon/drain hanya pada node `k3d-hegilab-agent-1`, yang selalu di-uncordon lagi; drain hanya mengevakuasi pod di `hegi-uji-aksi` | Aksi tidak bisa dibuktikan tanpa mengubah sesuatu; cluster nyata tetap tidak tersentuh |
 
 ## 9. Diserahkan ke builder
 
@@ -400,8 +431,8 @@ Setiap tahap bisa dipakai sendiri dan lolos uji sebelum tahap berikut.
 
 ## 11. Batas yang diketahui
 
-Berlaku per 13 Desember 2026 dan diterima untuk tahap 1 dan 2. Yang masih ingin
-diperbaiki ada di §12.
+Berlaku per 25 Desember 2026 dan diterima untuk tahap 1 sampai 3. Yang masih
+ingin diperbaiki ada di §12.
 
 ### Koneksi dan jelajah
 
@@ -442,6 +473,64 @@ diperbaiki ada di §12.
 - Login lewat browser bisa memakan waktu lebih dari 30 detik umur izin. Umurnya
   dihitung saat mulai membuka; aturan dan jalurnya diperiksa lagi sebelum
   permintaan dikirim.
+- Server cluster dicatat saat cluster pertama dibuka. Entri tersimpan dari
+  versi lama yang belum punya server diisi server yang sekarang tanpa
+  bertanya; bila konteksnya sudah pindah server sebelum versi ini, perpindahan
+  itu tidak ketahuan.
+
+### Aksi pengubah
+
+- Tidak ada hapus paksa (grace period 0) dan tidak ada pelepasan finalizer.
+  Objek yang menunggu finalizer tampil "sedang dihapus"; pod yang macet di node
+  mati harus dihapus lewat kubectl.
+- Satu objek per aksi; tidak ada hapus banyak sekaligus. Drain berlaku untuk
+  satu node.
+- Satu aksi sekaligus per tab cluster.
+- Edit dan hapus mengirim prasyarat `resourceVersion` (hapus juga `uid`).
+  Bila objeknya berubah di server sejak dilihat, walau hanya statusnya, simpan
+  atau hapus ditolak; muat ulang lalu ulangi. Pada objek yang sangat sibuk,
+  seperti pod yang terus restart, ini bisa perlu menunggu saat tenang.
+- Scale dan rollback juga memakai `resourceVersion` objek saat dialog dibuka.
+  Selama rollout statusnya terus berubah, jadi scale atau rollback bisa ditolak
+  sampai rollout tenang. Restart, cordon/uncordon, suspend/lanjutkan, dan
+  container debug hanya memakai uid dan tidak terpengaruh.
+- Permintaan pengubah tidak pernah diulang otomatis. Bila sambungan putus
+  setelah permintaan terkirim, atau server menjawab 500, 502, 504, atau 503
+  tanpa petunjuk coba lagi, hasilnya dilaporkan "tidak bisa dipastikan" dan
+  objeknya dibaca ulang; periksa dulu sebelum mengulang. Menutup tab selagi
+  aksi berjalan sama akibatnya.
+- Edit YAML paling besar 1 MB; yang lebih besar lewat `kubectl edit`.
+  `status`, `managedFields`, dan anotasi last-applied tidak bisa diedit;
+  `apiVersion`, `kind`, nama, namespace, dan uid tidak bisa diganti.
+- Rollback juga ditawarkan untuk Deployment yang di-pause (kubectl
+  menolaknya). Template-nya diganti, tetapi rollout baru berjalan setelah
+  Deployment dilanjutkan.
+- Scale tidak melawan HPA: dialognya hanya memperingatkan bahwa HPA akan
+  mengubah jumlahnya lagi.
+- Drain berhenti setelah 10 menit dengan daftar pod yang tersisa. Batal atau
+  berhenti di tengah membiarkan node tetap di-cordon; uncordon sendiri bila
+  perlu.
+- Zona waktu CronJob yang memakai musim panas (DST), atau yang tidak dikenal,
+  membuat jadwal berikutnya tampil "tidak bisa dihitung": pengurai cron-nya
+  milik app sendiri, tanpa database zona waktu. Tanpa `spec.timeZone`, jadwal
+  dihitung sebagai UTC; controller yang memakai zona lain bisa berbeda.
+- Catatan aksi hanya mencatat aksi dari app di komputer ini, bukan perintah di
+  shell atau terminal kubectl. Paling banyak dua berkas 5 MB; catatan yang
+  lebih tua dibuang. Keterangan dipotong di 500 karakter. Aksi yang hasilnya
+  tidak sempat dicatat (app berhenti) tampil "tidak diketahui".
+
+### Container debug
+
+- Container debug tidak bisa dilepas lagi dari pod; ia tetap tercatat di spec
+  pod sampai pod dihapus.
+- Prosesnya berhenti saat shell-nya keluar dengan `exit` dan tidak bisa
+  dijalankan lagi; setiap Debug menambah container baru.
+- Shell debug yang ditutup tanpa `exit` tetap berjalan, tetapi tidak bisa
+  disambung lagi dari app (`kubectl attach` masih bisa).
+- Butuh Kubernetes 1.23 atau lebih baru, izin `patch pods/ephemeralcontainers`,
+  dan izin `pods/attach`. Bila container-nya belum berjalan setelah 2 menit
+  (mis. image tidak bisa ditarik), app berhenti menunggu; container-nya tetap
+  ada.
 
 ### Log
 
@@ -610,23 +699,26 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
 
 ## 12. Titipan untuk tahap 3 dan 4
 
-Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
+Per 25 Desember 2026. Yang sudah selesai dicoret. Path tanpa awalan ada di
+`lib/src/`.
 
 ### Yang harus dibangun lebih dulu di tahap 3
 
+Semuanya selesai di tahap 3.
+
 | Titipan | Berkas |
 | --- | --- |
-| Konfirmasi ketik nama belum ada: `request` selalu mengembalikan null dan dialognya selalu menolak untuk `NeedsTypedName` | `kube/kube_access.dart`, `features/kube/access_dialog.dart` |
-| Mengubah `request` dan dialognya saja tidak cukup: `consume`, `recheck`, dan `issue` lewat `_ensure`, yang selalu menolak `NeedsTypedName`. Jangan melonggarkan `_ensure` begitu saja. Izin harus mencatat bahwa nama sudah diketik untuk target itu, dan hanya izin dengan catatan itu yang boleh lolos | `kube/kube_access.dart` |
-| Yang harus diketik kini sama dengan seluruh target izin. Putuskan apakah cukup nama objeknya | `kube/kube_access.dart`, `kube/protection.dart` |
-| Aksi pengubah dan destruktif di Hati-hati sama-sama satu klik; "konfirmasi tegas" (§7.2) belum dibedakan | `kube/protection.dart` |
-| Klien belum punya PATCH, PUT, DELETE, dan dry-run. Setiap metode baru harus meminta `AccessGrant` dan mencocokkan targetnya, seperti `openExec` | `kube/kube_client.dart` |
-| Izin yang diambil di Hati-hati, tanpa catatan nama yang diketik, harus tetap ditolak setelah tingkatnya naik ke Produksi, seperti sekarang | `kube/kube_access.dart` |
-| Konteks yang berganti server hanya diketahui bila pengaturannya pernah disimpan; selain itu tingkat bawaan atau saran dipakai tanpa pemberitahuan. Catat server saat cluster pertama dibuka, sebelum ada aksi pengubah | `kube/cluster_settings.dart` |
-| Catatan aksi lokal (§7.2 butir 7) belum ada | baru |
-| Editor YAML harus mulai dari objek mentah. Tampilan YAML berasal dari `displayObject`, yang menyamarkan Secret dan membuang `managedFields` serta anotasi last-applied; menyimpannya kembali bisa menimpa nilai Secret dengan `••••••` | `kube/kube_yaml.dart`, `features/kube/resource_detail.dart` |
-| Yang bisa dipakai lagi: `KubeClient.can` untuk izin RBAC, `confirmAccess` untuk dialog, `KubeActionButton` untuk tombol nonaktif dengan alasan. `PodPermission` hanya untuk subresource pod | `kube/kube_client.dart`, `features/kube/access_dialog.dart`, `features/kube/kube_action_button.dart`, `features/kube/pod_permission.dart` |
-| Container debug ephemeral, termasuk tawaran saat image tidak punya shell | `features/kube/exec_launcher.dart`, `kube/exec_session.dart` |
+| ~~Konfirmasi ketik nama belum ada: `request` selalu mengembalikan null dan dialognya selalu menolak untuk `NeedsTypedName`~~ | `kube/kube_access.dart`, `features/kube/access_dialog.dart` |
+| ~~Mengubah `request` dan dialognya saja tidak cukup: `consume`, `recheck`, dan `issue` lewat `_ensure`, yang selalu menolak `NeedsTypedName`. Jangan melonggarkan `_ensure` begitu saja. Izin harus mencatat bahwa nama sudah diketik untuk target itu, dan hanya izin dengan catatan itu yang boleh lolos~~ | `kube/kube_access.dart` |
+| ~~Yang harus diketik kini sama dengan seluruh target izin. Putuskan apakah cukup nama objeknya~~ | `kube/kube_access.dart`, `kube/protection.dart` |
+| ~~Aksi pengubah dan destruktif di Hati-hati sama-sama satu klik; "konfirmasi tegas" (§7.2) belum dibedakan~~ | `kube/protection.dart` |
+| ~~Klien belum punya PATCH, PUT, DELETE, dan dry-run. Setiap metode baru harus meminta `AccessGrant` dan mencocokkan targetnya, seperti `openExec`~~ | `kube/kube_client.dart` |
+| ~~Izin yang diambil di Hati-hati, tanpa catatan nama yang diketik, harus tetap ditolak setelah tingkatnya naik ke Produksi, seperti sekarang~~ | `kube/kube_access.dart` |
+| ~~Konteks yang berganti server hanya diketahui bila pengaturannya pernah disimpan; selain itu tingkat bawaan atau saran dipakai tanpa pemberitahuan. Catat server saat cluster pertama dibuka, sebelum ada aksi pengubah~~ | `kube/cluster_settings.dart` |
+| ~~Catatan aksi lokal (§7.2 butir 7) belum ada~~ | baru |
+| ~~Editor YAML harus mulai dari objek mentah. Tampilan YAML berasal dari `displayObject`, yang menyamarkan Secret dan membuang `managedFields` serta anotasi last-applied; menyimpannya kembali bisa menimpa nilai Secret dengan `••••••`~~ | `kube/kube_yaml.dart`, `features/kube/resource_detail.dart` |
+| ~~Yang bisa dipakai lagi: `KubeClient.can` untuk izin RBAC, `confirmAccess` untuk dialog, `KubeActionButton` untuk tombol nonaktif dengan alasan. `PodPermission` hanya untuk subresource pod~~ | `kube/kube_client.dart`, `features/kube/access_dialog.dart`, `features/kube/kube_action_button.dart`, `features/kube/pod_permission.dart` |
+| ~~Container debug ephemeral, termasuk tawaran saat image tidak punya shell~~ | `features/kube/exec_launcher.dart`, `kube/exec_session.dart` |
 
 ### Keputusan pemilik yang ditunggu
 
@@ -636,6 +728,31 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SSH dan SFTP biasa; chacha20 sekitar sepuluh kali lebih cepat. Dengan bastion tanpa strict key exchange, chacha20 rentan terhadap Terrapin | `ssh/ssh_connector.dart` |
 | Menutup tab terminal lokal biasa kemungkinan besar meninggalkan shell-nya sampai app ditutup, karena shell interaktif mengabaikan SIGTERM | `features/terminal/local_terminal_session.dart` |
 | Sertifikat di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | `kube/kube_transport.dart` |
+| Aksi pengubah di Hati-hati butuh dua tekan: persetujuan, lalu "terapkan" setelah hasil dry-run tampil. Cukup satu dialog untuk aksi pengubah yang tidak destruktif? | `kube/action_runner.dart`, `features/kube/action_dialog.dart` |
+| Scale dan rollback ditolak selama status objeknya terus berubah (§11). Ganti ke prasyarat uid plus pemeriksaan nilai yang dilihat (replika, revisi)? | `kube/workload_actions.dart` |
+
+### Aksi pengubah (dari tahap 3)
+
+| Titipan | Berkas |
+| --- | --- |
+| Sambung lagi ke container debug yang masih berjalan dari detail Pod; sekarang setiap Debug menambah container baru (§11) | `features/kube/exec_launcher.dart` |
+| Rollback ditawarkan untuk Deployment yang di-pause; beri alasan nonaktif seperti restart | `kube/workload_actions.dart`, `features/kube/rollback_dialog.dart` |
+| Tingkat yang naik ke Produksi di antara langkah 1 dan 2 baru ditolak saat "terapkan"; periksa ulang sebelum dialog langkah 2 tampil | `kube/action_runner.dart` |
+| Dialog hasil "tidak bisa dipastikan" tidak menampilkan header `Warning` server | `features/kube/action_dialog.dart` |
+| Setelah patch container debug terkirim tetapi hasilnya gagal atau tidak pasti, pesannya harus menyebut bahwa container-nya mungkin sudah ada | `features/kube/exec_launcher.dart` |
+| Nilai Secret di bawah 4 karakter tidak disamarkan bila server menggemakannya; nilai yang diketik di anotasi Secret yang tersamar tidak disamarkan di diff | `kube/yaml_edit.dart` |
+| Hasil simpan yang tidak pasti di editor tampil dengan pita "Objek berubah di server" | `features/kube/yaml_editor.dart` |
+| `rollbackStale` menganggap setiap 422 sebagai basi bila `resourceVersion` berubah, jadi galat validasi sungguhan bisa tertutup selama rollout | `kube/workload_actions.dart` |
+| Rollback yang basi menampilkan dialog hasil umum dulu; pita konfliknya baru tampil setelah dialog ditutup. Hapus juga memberi dua umpan balik (dialog, lalu toast) | `features/kube/rollback_dialog.dart`, `features/kube/delete_flow.dart` |
+| Scale bisa dikirim selagi HPA masih dibaca; pencarian HPA mengabaikan grup `scaleTargetRef` dan berhenti diam-diam di 2.000 | `kube/workload_actions.dart`, `features/kube/scale_dialog.dart` |
+| Drain: galat tak terduga membuat fasenya "berjalan" selamanya; masalah catatan aksi per langkah dibuang; `Retry-After` pada 429 selain PDB diabaikan (tetap 5 detik); tingkat yang turun lalu naik lagi di antara dua langkah tidak menghentikannya | `kube/drain.dart`, `features/kube/drain_view.dart`, `kube/kube_access.dart` |
+| `approveScoped` hanya untuk drain, tetapi belum menolak langkah yang lebih ketat daripada persetujuannya | `kube/action_runner.dart` |
+| Catatan aksi yang tidak bisa dibaca tampil "Belum ada aksi"; sampai sekitar 10 MB dibaca ulang di utas UI setelah tiap tulis selagi dialognya terbuka | `kube/action_log.dart`, `features/kube/action_log_view.dart` |
+| Kode gateway lain (520, 524 di balik proxy) pada permintaan nyata dianggap pasti, bukan "tidak bisa dipastikan" | `kube/kube_client.dart` |
+| Tooltip CronJob yang di-suspend tetap berbunyi "Jadwal berikutnya"; sebaiknya "Bila dilanjutkan" | `features/kube/resource_detail.dart` |
+| Pemberitahuan container debug menutup toast lain yang sedang tampil | `features/kube/exec_launcher.dart` |
+| Daftar yang dimuat ulang tidak langsung menampilkan "Memuat…" | `kube/resource_store.dart` |
+| Berkas besar: `DiffView` di `yaml_editor.dart`, komponen dialog bersama di `scale_dialog.dart`, tombol CronJob di `resource_detail.dart`; pindahkan ke berkas sendiri | `features/kube/` |
 
 ### Izin, sesi, dan klien
 
@@ -671,10 +788,10 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | --- | --- |
 | Kolom `additionalPrinterColumns` untuk CRD (tahap 4) | `kube/resource_columns.dart` |
 | metrics-server yang dipasang belakangan baru dikenali setelah tersambung ulang (tahap 4) | `kube/overview.dart` |
-| Taint node tidak ditampilkan; perlu sebelum cordon dan drain | `kube/overview.dart`, `features/kube/resource_summary.dart` |
+| ~~Taint node tidak ditampilkan; perlu sebelum cordon dan drain~~ | `kube/overview.dart`, `features/kube/resource_summary.dart` |
 | Umur di tabel dan detail memakai jam Mac, bukan jam server | `kube/resource_columns.dart` |
 | Relasi Service → Pod basi sampai disegarkan (penting untuk peta relasi) | `kube/relations.dart`, `features/kube/resource_detail.dart` |
-| Objek CRD bernama `Secret` di grup API lain tidak disamarkan; perlu sebelum edit YAML | `kube/kube_yaml.dart` |
+| ~~Objek CRD bernama `Secret` di grup API lain tidak disamarkan; perlu sebelum edit YAML~~ | `kube/kube_yaml.dart` |
 | Jumlah di atas tabel tetap jumlah semua objek walau disaring | `features/kube/cluster_view.dart` |
 | Saringan teks mencocokkan ulang semua baris di setiap pembaruan; belum diukur di daftar besar | `features/kube/resource_table.dart` |
 | Hanya server yang terakhir ditinjau yang diingat per konteks | `kube/cluster_settings.dart` |
@@ -747,3 +864,5 @@ Semua masih terbuka per 13 Desember 2026. Path tanpa awalan ada di `lib/src/`.
 | Pod di belakang Service diganti selagi forward terbuka | Hanya dengan server tiruan; tes lab memakai target Pod |
 | Sertifikat klien berganti selagi log terbuka | Belum ada tes |
 | `KubectlContext.sweep()` di `main()` | Fungsinya diuji, pemanggilannya tidak (`lib/main.dart`) |
+| Aksi tahap 3 dari layar sungguhan | Tes lab menjalankan `ActionRunner`, `DrainRun`, dan alur container debug dengan dialog tiruan; tombol nonaktif untuk akun terbatas diperiksa di tingkat runner, bukan di tombol yang tampil |
+| Tes yang kadang gagal saat laptop sibuk | `kube_channel_test` ("ping kanal diam"), `port_forwarder_test`, `kubectl_fallback_test` (port-forward): lolos bila dijalankan sendiri |
