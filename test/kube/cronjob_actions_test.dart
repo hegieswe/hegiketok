@@ -13,6 +13,9 @@ import 'dart:math';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:nexus_term/src/features/kube/action_dialog.dart';
+import 'package:nexus_term/src/features/kube/cluster_dock.dart';
+import 'package:nexus_term/src/features/kube/cluster_view.dart';
+import 'package:nexus_term/src/features/kube/log_launcher.dart';
 import 'package:nexus_term/src/features/kube/resource_detail.dart';
 import 'package:nexus_term/src/kube/action_log.dart';
 import 'package:nexus_term/src/kube/action_runner.dart';
@@ -662,6 +665,87 @@ void main() {
       expect(opened.single.$2['metadata']['name'], name);
       expect(opened.single.$2['metadata']['namespace'], 'shop');
       await stop(tester);
+    });
+
+    Future<void> runNow(WidgetTester tester) async {
+      await tester.tap(find.byKey(const Key('kube.cronjob.run')));
+      await confirmBothSteps(tester);
+      await pumpUntil(
+        tester,
+        () => find.byKey(const Key('kube.cronjob.openLogs')).evaluate()
+            .isNotEmpty,
+        reason: 'pemberitahuan Job dibuat',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    testWidgets('pemberitahuan "Buka log" hilang sendiri setelah 8 detik '
+        '(tidak menetap walau bertombol aksi)', (tester) async {
+      await start(tester);
+      await pumpDetail(tester, api.object(_cronJobs, 'shop', 'backup')!);
+      await runNow(tester);
+      expect(find.byKey(const Key('kube.cronjob.openLogs')), findsOneWidget);
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pump(const Duration(seconds: 1)); // animasi keluar
+      expect(find.byKey(const Key('kube.cronjob.openLogs')), findsNothing);
+      expect(opened, isEmpty);
+      await stop(tester);
+    });
+
+    testWidgets('tab cluster: "Buka log" ditekan setelah tampilannya dilepas '
+        'tidak melempar galat dan tidak membuka apa-apa', (tester) async {
+      await start(tester);
+      final dock = DockController();
+      final logs = LogLauncher(
+        session: session,
+        access: access,
+        dock: dock,
+        settings: () => null,
+      );
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final show = ValueNotifier(true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: show,
+              builder: (_, on, _) => on
+                  ? ClusterView(
+                      session: session,
+                      settings: session.settings,
+                      runner: runner,
+                      dock: dock,
+                      logs: logs,
+                    )
+                  : const SizedBox(),
+            ),
+          ),
+        ),
+      );
+      await waitFor(tester, const Key('kube.nav.batch/cronjobs'), 'navigasi');
+      await tester.tap(find.byKey(const Key('kube.nav.batch/cronjobs')));
+      await pumpUntil(
+        tester,
+        () => find.text('backup').evaluate().isNotEmpty,
+        reason: 'baris cronjob',
+      );
+      await tester.tap(find.text('backup'));
+      await waitFor(tester, const Key('kube.cronjob.run'), 'panel detail');
+      await runNow(tester);
+      show.value = false;
+      await tester.pump();
+      expect(find.byType(ClusterView), findsNothing);
+      await tester.tap(find.byKey(const Key('kube.cronjob.openLogs')));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(dock.items, isEmpty);
+      await stop(tester);
+      logs.dispose();
+      dock.dispose();
+      show.dispose();
     });
 
     testWidgets('Jalankan dua kali: nama Job berbeda', (tester) async {

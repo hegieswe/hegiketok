@@ -651,7 +651,11 @@ class _ClusterViewState extends State<ClusterView> {
       dock: widget.dock,
       onRefreshed: (latest) => _refreshed(d, latest),
       onOpenLogs: switch (widget.logs) {
-        final logs? => (t, o) => unawaited(logs.open(context, t, o)),
+        // Pemberitahuannya bisa ditekan setelah tampilan ini dilepas.
+        final logs? => (t, o) {
+          if (!mounted) return;
+          unawaited(logs.open(context, t, o));
+        },
         null => null,
       },
       actions: [

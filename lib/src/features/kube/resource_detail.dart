@@ -473,6 +473,10 @@ class _ResourceDetailState extends State<ResourceDetail> {
           ),
           duration: const Duration(seconds: 8),
           behavior: SnackBarBehavior.floating,
+          // Dengan tombol aksi, SnackBar bawaannya menetap sampai disentuh;
+          // pemberitahuan ini harus hilang sendiri.
+          persist: false,
+          showCloseIcon: true,
           action: open == null || job == null
               ? null
               : SnackBarAction(
