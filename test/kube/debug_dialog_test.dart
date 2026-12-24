@@ -16,7 +16,7 @@ import 'package:nexus_term/src/features/kube/cluster_tab.dart';
 import 'package:nexus_term/src/features/kube/debug_dialog.dart';
 import 'package:nexus_term/src/features/kube/exec_view.dart';
 import 'package:nexus_term/src/features/kube/kube_action_button.dart';
-import 'package:nexus_term/src/features/kube/scale_dialog.dart'
+import 'package:nexus_term/src/features/kube/workload_dialog_parts.dart'
     show WorkloadNote;
 import 'package:nexus_term/src/features/workspace/workspace_screen.dart';
 import 'package:nexus_term/src/kube/action_log.dart';

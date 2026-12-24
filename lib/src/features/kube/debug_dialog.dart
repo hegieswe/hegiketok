@@ -7,7 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../kube/action_runner.dart';
 import '../../kube/debug_container.dart';
 import '../../theme/app_theme.dart';
-import 'scale_dialog.dart' show DialogFooter, DialogHeader, WorkloadNote;
+import 'workload_dialog_parts.dart';
 
 /// Pilihan pengguna di [showDebugDialog].
 class DebugChoice {

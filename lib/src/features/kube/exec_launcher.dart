@@ -537,9 +537,11 @@ class ShellLauncher extends ChangeNotifier {
     if (client == null) throw const _Refused(_offline);
     run.waiting = true;
     notifyListeners();
+    final limit = debugWaitLimit.inMinutes >= 1
+        ? '${debugWaitLimit.inMinutes} menit'
+        : '${debugWaitLimit.inSeconds} detik';
     run.say(
-      'Menunggu container debug $container berjalan (paling lama '
-      '${debugWaitLimit.inMinutes >= 1 ? '${debugWaitLimit.inMinutes} menit' : '${debugWaitLimit.inSeconds} detik'})…',
+      'Menunggu container debug $container berjalan (paling lama $limit)…',
       const Duration(seconds: 4),
     );
     final wait = await waitForDebugContainer(

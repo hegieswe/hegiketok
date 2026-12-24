@@ -20,7 +20,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
 import 'access_dialog.dart';
 import 'resource_summary.dart' show kubeToast;
-import 'yaml_editor.dart' show DiffView;
+import 'diff_view.dart';
 
 /// [ActionUi] untuk app: [confirmAction] dan [showActionResult].
 class DialogActionUi implements ActionUi {
@@ -591,10 +591,7 @@ class _ResultDialog extends StatelessWidget {
 
   List<Widget> _content() => switch (result) {
     ActionDone(:final result) => [
-      Text(
-        'Perubahannya sudah diterapkan di cluster.',
-        style: _bodyStyle(),
-      ),
+      Text('Perubahannya sudah diterapkan di cluster.', style: _bodyStyle()),
       if (result.warnings.isNotEmpty) ...[
         const SizedBox(height: 10),
         _Warnings([for (final w in result.warnings) _r(w)]),
@@ -606,10 +603,7 @@ class _ResultDialog extends StatelessWidget {
     ActionFailed(:final failure) => [
       ..._failure(failure),
       const SizedBox(height: 10),
-      Text(
-        'Tidak ada yang diubah di cluster.',
-        style: _muted(12),
-      ),
+      Text('Tidak ada yang diubah di cluster.', style: _muted(12)),
     ],
     ActionUncertain(
       :final failure,

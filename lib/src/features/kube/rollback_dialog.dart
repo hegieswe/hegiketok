@@ -21,9 +21,8 @@ import '../../kube/resource_columns.dart' show formatAge;
 import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
 import 'action_dialog.dart' show showActionResult;
-import 'scale_dialog.dart'
-    show DialogFooter, DialogHeader, WorkloadBand, WorkloadNote;
-import 'yaml_editor.dart' show DiffView;
+import 'diff_view.dart';
+import 'workload_dialog_parts.dart';
 
 /// ReplicaSet yang dibaca paling banyak untuk daftar revisi.
 const _rsScanLimit = 2000;
@@ -253,8 +252,11 @@ class _RollbackDialogState extends State<RollbackDialog> {
   Future<void> _reload(String note) async {
     final client = widget.session.client;
     if (client == null) {
-      setState(() => _problem = 'Versi terbaru belum bisa dibaca: cluster '
-          'tidak tersambung.');
+      setState(
+        () => _problem =
+            'Versi terbaru belum bisa dibaca: cluster '
+            'tidak tersambung.',
+      );
       return;
     }
     try {
@@ -292,7 +294,9 @@ class _RollbackDialogState extends State<RollbackDialog> {
 
   List<DiffLine> _diffFor(Revision r) {
     final memo = _diff;
-    if (memo != null && identical(memo.$1, _deployment) && identical(memo.$2, r)) {
+    if (memo != null &&
+        identical(memo.$1, _deployment) &&
+        identical(memo.$2, r)) {
       return memo.$3;
     }
     final d = rollbackDiff(_deployment, r);
@@ -420,7 +424,9 @@ class _RollbackDialogState extends State<RollbackDialog> {
                 submitLabel: _conflict == null ? 'Rollback…' : 'Rollback lagi…',
                 danger: true,
                 onSubmit:
-                    busy || !ok || rollbackDeploymentRefusal(_deployment) != null
+                    busy ||
+                        !ok ||
+                        rollbackDeploymentRefusal(_deployment) != null
                     ? null
                     : () => unawaited(_submit()),
                 runner: widget.runner,
@@ -562,7 +568,9 @@ class _RollbackDialogState extends State<RollbackDialog> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: faint ? AppTheme.textMuted : AppTheme.textPrimary,
+                        color: faint
+                            ? AppTheme.textMuted
+                            : AppTheme.textPrimary,
                         fontFamily: 'Menlo',
                         fontSize: 11.5,
                       ),
@@ -585,8 +593,11 @@ class _RollbackDialogState extends State<RollbackDialog> {
                 ),
               ),
               if (r.current)
-                _chip(const Key('kube.rollback.current'), 'aktif',
-                    AppTheme.success)
+                _chip(
+                  const Key('kube.rollback.current'),
+                  'aktif',
+                  AppTheme.success,
+                )
               else if (r.sameAsCurrent)
                 _chip(null, 'sama dengan sekarang', AppTheme.textMuted),
             ],

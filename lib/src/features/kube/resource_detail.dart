@@ -310,8 +310,10 @@ class _ResourceDetailState extends State<ResourceDetail> {
                 label: label,
                 tooltip: tooltip,
                 // Waktunya saat diklik, bukan saat panel dibangun.
-                onPressed: () =>
-                    runner.run(context, restartSpec(type, object, DateTime.now())),
+                onPressed: () => runner.run(
+                  context,
+                  restartSpec(type, object, DateTime.now()),
+                ),
               ),
       );
     }

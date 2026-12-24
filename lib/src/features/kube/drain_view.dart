@@ -21,7 +21,7 @@ import '../../theme/ui.dart';
 import 'cluster_dock.dart';
 import 'kube_action_button.dart';
 import 'resource_summary.dart' show kubeToast;
-import 'scale_dialog.dart' show DialogFooter, DialogHeader, WorkloadNote;
+import 'workload_dialog_parts.dart';
 
 const _podType = KubeResourceType(
   group: '',
@@ -165,10 +165,7 @@ Future<void> _openDrain(
   required Map<String, dynamic> node,
 }) async {
   if (runner.busy) {
-    kubeToast(
-      context,
-      kTabBusyMessage,
-    );
+    kubeToast(context, kTabBusyMessage);
     return;
   }
   final name = _nodeName(node);
