@@ -33,6 +33,8 @@ void _openssl(String cwd, List<String> args) {
 
 const _ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1'];
 const _rsa = ['-newkey', 'rsa:2048'];
+List<String> _curve(String name) =>
+    ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:$name'];
 
 /// Sertifikat uji sekali pakai.
 class _Pki {
@@ -71,6 +73,7 @@ class _Pki {
     String extra = '',
     List<String> key = _ec,
     String digest = '-sha256',
+    List<String> sign = const [],
   }) {
     File('$d/$name.ext').writeAsStringSync(
       'subjectAltName=$san\n'
@@ -84,7 +87,8 @@ class _Pki {
     _openssl(d, [
       'x509', '-req', '-in', '$name.csr', '-CA', '$ca.crt', //
       '-CAkey', '$ca.key', '-CAcreateserial', '-days', '$days',
-      '-extfile', '$name.ext', digest, '-out', '$name.crt',
+      '-extfile', '$name.ext', if (digest.isNotEmpty) digest, ...sign,
+      '-out', '$name.crt',
     ]);
   }
 
@@ -138,6 +142,7 @@ void main() {
   group('dengan sertifikat uji', skip: skip, () {
     late _Pki pki;
     late bool sha1Made;
+    late bool edMade;
     final now = DateTime.now().add(const Duration(hours: 1));
 
     setUpAll(() async {
@@ -164,7 +169,24 @@ void main() {
         ..leaf('bynosign', ca: 'nosign')
         ..leaf('bync', ca: 'nc')
         ..leaf('cleaf', ca: 'ca', extra: 'basicConstraints=critical,CA:TRUE\n')
-        ..leaf('rsa1024', ca: 'rsaca', key: const ['-newkey', 'rsa:1024']);
+        ..leaf('rsa1024', ca: 'rsaca', key: const ['-newkey', 'rsa:1024'])
+        ..ca('ca384', _curve('secp384r1'))
+        ..ca('ca521', _curve('secp521r1'))
+        ..leaf('ec384', ca: 'ca384', digest: '-sha384')
+        ..leaf('ec521', ca: 'ca521', digest: '-sha512')
+        ..leaf('ec256sha512', ca: 'ca', digest: '-sha512')
+        ..leaf('rsa512', ca: 'rsaca', key: _rsa, digest: '-sha512')
+        ..leaf('rsapss', ca: 'rsaca', key: _rsa, sign: const [
+          '-sigopt', 'rsa_padding_mode:pss', '-sigopt', 'rsa_pss_saltlen:32',
+        ]);
+      try {
+        pki
+          ..ca('caed', const ['-newkey', 'ed25519'])
+          ..leaf('byed', ca: 'caed', digest: '');
+        edMade = true;
+      } on StateError {
+        edMade = false; // openssl ini tak punya Ed25519
+      }
       try {
         pki.leaf('sha1', ca: 'ca', digest: '-sha1');
         sha1Made = true;
@@ -421,6 +443,20 @@ void main() {
       test('leaf ber-cA=TRUE ditolak, kecuali ia sendiri di kubeconfig', () {
         expect(v('cleaf'), contains('sertifikat CA'));
         expect(v('cleaf', anchors: 'cleaf'), isNull);
+      });
+      test('P-384/SHA-384, P-521/SHA-512, SHA-512 pada EC dan RSA → sah', () {
+        expect(v('ec384', anchors: 'ca384'), isNull);
+        expect(v('ec521', anchors: 'ca521'), isNull);
+        expect(v('ec256sha512'), isNull);
+        expect(v('rsa512', anchors: 'rsaca'), isNull);
+      });
+      test('RSA-PSS dan Ed25519 → ditolak', () {
+        expect(v('rsapss', anchors: 'rsaca'), isNotNull);
+        if (!edMade) {
+          markTestSkipped('openssl ini tidak bisa membuat sertifikat Ed25519');
+          return;
+        }
+        expect(v('byed', anchors: 'caed'), isNotNull);
       });
       test('RSA di bawah 2048 bit → ditolak', () {
         expect(v('rsa1024', anchors: 'rsaca'), contains('2048'));
