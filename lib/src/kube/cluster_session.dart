@@ -316,6 +316,23 @@ class ClusterSession extends ChangeNotifier {
   KubeFailure? get trouble => connected ? _trouble : null;
   KubeFailure? _trouble;
 
+  /// Sertifikat API server yang ditolak karena berbeda dari sematan cluster
+  /// ini, sejak sambungan terakhir yang berhasil; null bila tidak ada.
+  /// Sematan hanya berlaku untuk sambungan app sendiri: kubectl memeriksa
+  /// sertifikat dengan CA di kubeconfig saja, jadi selama ini terisi
+  /// terminal kubectl dan kubectl cadangan tab ini dikunci (lihat
+  /// `KubectlContext`). Kosong lagi hanya sesudah tersambung kembali.
+  KubeCertificateRefusal? get certificateChanged => _certificateChanged;
+  KubeCertificateRefusal? _certificateChanged;
+
+  /// Catat [f] bila ia penolakan karena sematan; true bila baru tercatat.
+  bool _notePinRefusal(KubeFailure? f) {
+    final c = f?.certificate;
+    if (c?.pinned == null || _certificateChanged != null) return false;
+    _certificateChanged = c;
+    return true;
+  }
+
   /// Kenapa [reconnect] terakhir tidak jadi, selagi koneksi lama masih
   /// dipakai (mis. konteksnya tidak ada lagi di kubeconfig).
   KubeFailure? get notice => _notice;
@@ -491,6 +508,7 @@ class ClusterSession extends ChangeNotifier {
 
   void _onOutcome(KubeClient client, KubeFailure? f) {
     if (_disposed || !identical(client, _client)) return;
+    if (_notePinRefusal(f)) notifyListeners();
     if (f?.kind == _trouble?.kind) return;
     // Kredensial ditolak tidak "pulih" karena jaringan ikut bermasalah; hanya
     // jawaban server yang menghapusnya.
@@ -634,6 +652,7 @@ class ClusterSession extends ChangeNotifier {
       _endConnecting(attempt);
       _lost = null;
       _trouble = null;
+      _certificateChanged = null;
       _up
         ..reset()
         ..start();
@@ -648,6 +667,7 @@ class ClusterSession extends ChangeNotifier {
       _closePending();
       _endConnecting(attempt);
       _failure = e.failure;
+      _notePinRefusal(e.failure);
       if (_auto && e.failure.kind == KubeFailureKind.unreachable) {
         _scheduleReconnect();
       }

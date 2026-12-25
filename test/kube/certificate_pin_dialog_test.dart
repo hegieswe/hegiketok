@@ -280,6 +280,48 @@ void main() {
       expect(find.textContaining('gagal disimpan'), findsOneWidget);
     });
 
+    test('teks galat sematan tanpa awalan Dart', () {
+      expect(
+        pinFailureText(
+          StateError('Cluster ini sudah menyematkan sertifikat lain.'),
+        ),
+        'Cluster ini sudah menyematkan sertifikat lain.',
+      );
+      expect(
+        pinFailureText(const KubeSettingsNotSaved()),
+        contains('ruang disk'),
+      );
+      final other = pinFailureText(Exception('secret'));
+      expect(other, isNot(contains('Exception:')));
+      expect(other, isNot(contains('secret')));
+      expect(other, contains('coba lagi'));
+    });
+
+    testWidgets('sematan lain sudah ada (StateError) → pesannya tanpa "Bad '
+        'state"', (tester) async {
+      await _pumpButton(
+        tester,
+        (context) => unawaited(
+          trustCertificateFlow(
+            context,
+            cluster: 'lab',
+            server: 'api.lab.test',
+            certificate: _offer(),
+            currentServer: _server,
+            pin: (fp) async => throw StateError('Cluster ini sudah X.'),
+            reconnect: () {},
+          ),
+        ),
+      );
+      await tester.tap(find.text('Percayai sertifikat ini'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('gagal disimpan: Cluster ini sudah X.'),
+        findsOne,
+      );
+      expect(find.textContaining('Bad state'), findsNothing);
+    });
+
     testWidgets('server berubah sejak penolakan → tidak disematkan', (
       tester,
     ) async {

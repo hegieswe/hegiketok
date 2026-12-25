@@ -11,7 +11,7 @@ import '../../models/ssh_host.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/form_fields.dart';
 import '../../theme/ui.dart';
-import 'certificate_pin_dialog.dart' show fingerprintLines;
+import 'certificate_pin_dialog.dart' show fingerprintLines, pinFailureText;
 
 /// Penjelasan satu baris tiap tingkat perlindungan (spec 7.2).
 String protectionExplanation(ProtectionLevel l) => switch (l) {
@@ -150,7 +150,7 @@ class _ClusterSettingsDialogState
       if (mounted) {
         setState(() {
           _removingPin = false;
-          _pinError = 'Sematan gagal dihapus: $e';
+          _pinError = 'Sematan gagal dihapus: ${pinFailureText(e)}';
         });
       }
     }
@@ -484,8 +484,11 @@ class _ClusterSettingsDialogState
       children: [
         Text(
           'Dipercayai walau berlaku lebih dari 825 hari. Sertifikat dengan '
-          'sidik jari lain ditolak; hapus sematan ini dulu bila server memakai '
-          'sertifikat baru.',
+          'sidik jari lain ditolak untuk sambungan HegiKetok sendiri; hapus '
+          'sematan ini dulu bila server memakai sertifikat baru. kubectl di '
+          'terminal kubectl memeriksa sertifikat hanya dengan CA di '
+          'kubeconfig; bila sertifikatnya berganti, kubectl di tab ini '
+          'dikunci.',
           style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
         ),
         const SizedBox(height: 8),

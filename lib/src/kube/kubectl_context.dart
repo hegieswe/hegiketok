@@ -379,6 +379,8 @@ class KubectlContext {
     final now = _session.context;
     if (_session.disposed) {
       _expire('Tab cluster ini sudah ditutup.');
+    } else if (_session.certificateChanged != null) {
+      _expire(kubectlPinLock);
     } else if (_session.routeIdentity != _route ||
         now.key != _context.key ||
         now.cluster.name != _context.cluster.name ||
@@ -391,6 +393,14 @@ class KubectlContext {
     }
     _tunnel?.sync();
   }
+
+  /// Alasan konteks gugur karena sertifikat API server berbeda dari sematan.
+  static const kubectlPinLock =
+      'Sertifikat API server berbeda dari yang Anda percayai untuk cluster '
+      'ini, jadi kubectl di tab ini dikunci: sematan hanya berlaku untuk '
+      'sambungan HegiKetok sendiri, sedangkan kubectl memeriksa sertifikat '
+      'hanya dengan CA di kubeconfig. Tanyakan admin cluster. Sesudah tab '
+      'tersambung lagi, buka terminal kubectl yang baru.';
 
   /// Login yang dipilih app harus pasti sama dengan pilihan kubectl.
   static void _checkLogin(KubeUser u) {

@@ -279,6 +279,7 @@ abstract class _KubectlRun {
         namespace: namespace,
         grant: _lease.issue(),
       );
+      context.expired.addListener(_onExpired);
       final ready = kubectlEnvironment(env, context.kubeconfigEnv);
       await _recheck();
       _ensure(); // sekali lagi, tanpa `await` sebelum prosesnya dibuat
@@ -352,6 +353,9 @@ abstract class _KubectlRun {
 
   /// Berakhir sendiri setelah terhubung.
   void _onLost(int code);
+
+  /// Konteks kubectl-nya gugur selagi berjalan.
+  void _onExpired() {}
 
   /// Lepaskan yang memakai proses ini, seketika.
   void _release();
@@ -948,6 +952,19 @@ class KubectlForward extends _KubectlRun {
       'kubectl kehilangan sambungan ke pod $pod, jadi koneksi yang sedang '
       'berjalan terputus. Coba lagi; koneksi berikutnya memulai yang baru.',
     );
+  }
+
+  /// Sertifikat API server berbeda dari sematan: kubectl yang sudah
+  /// berjalan tidak mengenal sematan, jadi ia dihentikan, bersama koneksinya.
+  /// Konteks yang gugur karena hal lain tidak menghentikannya di sini.
+  @override
+  void _onExpired() {
+    if (_shutting != null ||
+        _context?.expired.value != KubectlContext.kubectlPinLock) {
+      return;
+    }
+    _trouble(KubectlContext.kubectlPinLock);
+    unawaited(close());
   }
 
   /// Satu koneksi TCP ke port [port] di pod. Hanya setelah uid podnya

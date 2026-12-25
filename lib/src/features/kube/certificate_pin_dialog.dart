@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../kube/cluster_settings.dart' show KubeSettingsNotSaved;
 import '../../kube/kube_transport.dart'
     show KubeCertificateRefusal, certificateDay, kMacMaxCertificateDays;
 import '../../theme/app_theme.dart';
@@ -36,6 +37,16 @@ Future<bool> showCertificatePinDialog(
   );
   return ok == true;
 }
+
+/// Kalimat Indonesia untuk galat menyimpan atau menghapus sematan [e],
+/// tanpa awalan Dart seperti "Bad state:".
+String pinFailureText(Object e) => switch (e) {
+  StateError(:final message) => message,
+  KubeSettingsNotSaved() => '$e',
+  _ =>
+    'penyimpanan app menolak perubahan (${e.runtimeType}). Periksa ruang '
+        'disk, lalu coba lagi.',
+};
 
 /// Alur lengkap dari panel "Gagal tersambung": dialog, lalu [pin] menyimpan
 /// sidik jarinya dan [reconnect] menyambung lagi. Gagal menyimpan dilaporkan
@@ -75,7 +86,7 @@ Future<void> trustCertificateFlow(
     if (context.mounted) {
       kubeToast(
         context,
-        'Sidik jari sertifikat gagal disimpan: $e',
+        'Sidik jari sertifikat gagal disimpan: ${pinFailureText(e)}',
         duration: const Duration(seconds: 6),
       );
     }
@@ -154,7 +165,9 @@ class CertificatePinDialog extends StatelessWidget {
                     const FieldWarning(
                       'Bila ragu, cocokkan sidik jari ini dengan admin cluster. '
                       'Sidik jarinya disimpan untuk cluster ini saja. Bila '
-                      'sertifikat server berganti, sambungan ditolak lagi.',
+                      'sertifikat server berganti, sambungan HegiKetok '
+                      'ditolak lagi dan kubectl di tab cluster ini dikunci; '
+                      'kubectl sendiri tidak mengenal sematan.',
                     ),
                   ],
                 ),

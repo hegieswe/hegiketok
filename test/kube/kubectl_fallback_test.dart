@@ -12,6 +12,8 @@ import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/exec_session.dart';
 import 'package:nexus_term/src/kube/exit_gate.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubectl_fallback.dart';
 import 'package:nexus_term/src/kube/port_forwarder.dart';
 import 'package:nexus_term/src/kube/protection.dart';
@@ -1318,6 +1320,43 @@ void main() {
       expect(f.lastError, contains('kehilangan sambungan'));
       await flowing(f);
       expect(lab.calls.length, 2);
+    });
+  });
+
+  group('sertifikat berbeda dari sematan', () {
+    // kubectl memeriksa sertifikat hanya dengan CA di kubeconfig, tanpa
+    // sematan: begitu koneksi app sendiri menolak sertifikat yang berganti,
+    // kubectl tab ini ikut dikunci.
+    void refuseCertificate() => cluster.client!.onOutcome!(
+      KubeFailure(
+        KubeFailureKind.tls,
+        'ditolak',
+        certificate: certificateChanged(
+          host: '127.0.0.1',
+          subject: '/CN=kube-apiserver',
+          start: DateTime.utc(2026),
+          end: DateTime.utc(2030),
+          fingerprint: 'BB',
+          pinned: 'AA',
+        ),
+      ),
+    );
+
+    test('shell lewat kubectl terkunci, forward lewat kubectl ditutup, '
+        'kubectl baru tidak dijalankan', () async {
+      final s = await opened();
+      final f = await forward();
+      final (_, _, ended) = await flowing(f);
+      expect(lab.calls.length, 2);
+      refuseCertificate();
+      expect(cluster.certificateChanged, isNotNull);
+      await _until(() => s.inputLocked.value, 'shell terkunci');
+      expect(s.lockReason.value, contains('sematan'));
+      await ended.timeout(const Duration(seconds: 10));
+      await _until(() => f.lastError != null, 'galat forward');
+      expect(f.lastError, contains('sematan'));
+      expect(await refusedWith(f), contains('sematan'));
+      expect(lab.calls.length, 2, reason: 'tidak ada kubectl baru');
     });
   });
 

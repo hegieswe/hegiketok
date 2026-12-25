@@ -11,6 +11,8 @@ import 'package:nexus_term/src/kube/cluster_session.dart';
 import 'package:nexus_term/src/kube/cluster_settings.dart';
 import 'package:nexus_term/src/kube/kube_access.dart';
 import 'package:nexus_term/src/kube/kube_credentials.dart';
+import 'package:nexus_term/src/kube/kube_errors.dart';
+import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/kubectl_context.dart';
 import 'package:nexus_term/src/kube/protection.dart';
@@ -706,6 +708,41 @@ users:
       await c.verify();
       expect(c.expired.value, contains('sudah berubah'));
       expect(c.expired.value, isNot(contains('tok-')));
+    });
+
+    test('sertifikat berbeda dari sematan: gugur, konteks baru ditolak, '
+        'sampai tersambung lagi', () async {
+      final shell = await c.openShell(
+        shell: '/bin/zsh',
+        home: env['HOME']!,
+        base: work,
+      );
+      addTearDown(shell.dispose);
+      s.client!.onOutcome!(
+        KubeFailure(
+          KubeFailureKind.tls,
+          'ditolak',
+          certificate: certificateChanged(
+            host: '127.0.0.1',
+            subject: '/CN=kube-apiserver',
+            start: DateTime.utc(2026),
+            end: DateTime.utc(2030),
+            fingerprint: 'BB',
+            pinned: 'AA',
+          ),
+        ),
+      );
+      expect(s.certificateChanged?.pinned, 'AA');
+      expect(c.expired.value, contains('sematan'));
+      expect(c.expired.value, contains('kubectl'));
+      expect(shell.state.value, ShellState.changed);
+      await expectLater(create(s), refused('sematan'));
+      // Sambungan app yang berhasil lagi (sertifikat tersemat, atau sematan
+      // dihapus pengguna) membuka kubectl lagi; yang lama tetap gugur.
+      await s.reconnect();
+      expect(s.certificateChanged, isNull);
+      expect((await create(s)).expired.value, isNull);
+      expect(c.expired.value, contains('sematan'));
     });
 
     test('berkas konteksnya hilang: gugur', () async {
