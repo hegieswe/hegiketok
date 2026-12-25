@@ -46,21 +46,30 @@ class _CountingPty implements Pty {
   List<String> get arguments => inner.arguments;
 }
 
+/// Durasi sleep yang khas: program uji yang tertinggal bisa dikenali.
+const _marker = 1717;
+
 void main() {
   String? skip;
   setUpAll(() async => skip = await loadRealPty());
 
-  /// Semua pid yang dimulai tes ini; dibunuh di akhir apa pun hasilnya.
+  bool alive(int pid) =>
+      Process.runSync('/bin/kill', ['-0', '$pid']).exitCode == 0;
+
+  /// Semua pid yang dimulai tes ini dan belum diketahui berhenti; dibunuh di
+  /// akhir apa pun hasilnya. Shell keluar dari sini begitu exitCode-nya
+  /// datang, dan yang lain hanya dibunuh bila masih hidup: pid yang sudah
+  /// berhenti bisa dipakai ulang proses lain di laptop ini.
   final started = <int>{};
   tearDown(() {
     for (final pid in started) {
-      Process.killPid(pid, ProcessSignal.sigkill);
+      if (alive(pid)) Process.killPid(pid, ProcessSignal.sigkill);
     }
     started.clear();
+    // Program uji yang mungkin belum sempat terdaftar (tesnya gagal lebih
+    // dulu): ditandai durasi sleep yang khas.
+    Process.runSync('/usr/bin/pkill', ['-KILL', '-f', 'sleep $_marker']);
   });
-
-  bool alive(int pid) =>
-      Process.runSync('/bin/kill', ['-0', '$pid']).exitCode == 0;
 
   Future<bool> goneWithin(int pid, Duration limit) async {
     final w = Stopwatch()..start();
@@ -94,6 +103,7 @@ void main() {
               ackRead: ackRead,
             );
             started.add(p.pid);
+            unawaited(p.exitCode.then((_) => started.remove(p.pid)));
             return pty = _CountingPty(p);
           },
     )..start();
@@ -118,6 +128,10 @@ void main() {
   const grace = LocalTerminalSession.closeGrace;
   const margin = Duration(seconds: 2);
 
+  /// Tenggang lebih panjang untuk tes "mati oleh SIGHUP, bukan SIGKILL":
+  /// di bawah beban shell bisa butuh lebih dari 1 detik untuk keluar.
+  const roomy = Duration(seconds: 3);
+
   for (final shell in [
     ['/bin/sh', '-i'],
     ['/bin/zsh', '-f', '-i'],
@@ -130,8 +144,9 @@ void main() {
         s.writeInput('echo SIAP\$((40+2))\n');
         await waitFor(s, 'SIAP42');
         final pid = pty().pid;
-        s.dispose();
-        expect(await goneWithin(pid, grace + margin), isTrue);
+        unawaited(s.close(grace: roomy));
+        s.dispose(); // menunggu penutupan yang sama
+        expect(await goneWithin(pid, roomy + margin), isTrue);
         // Berhenti oleh SIGHUP (sh mati oleh sinyalnya, zsh keluar dengan
         // kode 1), bukan oleh SIGKILL sesudah tenggang.
         expect(
@@ -163,13 +178,13 @@ void main() {
     // Hanya programnya yang mengabaikan SIGHUP, shell-nya tidak.
     s.writeInput(
       "/bin/sh -c \"trap '' HUP; echo SIAP\$((40+2)); "
-      "exec sleep 1000\"\n",
+      "exec sleep $_marker\"\n",
     );
     await waitFor(s, 'SIAP42');
     final pid = pty().pid;
     final program = children(pid);
-    expect(program, hasLength(1));
     started.addAll(program);
+    expect(program, hasLength(1));
     s.dispose();
     expect(await goneWithin(pid, grace + margin), isTrue);
     // Programnya sendiri, seperti job nohup, tidak dihentikan (lihat
@@ -192,8 +207,8 @@ void main() {
       }
       final pid = pty().pid;
       final yes = children(pid);
-      expect(yes, hasLength(1));
       started.addAll(yes);
+      expect(yes, hasLength(1));
       var writes = 0;
       s.terminal.addListener(() => writes++);
       s.dispose();
@@ -211,8 +226,7 @@ void main() {
     if (skip != null) return markTestSkipped(skip!);
     final (s, pty) = open(['/bin/sh', '-i']);
     s.writeInput(
-      r'nohup sleep 1000 >/dev/null 2>&1 & echo JOB=$!'
-      '\n',
+      'nohup sleep $_marker >/dev/null 2>&1 & echo JOB=\$!\n',
     );
     await waitFor(s, RegExp(r'JOB=\d+'));
     final job = int.parse(
@@ -238,11 +252,14 @@ void main() {
       }
       // Satu tab sudah ditutup sebelumnya; penutupannya masih berjalan.
       opened.first.$1.dispose();
+      // Tenggang 2 detik: satu tenggang per tab (3 × 2 detik) jelas
+      // melewati batas 2 × tenggang, dengan ruang cukup di bawah beban.
+      const wide = Duration(seconds: 2);
       final w = Stopwatch()..start();
-      await LocalTerminalSession.closeAll();
+      await LocalTerminalSession.closeAll(grace: wide);
       expect(
         w.elapsed,
-        lessThan(grace * 2),
+        lessThan(wide * 2),
         reason: 'tidak satu tenggang per tab',
       );
       for (final (_, pty) in opened) {
