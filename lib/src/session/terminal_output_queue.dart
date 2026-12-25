@@ -146,10 +146,18 @@ class TerminalOutputQueue {
   /// tidak ada potongan lagi yang sampai ke sini. Pembaca C-nya mungkin masih
   /// menunggu izin untuk potongan yang dibuang port itu, atau buffer PTY masih
   /// berisi (mis. dari proses latar): ia diberi izin terus selama
-  /// [_readerDrain] supaya bisa membaca sampai EIO dan keluar dari loopnya.
+  /// [_readerDrain] supaya bisa membaca sampai habis. Di macOS keluarnya
+  /// pemimpin sesi mencabut tty-nya, jadi pembacanya mendapat EIO dan keluar
+  /// dari loopnya. Di Linux tidak: flutter_pty membuka slave di proses app
+  /// dan tidak pernah menutupnya, jadi sesudah buffernya habis pembacanya
+  /// menunggu di `read()` selamanya (satu thread dan dua fd per tab yang
+  /// ditutup; sama dengan sebelum ackRead). Perbaikan sebenarnya ada di
+  /// flutter_pty (lihat spec §11/§12).
   ///
-  /// Izin lebih hanya membuka mutex yang sudah terbuka, dan itu tidak
-  /// berpengaruh pada mutex bawaan macOS dan Linux; handle PTY tidak pernah
+  /// Izin lebih hanya membuka mutex yang sudah terbuka. Itu tidak berpengaruh
+  /// pada mutex bawaan macOS dan glibc, kecuali glibc dengan lock elision
+  /// (TSX) aktif, yang bisa membatalkan unlock atas mutex yang tidak terkunci;
+  /// POSIX menyebutnya perilaku tak terdefinisi. Handle PTY tidak pernah
   /// dibebaskan flutter_pty. Di Windows semaphore-nya ditutup flutter_pty saat
   /// proses keluar (handle-nya bisa dipakai ulang), dan pembacanya berhenti
   /// sendiri karena menunggu handle yang ditutup langsung gagal.
@@ -276,7 +284,12 @@ class TerminalOutputQueue {
       final next = _pending.first;
       if (next is! String) {
         _pending.removeFirst();
-        (next as void Function())();
+        // Seperti [writeTerminalPiece]: galat di sini (mis. reflow xterm saat
+        // resize) tidak boleh meninggalkan `_drawing` terpasang tanpa timer,
+        // yang menghentikan antrean ini selamanya.
+        try {
+          (next as void Function())();
+        } catch (_) {}
         if (_disposed) return;
         continue;
       }

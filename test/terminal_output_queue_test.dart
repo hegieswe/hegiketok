@@ -194,4 +194,21 @@ void main() {
     expect(order, ['seketika', 'sesudah true']);
     q.dispose();
   });
+
+  test('then yang melempar tidak menghentikan antrean', () async {
+    final t = Terminal(maxLines: 10000)..resize(80, 24);
+    final q = TerminalOutputQueue(t);
+    // Banyak baris: digambar dalam banyak giliran, jadi langkahnya mengantre.
+    q.add([for (var i = 0; i < 20000; i++) 'baris $i'].join('\r\n'));
+    q.add('\r\nawal ');
+    q.then(() => throw RangeError('reflow'));
+    q.add('lanjut');
+    await _drained(q);
+    await settleTerminal(t);
+    q.add(' dan terus');
+    await _drained(q);
+    await settleTerminal(t);
+    expect(t.buffer.getText(), contains('awal lanjut dan terus'));
+    q.dispose();
+  });
 }
