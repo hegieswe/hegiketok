@@ -4,6 +4,7 @@ import 'package:dartssh2/dartssh2.dart';
 
 import '../models/ssh_credentials.dart';
 import 'connection_progress.dart';
+import 'kex_policy.dart';
 import 'known_hosts.dart';
 import 'ssh_attempt.dart';
 import 'ssh_errors.dart';
@@ -107,9 +108,17 @@ Future<SshConnection> connectSsh(
               )
             : null;
         final hostPort = '${hop.host}:${hop.port}';
+        // Baca KEXINIT server dulu: chacha20 hanya bila ada strict kex
+        // (mitigasi Terrapin), di hop mana pun, termasuk lewat bastion.
+        final prelude = attempt == null
+            ? await readKexPrelude(socket)
+            : await attempt.guard(() => readKexPrelude(socket),
+                late: (p) => p.socket.destroy());
         final client = SSHClient(
-          socket,
+          prelude.socket,
           username: hop.username,
+          ident: sshClientIdent,
+          algorithms: sshAlgorithmsFor(strictKex: prelude.strictKex),
           identities: identities,
           // Agent forwarding hanya ke host tujuan akhir, dan hanya bila
           // diminta: agen menjawab dengan key yang sama dengan yang dipakai
