@@ -49,6 +49,16 @@ class TmuxPaneState {
 
   /// Dekoder UTF-8 bertahap untuk keluaran panel ini.
   final Utf8Carry _utf8 = Utf8Carry();
+
+  /// Ukuran terakhir yang diantrekan lewat [_output] dan berapa yang belum
+  /// dijalankan: selama ada, ukuran itulah yang akan berlaku, bukan ukuran
+  /// [terminal] sekarang.
+  ({int width, int height})? _queuedSize;
+  int _queuedResizes = 0;
+
+  ({int width, int height}) get _targetSize => _queuedResizes > 0
+      ? _queuedSize!
+      : (width: terminal.viewWidth, height: terminal.viewHeight);
 }
 
 /// Tahap isi awal panel:
@@ -378,11 +388,16 @@ class TmuxControlClient extends ChangeNotifier {
       if (id == null || id < 0) return;
       final pane = _ensurePane(id);
       final t = pane.terminal;
-      if (node.width > 0 &&
-          node.height > 0 &&
-          (t.viewWidth != node.width || t.viewHeight != node.height)) {
+      final size = (width: node.width, height: node.height);
+      if (node.width > 0 && node.height > 0 && pane._targetSize != size) {
         // Sesudah keluaran yang datang sebelum layout ini.
-        pane._output.then(() => t.resize(node.width, node.height));
+        pane
+          .._queuedSize = size
+          .._queuedResizes += 1
+          .._output.then(() {
+            pane._queuedResizes--;
+            t.resize(size.width, size.height);
+          });
       }
       return;
     }

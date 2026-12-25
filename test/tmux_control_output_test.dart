@@ -133,14 +133,35 @@ void main() {
     expect(t.terminal.buffer.getText(), want.buffer.getText());
   });
 
+  test('ukuran A, B, lalu A lagi selagi antrean panjang: berakhir di A',
+      () async {
+    // Banyak baris: antrean panel masih tertinggal saat layout berganti.
+    t.output(utf8.encode([for (var i = 0; i < 20000; i++) 'baris $i'].join('\r\n')));
+    t.feed('%layout-change @1 abcd,160x48,0,0,3\n');
+    t.feed('%layout-change @1 abcd,80x24,0,0,3\n');
+    expect(t.terminal.viewWidth, 80, reason: 'antreannya memang tertinggal');
+    await settleTerminal(t.terminal);
+    expect((t.terminal.viewWidth, t.terminal.viewHeight), (80, 24));
+    // Dan sebaliknya: B tetap berlaku bila itu yang terakhir.
+    t.output(utf8.encode([for (var i = 0; i < 20000; i++) 'lagi $i'].join('\r\n')));
+    t.feed('%layout-change @1 abcd,160x48,0,0,3\n');
+    t.feed('%layout-change @1 abcd,80x24,0,0,3\n');
+    t.feed('%layout-change @1 abcd,160x48,0,0,3\n');
+    await settleTerminal(t.terminal);
+    expect((t.terminal.viewWidth, t.terminal.viewHeight), (160, 48));
+  });
+
   test('panel yang ditutup berhenti menggambar', () async {
     t.feed('%layout-change @1 abcd,80x24,0,0{40x24,0,0,3,39x24,41,0,4}\n');
     final old = t.terminal;
-    t.output(utf8.encode('x' * 100000));
+    t.output(utf8.encode([for (var i = 0; i < 20000; i++) 'baris $i'].join('\r\n')));
     t.feed('%layout-change @1 abcd,80x24,0,0,4\n');
     expect(t.client.panes.keys, [4]);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    // Tidak ada galat dari antrean panel yang sudah dibuang.
-    expect(old.buffer.getText(), isNotEmpty);
+    var writes = 0;
+    old.addListener(() => writes++);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    // Antreannya dibuang bersama panelnya: sisanya tidak pernah digambar.
+    expect(writes, 0);
+    expect(old.buffer.getText(), isNot(contains('baris 19999')));
   });
 }

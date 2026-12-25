@@ -80,6 +80,21 @@ void main() {
     );
   });
 
+  test('teks OSC yang tertahan tampil sebelum pesan akhir sesi', () async {
+    // Mis. `cat` berkas biner yang dihentikan di tengah urutan escape.
+    pty.out('\x1b]0;sisa tanpa penutup');
+    pty.exit(1);
+    await pty.closeOutput();
+    await settleTerminal(session.terminal);
+    final text = session.terminal.buffer.getText();
+    expect(text, contains('sisa tanpa penutup'));
+    expect(text, contains('[sesi berakhir — kode 1]'));
+    expect(
+      text.indexOf('sisa tanpa penutup'),
+      lessThan(text.indexOf('[sesi berakhir')),
+    );
+  });
+
   test('masukan pengguna tetap sampai ke shell', () async {
     session.terminal.textInput('ls');
     expect(pty.input, 'ls');

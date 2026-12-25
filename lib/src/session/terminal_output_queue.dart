@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:xterm/xterm.dart';
 
@@ -25,6 +26,10 @@ const _lowWater = 128 * 1024;
 /// Pesan app ([TerminalOutputQueue.addAfterSources]) ditulis paling lambat
 /// sesudah keluaran diam selama ini, walaupun sumbernya belum selesai.
 const _afterSourcesLimit = Duration(seconds: 1);
+
+/// Lama izin baca terus diberikan sesudah aliran PTY selesai, satu per
+/// milidetik (lihat `_releaseReader`).
+const _readerDrain = Duration(seconds: 1);
 
 /// Satu aliran keluaran yang digambar lewat antrean.
 class _Source {
@@ -125,16 +130,39 @@ class TerminalOutputQueue {
       },
       onDone: () {
         if (!_disposed) source.decoder.close();
-        // Pembaca PTY mungkin masih menunggu izin; sisanya tidak terkirim
-        // lagi.
-        if (source.ack != null) source.payOwed();
+        if (source.ack != null) _releaseReader(source);
         _sources.remove(source);
-        if (_sources.isEmpty) _flushAfterSources();
+        // [onDone] (biasanya [finish]) lebih dulu: teks OSC yang tertahan
+        // tampil sebelum pesan app yang menunggu sumbernya selesai.
         onDone?.call();
+        if (_sources.isEmpty) _flushAfterSources();
       },
     );
     _sources.add(source);
     if (_paused) source.subscription.pause();
+  }
+
+  /// flutter_pty 0.4.2 menutup port keluaran begitu prosesnya keluar, lalu
+  /// tidak ada potongan lagi yang sampai ke sini. Pembaca C-nya mungkin masih
+  /// menunggu izin untuk potongan yang dibuang port itu, atau buffer PTY masih
+  /// berisi (mis. dari proses latar): ia diberi izin terus selama
+  /// [_readerDrain] supaya bisa membaca sampai EIO dan keluar dari loopnya.
+  ///
+  /// Izin lebih hanya membuka mutex yang sudah terbuka, dan itu tidak
+  /// berpengaruh pada mutex bawaan macOS dan Linux; handle PTY tidak pernah
+  /// dibebaskan flutter_pty. Di Windows semaphore-nya ditutup flutter_pty saat
+  /// proses keluar (handle-nya bisa dipakai ulang), dan pembacanya berhenti
+  /// sendiri karena menunggu handle yang ditutup langsung gagal.
+  static void _releaseReader(_Source source) {
+    if (Platform.isWindows) return;
+    source.payOwed();
+    final ack = source.ack!;
+    var left = _readerDrain.inMilliseconds;
+    // Zona akar: bukan timer milik kode yang sedang diuji dengan waktu palsu.
+    Zone.root.createPeriodicTimer(const Duration(milliseconds: 1), (timer) {
+      ack();
+      if (--left <= 0) timer.cancel();
+    });
   }
 
   /// Pesan app sesudah semua yang sudah dikirim sumber yang sedang berjalan:
