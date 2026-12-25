@@ -286,6 +286,12 @@ void main() {
       // pengguna tetap diberi tahu bahwa sertifikatnya berganti.
       final other = refusalOf(decide('long2', anchors: 'other', pinned: old));
       expect(other.pinnable, isFalse);
+      expect(other.pinned, old);
+      // ...tetapi tidak diajak menghapus sematan: sertifikat baru yang tidak
+      // sah untuk CA kubeconfig hampir pasti bukan dari admin.
+      expect(other.hint, isNot(contains('hapus sematan di')));
+      expect(other.hint, contains('Jangan hapus sematan'));
+      expect(other.hint, contains('menyadap'));
     });
 
     group('galat sertifikat lain tetap ditolak seperti sekarang', () {

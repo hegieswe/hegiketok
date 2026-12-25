@@ -516,6 +516,11 @@ CertificateDecision decideServerCertificate({
   final t = now ?? DateTime.now();
   final fingerprint = sha256Fingerprint(der);
   if (pinned != null && pinned != fingerprint) {
+    // Diperiksa juga, hanya untuk sarannya: sertifikat baru yang bahkan tidak
+    // sah untuk CA kubeconfig dan nama ini hampir pasti bukan dari admin.
+    final problem = anchors.isEmpty
+        ? null
+        : verifyServerCertificate(der, anchors, host: host, now: t);
     return CertificateRefused(
       certificateChanged(
         host: host,
@@ -525,6 +530,7 @@ CertificateDecision decideServerCertificate({
         fingerprint: fingerprint,
         pinned: pinned,
         server: server,
+        problem: problem,
       ),
     );
   }
@@ -570,7 +576,10 @@ CertificateDecision decideServerCertificate({
 }
 
 /// Penolakan karena sertifikat [fingerprint] berbeda dari sematan [pinned].
-/// Tidak pernah bisa disematkan dari sini.
+/// Tidak pernah bisa disematkan dari sini. [problem]: sertifikat baru itu
+/// juga gagal pemeriksaan rantai ke CA kubeconfig atau nama [host] (null =
+/// lolos atau tidak diperiksa); sarannya lalu tidak mengajak menghapus
+/// sematan.
 KubeCertificateRefusal certificateChanged({
   required String host,
   required String subject,
@@ -579,14 +588,19 @@ KubeCertificateRefusal certificateChanged({
   required String fingerprint,
   required String pinned,
   String? server,
+  String? problem,
 }) => KubeCertificateRefusal(
   'Sertifikat API server berbeda dari yang Anda percayai untuk cluster '
   'ini. Sidik jari tersemat: $pinned. Sidik jari sekarang: $fingerprint.',
-  hint:
-      'Bisa jadi admin cluster menerbitkan sertifikat baru, bisa juga ada '
-      'yang menyadap koneksi. Tanyakan admin cluster. Bila sertifikat '
-      'baru itu memang benar, hapus sematan di Pengaturan cluster, lalu '
-      'sambungkan lagi.',
+  hint: problem != null
+      ? 'Sertifikat baru ini juga tidak sah untuk cluster ini ($problem): '
+            'tidak ditandatangani CA di kubeconfig atau tidak cocok untuk '
+            'nama $host. Kemungkinan besar ada yang menyadap koneksi. Jangan '
+            'hapus sematan; tanyakan admin cluster.'
+      : 'Bisa jadi admin cluster menerbitkan sertifikat baru, bisa juga ada '
+            'yang menyadap koneksi. Tanyakan admin cluster. Bila sertifikat '
+            'baru itu memang benar, hapus sematan di Pengaturan cluster, lalu '
+            'sambungkan lagi.',
   host: host,
   subject: subject,
   start: start,
