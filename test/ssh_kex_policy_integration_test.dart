@@ -47,6 +47,8 @@ Future<void> main() async {
       ident: sshClientIdent,
       algorithms: sshAlgorithmsFor(strictKex: prelude.strictKex),
       onPasswordRequest: () => testPass,
+      // Teks printDebug dartssh2 4.1.0 (tanpa API publik untuk cipher
+      // terpilih): periksa teksnya dulu bila gagal sesudah dartssh2 diperbarui.
       printDebug: (m) {
         if (m != null) debug.add(m);
       },
@@ -73,27 +75,29 @@ Future<void> main() async {
     expect(out.trim(), 'siap');
   }, skip: skip);
 
-  // host.docker.internal → loopback mesin ini hanya berlaku di Docker
-  // Desktop (macOS).
-  final bastionSkip = skip ??
-      (Platform.isMacOS ? null : 'Butuh Docker Desktop (host.docker.internal).');
+  // host.docker.internal → loopback mesin ini: Docker Desktop menyediakannya,
+  // runtime lain (mis. colima) belum tentu. Dicoba dulu lewat bastion; bila
+  // tidak bisa, tesnya dilewati, bukan gagal.
   test('lewat bastion: target tanpa strict kex tidak ditawari chacha20',
       () async {
-    // Bastion harus mengizinkan TCP forwarding.
+    final fake = await FakeKexServer.start(strictKex: false);
+    addTearDown(fake.close);
+    // Bastion harus mengizinkan TCP forwarding ke host.docker.internal.
     final probe = await connectSsh(server,
         knownHosts: store, verifyHostKey: (_) async => true);
     try {
-      final ch = await probe.client.forwardLocal('127.0.0.1', testPort);
+      final ch = await probe.client
+          .forwardLocal('host.docker.internal', fake.port)
+          .timeout(const Duration(seconds: 5));
       ch.destroy();
     } catch (_) {
       probe.close();
-      markTestSkipped('Server uji tidak mengizinkan TCP forwarding.');
+      markTestSkipped('Server uji tidak bisa meneruskan TCP ke '
+          'host.docker.internal (butuh Docker Desktop atau yang setara).');
       return;
     }
     probe.close();
 
-    final fake = await FakeKexServer.start(strictKex: false);
-    addTearDown(fake.close);
     final target = SshCredentials(
       host: 'host.docker.internal',
       port: fake.port,
@@ -111,5 +115,5 @@ Future<void> main() async {
     expect(k.macC2S.where((m) => m.contains('-etm@')), isEmpty);
     expect(k.negotiatedCipher(), 'aes256-gcm@openssh.com');
     expect(k.bannerCount, 1);
-  }, skip: bastionSkip);
+  }, skip: skip);
 }
