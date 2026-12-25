@@ -10,6 +10,7 @@
 // SSH yang dibuat dengan urutan yang sesuai.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -23,10 +24,15 @@ const strictKexServerIndicator = 'kex-strict-s-v00@openssh.com';
 
 /// Batas waktu menunggu KEXINIT server sesudah banner kita terkirim. Server
 /// yang lebih lambat (atau menunggu KEXINIT klien) mendapat daftar aman.
-const kexPreludeWait = Duration(seconds: 5);
+const kexPreludeWait = Duration(seconds: 3);
 
-const _maxPreBannerBytes = 64 * 1024;
+/// Sama dengan batas pertukaran versi dartssh2: baris pra-banner yang lebih
+/// panjang toh ditolak pustakanya.
+const _maxPreBannerBytes = 10240;
 const _maxKexInitPacket = 256 * 1024;
+
+void _defaultDebugLog(String message) =>
+    developer.log(message, name: 'hegiketok.ssh', level: 500);
 
 /// Algoritma yang ditawarkan ke server.
 ///
@@ -82,13 +88,16 @@ class KexPrelude {
 /// yang tidak mengirim KEXINIT dalam [wait] semuanya menghasilkan
 /// `strictKex: false` (daftar aman), dan galatnya muncul seperti biasa dari
 /// klien SSH yang memakai soket hasil.
+///
+/// [debugLog] menerima satu baris tanpa data host saat batas waktu habis.
 Future<KexPrelude> readKexPrelude(
   SSHSocket socket, {
   Duration wait = kexPreludeWait,
+  void Function(String message) debugLog = _defaultDebugLog,
 }) {
   final banner = latin1.encode('SSH-2.0-$sshClientIdent\r\n');
   final out = Completer<KexPrelude>();
-  final buffered = BytesBuilder(copy: false);
+  final scan = _KexInitScanner();
   final events = StreamController<Uint8List>();
   late final StreamSubscription<Uint8List> sub;
   Timer? timer;
@@ -99,7 +108,13 @@ Future<KexPrelude> readKexPrelude(
     if (handedOver) return;
     handedOver = true;
     timer?.cancel();
-    if (buffered.isNotEmpty) events.add(buffered.takeBytes());
+    // Pra-banner + banner sebagai satu event, sisanya event berikutnya:
+    // dartssh2 mengurai banner sendirian, persis seperti tanpa prelude.
+    final bytes = scan.bytes;
+    final cut = scan.bannerEnd ?? bytes.length;
+    if (cut > 0) events.add(Uint8List.fromList(bytes.sublist(0, cut)));
+    if (bytes.length > cut) events.add(Uint8List.fromList(bytes.sublist(cut)));
+    scan.release();
     if (ended) {
       events.close();
     } else {
@@ -111,15 +126,10 @@ Future<KexPrelude> readKexPrelude(
     ));
   }
 
-  void inspect() {
-    final r = _scanServerKexInit(buffered.toBytes());
-    if (r != null) handOver(r);
-  }
-
   sub = socket.stream.listen(
     (data) {
-      buffered.add(data);
-      inspect();
+      final r = scan.add(data);
+      if (r != null) handOver(r);
     },
     onError: (Object e, StackTrace st) {
       // Byte yang sudah dibaca lebih dulu, baru galatnya.
@@ -146,43 +156,90 @@ Future<KexPrelude> readKexPrelude(
     handOver(false);
     return out.future;
   }
-  timer = Timer(wait, () => handOver(false));
+  timer = Timer(wait, () {
+    debugLog('KEXINIT server tidak datang dalam ${wait.inMilliseconds} ms; '
+        'memakai daftar cipher aman tanpa chacha20.');
+    handOver(false);
+  });
   return out.future;
 }
 
-/// null = belum cukup data; true/false = keputusan strict kex.
-bool? _scanServerKexInit(Uint8List b) {
-  // Baris sebelum banner (RFC 4253 §4.2), lalu banner `SSH-…`.
-  var off = 0;
-  while (true) {
-    if (off > _maxPreBannerBytes) return false;
-    final nl = b.indexOf(0x0a, off);
-    if (nl < 0) return b.length - off > _maxPreBannerBytes ? false : null;
-    final isBanner = nl - off >= 4 &&
-        b[off] == 0x53 && // S
-        b[off + 1] == 0x53 && // S
-        b[off + 2] == 0x48 && // H
-        b[off + 3] == 0x2d; // -
-    off = nl + 1;
-    if (isBanner) break;
+/// Pembaca bertahap banner dan KEXINIT pertama server. Byte disimpan di
+/// penyangga yang tumbuh berlipat (tanpa menyalin ulang semuanya tiap potong),
+/// dan pemindaian baris dilanjutkan dari posisi terakhir.
+class _KexInitScanner {
+  Uint8List _buf = Uint8List(4096);
+  int _len = 0;
+  int _lineStart = 0;
+
+  /// Posisi tepat sesudah baris banner `SSH-…`, bila sudah terbaca.
+  int? bannerEnd;
+  bool? _result;
+
+  Uint8List get bytes => Uint8List.sublistView(_buf, 0, _len);
+
+  void release() {
+    _buf = Uint8List(0);
+    _len = 0;
   }
-  // Paket KEXINIT pertama, belum terenkripsi.
-  if (b.length - off < 5) return null;
-  final view = ByteData.sublistView(b);
-  final len = view.getUint32(off);
-  if (len < 2 || len > _maxKexInitPacket) return false;
-  if (b.length - off < 4 + len) return null;
-  final pad = b[off + 4];
-  final end = off + 4 + len - pad;
-  var p = off + 5;
-  if (end <= p || b[p] != 20) return false;
-  p += 1 + 16; // id + cookie
-  if (end - p < 4) return false;
-  final n = view.getUint32(p);
-  p += 4;
-  if (n > end - p) return false;
-  final kex = latin1.decode(Uint8List.sublistView(b, p, p + n)).split(',');
-  return kex.contains(strictKexServerIndicator);
+
+  /// null = belum cukup data; true/false = keputusan strict kex.
+  bool? add(Uint8List data) {
+    if (_len + data.length > _buf.length) {
+      var cap = _buf.length * 2;
+      while (cap < _len + data.length) {
+        cap *= 2;
+      }
+      _buf = Uint8List(cap)..setRange(0, _len, _buf);
+    }
+    _buf.setRange(_len, _len + data.length, data);
+    _len += data.length;
+    return _result ??= _scan();
+  }
+
+  bool? _scan() {
+    final b = _buf;
+    // Baris sebelum banner (RFC 4253 §4.2), lalu banner `SSH-…`.
+    while (bannerEnd == null) {
+      var nl = -1;
+      for (var i = _lineStart; i < _len; i++) {
+        if (b[i] == 0x0a) {
+          nl = i;
+          break;
+        }
+      }
+      if (nl < 0) return _len > _maxPreBannerBytes ? false : null;
+      final isBanner = nl - _lineStart >= 4 &&
+          b[_lineStart] == 0x53 && // S
+          b[_lineStart + 1] == 0x53 && // S
+          b[_lineStart + 2] == 0x48 && // H
+          b[_lineStart + 3] == 0x2d; // -
+      _lineStart = nl + 1;
+      if (isBanner) {
+        bannerEnd = _lineStart;
+      } else if (_lineStart > _maxPreBannerBytes) {
+        return false;
+      }
+    }
+    // Paket KEXINIT pertama, belum terenkripsi.
+    final off = bannerEnd!;
+    if (_len - off < 5) return null;
+    final view = ByteData.sublistView(b, 0, _len);
+    final len = view.getUint32(off);
+    if (len < 2 || len > _maxKexInitPacket) return false;
+    if (_len - off < 4 + len) return null;
+    final pad = b[off + 4];
+    final end = off + 4 + len - pad;
+    var p = off + 5;
+    if (end <= p || b[p] != 20) return false;
+    p += 1 + 16; // id + cookie
+    if (end - p < 4) return false;
+    final n = view.getUint32(p);
+    p += 4;
+    if (n > end - p) return false;
+    final kex = latin1.decode(Uint8List.sublistView(b, p, p + n)).split(',');
+    return kex.contains(strictKexServerIndicator);
+  }
 }
 
 /// Soket yang memutar ulang byte yang sudah dibaca dan menelan banner klien

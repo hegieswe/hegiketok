@@ -12,13 +12,17 @@ import 'ssh_errors.dart';
 /// Hasil koneksi SSH: klien yang terautentikasi ke host target plus seluruh
 /// rantai jump-host (bastion) di belakangnya agar bisa dibersihkan bersama.
 class SshConnection {
-  SshConnection(this.client, this._chain);
+  SshConnection(this.client, this._chain, {this.strictKexPerHop = const []});
 
   /// Klien ke host target (hop terakhir).
   final SSHClient client;
 
   /// Semua klien pada rantai, dari bastion terluar sampai target.
   final List<SSHClient> _chain;
+
+  /// Per hop (urutan sama dengan rantai): apakah server mengiklankan strict
+  /// kex, sehingga chacha20 boleh ditawarkan.
+  final List<bool> strictKexPerHop;
 
   /// Selesai begitu salah satu hop terputus atau koneksi ini ditutup. Tidak
   /// pernah berisi galat.
@@ -56,6 +60,7 @@ Future<SshConnection> connectSsh(
   final verifier =
       unattended ? null : (verifyHostKey ?? globalHostKeyVerifier);
   final chain = <SSHClient>[];
+  final strictKex = <bool>[];
   try {
     final hops = <SshCredentials>[...credentials.jumpHosts, credentials];
 
@@ -167,6 +172,7 @@ Future<SshConnection> connectSsh(
             ? await client.authenticated
             : await attempt.guard(() => client.authenticated);
         chain.add(client);
+        strictKex.add(prelude.strictKex);
         previous = client;
       } catch (e) {
         // Klien yang gagal login belum masuk rantai → tutup di sini.
@@ -195,7 +201,7 @@ Future<SshConnection> connectSsh(
 
     attempt?.check();
     progress?.finish();
-    return SshConnection(chain.last, chain);
+    return SshConnection(chain.last, chain, strictKexPerHop: strictKex);
   } catch (e) {
     for (final c in chain.reversed) {
       c.close();

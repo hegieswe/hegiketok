@@ -1,10 +1,18 @@
-// Server SSH palsu yang hanya sampai KEXINIT: mengirim banner dan KEXINIT
-// (dengan atau tanpa strict kex), mencatat KEXINIT klien, lalu memutus.
-// Dipakai untuk memastikan daftar algoritma yang DITAWARKAN klien.
+// Server SSH palsu untuk tes urutan algoritma: mengirim banner dan KEXINIT
+// (dengan atau tanpa strict kex) dan mencatat KEXINIT klien. Dalam mode
+// [FakeKexMode.fullKex] ia juga menyelesaikan pertukaran kunci curve25519
+// dengan host key ed25519 sungguhan sampai NEWKEYS klien diterima, sehingga
+// tanda tangan atas hash pertukaran (V_C, V_S, I_C, I_S) benar-benar diuji.
+// ignore_for_file: implementation_imports
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/kex/kex_x25519.dart';
+import 'package:dartssh2/src/ssh_kex_utils.dart';
+import 'package:nexus_term/src/ssh/ssh_keys.dart';
 
 const strictKexServerName = 'kex-strict-s-v00@openssh.com';
 
@@ -54,26 +62,41 @@ enum FakeKexMode {
 
   /// Putus tepat sesudah banner klien diterima.
   closeAfterBanner,
+
+  /// Seperti [normal], lalu pertukaran kunci lengkap sampai NEWKEYS klien.
+  fullKex,
 }
 
 class FakeKexServer {
-  FakeKexServer._(this._server, this._strictKex, this._mode, this._preBanner);
+  FakeKexServer._(this._server, this._strictKex, this._mode, this._preBanner,
+      this._bareLf, this._extraKexNames, this._crlfCookie);
 
   final ServerSocket _server;
   final bool _strictKex;
   final FakeKexMode _mode;
   final List<String> _preBanner;
+  final bool _bareLf;
+  final List<String> _extraKexNames;
+  final bool _crlfCookie;
   final _kexInit = Completer<ClientKexInit>();
+  final _newKeys = Completer<void>();
+  late final SSHKeyPair _hostKey =
+      SSHKeyPair.fromPem(generateEd25519Key().privatePem).first;
 
+  /// [bareLf]: banner server diakhiri `\n` saja. [crlfCookie]: cookie KEXINIT
+  /// memuat byte `\r\n`. [extraKexNames]: nama kex tambahan (tidak dikenal
+  /// klien) untuk memperbesar KEXINIT.
   static Future<FakeKexServer> start({
     required bool strictKex,
     FakeKexMode mode = FakeKexMode.normal,
     List<String> preBanner = const [],
-    InternetAddress? address,
+    bool bareLf = false,
+    bool crlfCookie = false,
+    List<String> extraKexNames = const [],
   }) async {
-    final server =
-        await ServerSocket.bind(address ?? InternetAddress.loopbackIPv4, 0);
-    final fake = FakeKexServer._(server, strictKex, mode, preBanner);
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final fake = FakeKexServer._(server, strictKex, mode, preBanner, bareLf,
+        extraKexNames, crlfCookie);
     server.listen(fake._serve);
     return fake;
   }
@@ -83,38 +106,103 @@ class FakeKexServer {
   /// KEXINIT klien pertama yang diterima.
   Future<ClientKexInit> get clientKexInit => _kexInit.future;
 
+  /// Selesai saat klien mengirim NEWKEYS (hanya [FakeKexMode.fullKex]): klien
+  /// sudah memverifikasi tanda tangan host key atas hash pertukaran.
+  Future<void> get clientNewKeys => _newKeys.future;
+
   Future<void> close() => _server.close();
 
+  static const _serverVersion = 'SSH-2.0-FakeSSH_1.0';
+
   void _serve(Socket s) {
-    final buf = BytesBuilder(copy: false);
-    var bannerSeen = false;
+    var buf = Uint8List(0);
+    String? clientVersion;
+    var banners = 0;
     var sentKexInit = false;
     var done = false;
+    late Uint8List serverKexInit;
+    Uint8List? clientKexInit;
+
     for (final line in _preBanner) {
       s.add(latin1.encode('$line\r\n'));
     }
-    s.add(latin1.encode('SSH-2.0-FakeSSH_1.0\r\n'));
+    s.add(latin1.encode(_bareLf ? '$_serverVersion\n' : '$_serverVersion\r\n'));
 
     void sendKexInit() {
       if (sentKexInit) return;
       sentKexInit = true;
-      s.add(_kexInitPacket());
+      serverKexInit = _kexInitPayload();
+      s.add(_packet(serverKexInit));
+    }
+
+    void finish() {
+      done = true;
+      Timer(const Duration(milliseconds: 50), s.destroy);
+    }
+
+    void onPayload(Uint8List payload) {
+      final id = payload.isEmpty ? -1 : payload[0];
+      if (clientKexInit == null) {
+        if (id != 20) {
+          if (!_kexInit.isCompleted) {
+            _kexInit.completeError(StateError('bukan KEXINIT: $id'));
+          }
+          finish();
+          return;
+        }
+        clientKexInit = payload;
+        if (!_kexInit.isCompleted) {
+          _kexInit.complete(
+              ClientKexInit(_nameLists(payload), bannerCount: banners));
+        }
+        if (_mode == FakeKexMode.waitForClient) sendKexInit();
+        if (_mode != FakeKexMode.fullKex) finish();
+        return;
+      }
+      if (id == 30) {
+        // SSH_MSG_KEX_ECDH_INIT: string Q_C.
+        final qc = _readString(payload, 1);
+        final kex = SSHKexX25519();
+        final hostKeyBlob = _hostKey.toPublicKey().encode();
+        final hash = SSHKexUtils.computeExchangeHash(
+          digest: SSHKexType.x25519Rfc.createDigest(),
+          clientVersion: clientVersion!,
+          serverVersion: _serverVersion,
+          clientKexInit: clientKexInit!,
+          serverKexInit: serverKexInit,
+          hostKey: hostKeyBlob,
+          clientPublicKey: qc,
+          serverPublicKey: kex.publicKey,
+          sharedSecret: kex.computeSecret(qc),
+        );
+        final reply = BytesBuilder()
+          ..addByte(31)
+          ..add(_string(hostKeyBlob))
+          ..add(_string(kex.publicKey))
+          ..add(_string(_hostKey.sign(hash).encode()));
+        s
+          ..add(_packet(reply.toBytes()))
+          ..add(_packet(Uint8List.fromList([21])));
+        return;
+      }
+      if (id == 21 && !_newKeys.isCompleted) _newKeys.complete();
+      finish();
     }
 
     s.listen((data) {
       if (done) return;
-      buf.add(data);
-      var bytes = buf.toBytes();
-      if (!bannerSeen) {
-        final nl = bytes.indexOf(0x0a);
+      buf = Uint8List.fromList([...buf, ...data]);
+      if (clientVersion == null) {
+        final nl = buf.indexOf(0x0a);
         if (nl < 0) return;
-        bannerSeen = true;
-        bytes = Uint8List.sublistView(bytes, nl + 1);
-        buf
-          ..clear()
-          ..add(bytes);
+        var line = latin1.decode(buf.sublist(0, nl));
+        if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+        clientVersion = line;
+        banners = 1;
+        buf = buf.sublist(nl + 1);
         switch (_mode) {
           case FakeKexMode.normal:
+          case FakeKexMode.fullKex:
             sendKexInit();
           case FakeKexMode.waitForClient:
             break;
@@ -125,47 +213,41 @@ class FakeKexServer {
         }
       }
       // Baris versi kedua (seharusnya tidak pernah ada).
-      var banners = 1;
-      if (bytes.length >= 4 && latin1.decode(bytes.sublist(0, 4)) == 'SSH-') {
-        banners = 2;
-        final nl = bytes.indexOf(0x0a);
+      if (clientKexInit == null &&
+          buf.length >= 4 &&
+          latin1.decode(buf.sublist(0, 4)) == 'SSH-') {
+        final nl = buf.indexOf(0x0a);
         if (nl < 0) return;
-        bytes = Uint8List.sublistView(bytes, nl + 1);
+        banners++;
+        buf = buf.sublist(nl + 1);
       }
-      if (bytes.length < 4) return;
-      final len = ByteData.sublistView(bytes).getUint32(0);
-      if (bytes.length < 4 + len) return;
-      final pad = bytes[4];
-      final payload = Uint8List.sublistView(bytes, 5, 4 + len - pad);
-      done = true;
-      if (payload.isEmpty || payload[0] != 20) {
-        if (!_kexInit.isCompleted) {
-          _kexInit.completeError(StateError('bukan KEXINIT: ${payload.first}'));
-        }
-      } else if (!_kexInit.isCompleted) {
-        _kexInit.complete(
-            ClientKexInit(_nameLists(payload), bannerCount: banners));
+      while (!done && buf.length >= 4) {
+        final len = ByteData.sublistView(buf).getUint32(0);
+        if (buf.length < 4 + len) return;
+        final pad = buf[4];
+        final payload = Uint8List.fromList(buf.sublist(5, 4 + len - pad));
+        buf = buf.sublist(4 + len);
+        onPayload(payload);
       }
-      if (_mode == FakeKexMode.waitForClient) sendKexInit();
-      Timer(const Duration(milliseconds: 50), s.destroy);
     }, onError: (_) {}, cancelOnError: true);
   }
 
-  Uint8List _kexInitPacket() {
+  Uint8List _kexInitPayload() {
+    final cookie = List<int>.filled(16, 7);
+    if (_crlfCookie) {
+      cookie[3] = 0x0d;
+      cookie[4] = 0x0a;
+    }
     final p = BytesBuilder()
       ..addByte(20)
-      ..add(List.filled(16, 7));
-    void nameList(List<String> names) {
-      final b = latin1.encode(names.join(','));
-      p
-        ..add(_u32(b.length))
-        ..add(b);
-    }
+      ..add(cookie);
+    void nameList(List<String> names) => p.add(_string(
+        latin1.encode(names.join(','))));
 
     nameList([
       'curve25519-sha256',
-      'curve25519-sha256@libssh.org',
       if (_strictKex) strictKexServerName,
+      ..._extraKexNames,
     ]);
     nameList(['ssh-ed25519']);
     nameList(fakeServerCiphers);
@@ -179,7 +261,10 @@ class FakeKexServer {
     p
       ..addByte(0)
       ..add(_u32(0));
-    final payload = p.toBytes();
+    return p.toBytes();
+  }
+
+  static Uint8List _packet(Uint8List payload) {
     var pad = 8 - (5 + payload.length) % 8;
     if (pad < 4) pad += 8;
     return (BytesBuilder()
@@ -192,6 +277,13 @@ class FakeKexServer {
 
   static List<int> _u32(int v) =>
       (ByteData(4)..setUint32(0, v)).buffer.asUint8List();
+
+  static List<int> _string(List<int> b) => [..._u32(b.length), ...b];
+
+  static Uint8List _readString(Uint8List payload, int off) {
+    final n = ByteData.sublistView(payload).getUint32(off);
+    return Uint8List.sublistView(payload, off + 4, off + 4 + n);
+  }
 
   static List<List<String>> _nameLists(Uint8List payload) {
     final view = ByteData.sublistView(payload);

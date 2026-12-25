@@ -66,10 +66,17 @@ Future<void> main() async {
     final conn = await connectSsh(server,
         knownHosts: store, verifyHostKey: (_) async => true);
     addTearDown(conn.close);
+    // Jalur connectSsh memakai daftar strict (chacha20 paling depan); cipher
+    // yang benar-benar terpilih diuji di tes di atas dan di tes unit.
+    expect(conn.strictKexPerHop, [true]);
     final out = utf8.decode(await conn.client.run('echo siap'));
     expect(out.trim(), 'siap');
   }, skip: skip);
 
+  // host.docker.internal → loopback mesin ini hanya berlaku di Docker
+  // Desktop (macOS).
+  final bastionSkip = skip ??
+      (Platform.isMacOS ? null : 'Butuh Docker Desktop (host.docker.internal).');
   test('lewat bastion: target tanpa strict kex tidak ditawari chacha20',
       () async {
     // Bastion harus mengizinkan TCP forwarding.
@@ -104,5 +111,5 @@ Future<void> main() async {
     expect(k.macC2S.where((m) => m.contains('-etm@')), isEmpty);
     expect(k.negotiatedCipher(), 'aes256-gcm@openssh.com');
     expect(k.bannerCount, 1);
-  }, skip: skip);
+  }, skip: bastionSkip);
 }
