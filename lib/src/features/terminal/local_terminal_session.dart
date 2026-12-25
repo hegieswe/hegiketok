@@ -112,9 +112,11 @@ class LocalTerminalSession implements TerminalSession {
   }
 
   void _handleResize(int width, int height, int pixelWidth, int pixelHeight) {
+    // Sesudah ditutup: tidak memulai shell, dan tidak mengubah ukuran PTY
+    // yang sedang dihentikan (fd-nya bisa sudah ditutup dan dipakai ulang).
+    if (_closed) return;
     final pty = _pty;
     if (pty == null) {
-      if (_closed) return;
       final launch = this.launch;
       launch == null
           ? _spawn(width, height)
@@ -241,6 +243,12 @@ class LocalTerminalSession implements TerminalSession {
     final exited = _exited;
     if (pty == null || exited == null) return;
     for (final signal in [ProcessSignal.sighup, ProcessSignal.sigkill]) {
+      // Kabar keluar yang sudah mengantre ditangani dulu: pid shell yang sudah
+      // berhenti bisa dipakai ulang proses lain. Tidak bisa ditutup sepenuhnya
+      // (waitpid milik flutter_pty), hanya dipersempit.
+      if (signal == ProcessSignal.sigkill) {
+        await Future<void>.delayed(Duration.zero);
+      }
       if (!_running) return;
       pty.kill(signal);
       await exited.timeout(grace, onTimeout: () {});

@@ -9,13 +9,29 @@ import 'package:nexus_term/src/features/terminal/local_terminal_session.dart';
 import 'support/fake_kubectl_terminal.dart';
 import 'support/terminal_output_cases.dart';
 
-/// Seperti PTY sungguhan: sinyal ke shell yang sudah berhenti tidak apa-apa.
+/// Seperti PTY sungguhan: sinyal ke shell yang sudah berhenti tidak apa-apa,
+/// tetapi semuanya dicatat di [sent]: pid shell yang sudah berhenti bisa
+/// dipakai ulang proses lain milik pengguna.
 class _Pty extends FakePty {
   _Pty(super.executable, super.arguments, super.environment, super.wd);
 
+  final sent = <ProcessSignal>[];
+  final resized = <(int, int)>[];
+
   @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) =>
-      !dead && super.kill(signal);
+  void resize(int rows, int cols) => resized.add((rows, cols));
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    sent.add(signal);
+    return !dead && super.kill(signal);
+  }
+
+  /// Seperti shell yang keluar karena SIGHUP sesudah memprosesnya, tidak
+  /// seketika di dalam `kill`.
+  bool lateHup = false;
+  @override
+  bool get stubborn => lateHup || super.stubborn;
 }
 
 void main() {
@@ -93,6 +109,41 @@ void main() {
       text.indexOf('sisa tanpa penutup'),
       lessThan(text.indexOf('[sesi berakhir')),
     );
+  });
+
+  group('sinyal hanya ke shell yang masih hidup', () {
+    test('shell sudah keluar: menutup tab tidak mengirim sinyal apa pun',
+        () async {
+      pty.exit(0);
+      await pty.closeOutput();
+      await settleTerminal(session.terminal);
+      await session.close(grace: const Duration(milliseconds: 50));
+      expect((pty as _Pty).sent, isEmpty);
+    });
+
+    test('shell keluar karena SIGHUP: tidak ada SIGKILL sesudahnya', () async {
+      await session.close(grace: const Duration(milliseconds: 200));
+      expect((pty as _Pty).sent, [ProcessSignal.sighup]);
+    });
+
+    test('shell keluar sesudah SIGHUP, sebelum tenggangnya habis: tidak ada '
+        'SIGKILL', () async {
+      final p = pty as _Pty..lateHup = true;
+      final closing = session.close(grace: const Duration(milliseconds: 300));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      p.exit(-1);
+      await closing;
+      expect(p.sent, [ProcessSignal.sighup]);
+    });
+  });
+
+  test('ukuran baru sesudah ditutup tidak sampai ke PTY', () async {
+    final p = pty as _Pty;
+    session.terminal.resize(100, 30);
+    expect(p.resized, [(30, 100)]);
+    await session.close(grace: const Duration(milliseconds: 50));
+    session.terminal.resize(120, 40);
+    expect(p.resized, [(30, 100)]);
   });
 
   test('masukan pengguna tetap sampai ke shell', () async {
