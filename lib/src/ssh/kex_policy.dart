@@ -26,9 +26,10 @@ const strictKexServerIndicator = 'kex-strict-s-v00@openssh.com';
 /// yang lebih lambat (atau menunggu KEXINIT klien) mendapat daftar aman.
 const kexPreludeWait = Duration(seconds: 3);
 
-/// Sama dengan batas pertukaran versi dartssh2: baris pra-banner yang lebih
-/// panjang toh ditolak pustakanya.
-const _maxPreBannerBytes = 10240;
+/// Batas pertukaran versi dartssh2 untuk satu baris (penyangganya ditolak di
+/// atas 10240 byte), dan batas baris pra-banner OpenSSH dan dartssh2.
+const _maxLineBytes = 10240;
+const _maxPreBannerLines = 1024;
 const _maxKexInitPacket = 256 * 1024;
 
 void _defaultDebugLog(String message) =>
@@ -71,7 +72,7 @@ SSHAlgorithms sshAlgorithmsFor({required bool strictKex}) {
 /// Hasil [readKexPrelude]: soket untuk `SSHClient` dan apakah server
 /// mengiklankan strict kex.
 class KexPrelude {
-  KexPrelude(this.socket, {required this.strictKex});
+  KexPrelude(this.socket, {required this.strictKex, this.timedOut = false});
 
   /// Soket yang memutar ulang semua byte yang sudah dibaca. Berikan ke
   /// `SSHClient` bersama `ident: sshClientIdent`.
@@ -80,6 +81,10 @@ class KexPrelude {
   /// true hanya bila KEXINIT server terbaca utuh dan memuat
   /// [strictKexServerIndicator].
   final bool strictKex;
+
+  /// KEXINIT server tidak datang dalam batas waktu (server yang menunggu
+  /// KEXINIT klien, atau sangat lambat).
+  final bool timedOut;
 }
 
 /// Kirim banner klien, baca banner dan KEXINIT server, lalu serahkan soketnya.
@@ -104,15 +109,20 @@ Future<KexPrelude> readKexPrelude(
   var handedOver = false;
   var ended = false;
 
-  void handOver(bool strict) {
+  void handOver(bool strict, {bool timedOut = false}) {
     if (handedOver) return;
     handedOver = true;
     timer?.cancel();
-    // Pra-banner + banner sebagai satu event, sisanya event berikutnya:
-    // dartssh2 mengurai banner sendirian, persis seperti tanpa prelude.
+    // Baris pra-banner yang sudah utuh tidak diputar ulang: tidak masuk hash
+    // pertukaran (V_S hanya baris banner, RFC 4253 §8) dan dartssh2 toh
+    // membuangnya; diputar ulang sekaligus, jumlahnya bisa melewati batas
+    // 10240 byte penyangga versi dartssh2 yang sebenarnya per baris. Banner
+    // sebagai satu event, sisanya event berikutnya: dartssh2 mengurai banner
+    // sendirian, persis seperti tanpa prelude.
     final bytes = scan.bytes;
+    final from = scan.replayFrom;
     final cut = scan.bannerEnd ?? bytes.length;
-    if (cut > 0) events.add(Uint8List.fromList(bytes.sublist(0, cut)));
+    if (cut > from) events.add(Uint8List.fromList(bytes.sublist(from, cut)));
     if (bytes.length > cut) events.add(Uint8List.fromList(bytes.sublist(cut)));
     scan.release();
     if (ended) {
@@ -123,6 +133,7 @@ Future<KexPrelude> readKexPrelude(
     out.complete(KexPrelude(
       _PreludeSocket(socket, events, sub, banner),
       strictKex: strict,
+      timedOut: timedOut,
     ));
   }
 
@@ -159,7 +170,7 @@ Future<KexPrelude> readKexPrelude(
   timer = Timer(wait, () {
     debugLog('KEXINIT server tidak datang dalam ${wait.inMilliseconds} ms; '
         'memakai daftar cipher aman tanpa chacha20.');
-    handOver(false);
+    handOver(false, timedOut: true);
   });
   return out.future;
 }
@@ -174,7 +185,13 @@ class _KexInitScanner {
 
   /// Posisi tepat sesudah baris banner `SSH-…`, bila sudah terbaca.
   int? bannerEnd;
+  int? _bannerStart;
+  int _preBannerLines = 0;
   bool? _result;
+
+  /// Awal byte yang diputar ulang: banner, atau baris yang belum utuh.
+  /// Baris pra-banner yang sudah utuh dilewati.
+  int get replayFrom => _bannerStart ?? _lineStart;
 
   Uint8List get bytes => Uint8List.sublistView(_buf, 0, _len);
 
@@ -208,18 +225,21 @@ class _KexInitScanner {
           break;
         }
       }
-      if (nl < 0) return _len > _maxPreBannerBytes ? false : null;
+      if (nl < 0) return _len - _lineStart > _maxLineBytes ? false : null;
+      if (nl + 1 - _lineStart > _maxLineBytes) return false;
       final isBanner = nl - _lineStart >= 4 &&
           b[_lineStart] == 0x53 && // S
           b[_lineStart + 1] == 0x53 && // S
           b[_lineStart + 2] == 0x48 && // H
           b[_lineStart + 3] == 0x2d; // -
-      _lineStart = nl + 1;
       if (isBanner) {
-        bannerEnd = _lineStart;
-      } else if (_lineStart > _maxPreBannerBytes) {
+        _bannerStart = _lineStart;
+        bannerEnd = nl + 1;
+      } else if (++_preBannerLines > _maxPreBannerLines) {
+        _lineStart = nl + 1;
         return false;
       }
+      _lineStart = nl + 1;
     }
     // Paket KEXINIT pertama, belum terenkripsi.
     final off = bannerEnd!;
@@ -264,9 +284,12 @@ class _PreludeSocket implements SSHSocket {
   @override
   Future<void> close() => _inner.close();
 
+  /// Seperti soket mentah: pendengar [stream] mendapat selesai (mis.
+  /// transport yang masih hidup menutup dirinya).
   @override
   void destroy() {
     _sub.cancel();
+    if (!_events.isClosed) _events.close();
     _inner.destroy();
   }
 

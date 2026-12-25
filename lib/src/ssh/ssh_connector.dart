@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/ssh_credentials.dart';
 import 'connection_progress.dart';
@@ -48,12 +49,21 @@ class SshConnection {
 ///
 /// [attempt] (opsional) membatasi waktu dan memungkinkan pembatalan; tanpanya
 /// hanya TCP hop pertama yang dibatasi.
+/// Server (`host:port`) yang KEXINIT-nya tidak datang dalam batas waktu
+/// selama app berjalan: sambungan berikutnya ke sana tidak menunggu lagi dan
+/// langsung memakai daftar aman. Aman, karena hanya memilih daftar aman.
+final _lateKexServers = <String>{};
+
+@visibleForTesting
+void forgetLateKexServers() => _lateKexServers.clear();
+
 Future<SshConnection> connectSsh(
   SshCredentials credentials, {
   ConnectionProgress? progress,
   KnownHostsStore? knownHosts,
   HostKeyVerifier? verifyHostKey,
   SshAttempt? attempt,
+  @visibleForTesting Duration kexWait = kexPreludeWait,
 }) async {
   final store = knownHosts ?? defaultKnownHosts;
   final unattended = attempt?.unattended ?? false;
@@ -115,10 +125,13 @@ Future<SshConnection> connectSsh(
         final hostPort = '${hop.host}:${hop.port}';
         // Baca KEXINIT server dulu: chacha20 hanya bila ada strict kex
         // (mitigasi Terrapin), di hop mana pun, termasuk lewat bastion.
+        final wait =
+            _lateKexServers.contains(hostPort) ? Duration.zero : kexWait;
         final prelude = attempt == null
-            ? await readKexPrelude(socket)
-            : await attempt.guard(() => readKexPrelude(socket),
+            ? await readKexPrelude(socket, wait: wait)
+            : await attempt.guard(() => readKexPrelude(socket, wait: wait),
                 late: (p) => p.socket.destroy());
+        if (prelude.timedOut) _lateKexServers.add(hostPort);
         final client = SSHClient(
           prelude.socket,
           username: hop.username,

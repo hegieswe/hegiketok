@@ -91,6 +91,34 @@ void main() {
     expect(k.negotiatedCipher(), _chacha);
   });
 
+  test('server yang menunggu KEXINIT klien: sambungan berikutnya tidak '
+      'menunggu lagi', () async {
+    forgetLateKexServers();
+    addTearDown(forgetLateKexServers);
+    final fake = await FakeKexServer.start(
+        strictKex: true, mode: FakeKexMode.waitForClient);
+    addTearDown(fake.close);
+    Future<Duration> attempt() async {
+      final sw = Stopwatch()..start();
+      await expectLater(
+        connectSsh(
+          SshCredentials(
+              host: '127.0.0.1', port: fake.port, username: 'u', password: 'p'),
+          knownHosts: store,
+          verifyHostKey: (_) async => false,
+          kexWait: const Duration(milliseconds: 600),
+        ),
+        throwsA(anything),
+      );
+      return sw.elapsed;
+    }
+
+    expect(await attempt(), greaterThanOrEqualTo(const Duration(milliseconds: 600)));
+    expect(await attempt(), lessThan(const Duration(milliseconds: 500)));
+    final k = await fake.clientKexInit;
+    expect(k.cipherC2S, isNot(contains(_chacha)));
+  });
+
   test('server yang menunggu KEXINIT klien: jatuh ke daftar aman', () async {
     final fake = await FakeKexServer.start(
         strictKex: true, mode: FakeKexMode.waitForClient);
@@ -198,6 +226,9 @@ void main() {
       return (debug, verified);
     }
 
+    // Teks printDebug dartssh2 4.1.0 (pustakanya tidak punya API publik untuk
+    // cipher terpilih): bila tes ini gagal sesudah dartssh2 diperbarui,
+    // periksa dulu apakah teks debug-nya berubah.
     String cipherLine(String name) =>
         'SSHTransport._clientCipherType: SSHCipherType($name)';
 
@@ -229,6 +260,18 @@ void main() {
           mode: FakeKexMode.fullKex,
           bareLf: true,
           crlfCookie: true);
+      addTearDown(fake.close);
+      final (debug, verified) = await handshake(fake);
+      expect(verified, isTrue);
+      expect(debug, contains(cipherLine(_chacha)));
+    });
+
+    test('pra-banner 12 KB (200 baris) lewat jabat tangan sungguhan',
+        () async {
+      final fake = await FakeKexServer.start(
+          strictKex: true,
+          mode: FakeKexMode.fullKex,
+          preBanner: [for (var i = 0; i < 200; i++) 'baris-$i-${'x' * 50}']);
       addTearDown(fake.close);
       final (debug, verified) = await handshake(fake);
       expect(verified, isTrue);
@@ -314,8 +357,8 @@ void main() {
       expect(events.last, [9, 9]);
     });
 
-    test('baris pra-banner: satu event bersama banner, strict terdeteksi',
-        () async {
+    test('baris pra-banner tidak diputar ulang (tidak masuk hash), banner '
+        'sebagai event sendiri, strict terdeteksi', () async {
       final pre = latin1.encode('halo\r\nbaris dua\n');
       final pkt = _kexInitPacket(strict: true);
       final f = readKexPrelude(sock);
@@ -327,7 +370,40 @@ void main() {
       final events = <List<int>>[];
       p.socket.stream.listen(events.add);
       await pumpEventQueue();
-      expect(events.first, [...pre, ...banner]);
+      expect(events, [banner, pkt]);
+    });
+
+    test('pra-banner 12 KB dalam beberapa potong: tetap utuh sampai banner',
+        () async {
+      final line = latin1.encode('${'x' * 58}\r\n');
+      final pkt = _kexInitPacket(strict: true);
+      final f = readKexPrelude(sock);
+      for (var i = 0; i < 200; i++) {
+        sock.feed(line);
+      }
+      sock.feed([...banner, ...pkt]);
+      final p = await f;
+      expect(p.strictKex, isTrue);
+      final events = <List<int>>[];
+      p.socket.stream.listen(events.add);
+      await pumpEventQueue();
+      expect(events, [banner, pkt]);
+    });
+
+    test('lebih dari 1024 baris pra-banner: daftar aman', () async {
+      final f = readKexPrelude(sock);
+      sock.feed(latin1.encode('a\r\n' * 1025));
+      expect((await f).strictKex, isFalse);
+    });
+
+    test('destroy menyelesaikan stream-nya, seperti soket mentah', () async {
+      final f = readKexPrelude(sock);
+      sock.feed([...banner, ..._kexInitPacket(strict: false)]);
+      final p = await f;
+      final done = Completer<void>();
+      p.socket.stream.listen((_) {}, onDone: done.complete);
+      p.socket.destroy();
+      await done.future.timeout(const Duration(seconds: 2));
     });
 
     test('paket pertama bukan KEXINIT: daftar aman', () async {
