@@ -1036,7 +1036,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | Pod di belakang Service diganti selagi forward terbuka | Hanya dengan server tiruan; tes lab memakai target Pod |
 | Sertifikat klien berganti selagi log terbuka | Belum ada tes |
 | `KubectlContext.sweep()` di `main()` | Fungsinya diuji, pemanggilannya tidak (`lib/main.dart`) |
-| Saringan terminal lewat SSH dan tmux sungguhan | Kabel SSH diuji lewat `pipeOutput` dengan aliran tiruan, panel tmux dengan keluaran tiruan berformat tmux. Tes integrasi SSH dan tmux belum dijalankan dengan saringan ini, karena container `nexus-ssh-test` (dan tmux di dalamnya) tidak ada saat itu |
+| ~~Saringan terminal lewat SSH dan tmux sungguhan~~ | Kabel SSH diuji lewat `pipeOutput` dengan aliran tiruan, panel tmux dengan keluaran tiruan berformat tmux. Sejak 25 Des 2026 tes integrasi SSH dan tmux juga lolos dengan saringan ini terhadap OpenSSH 10.3 dan tmux sungguhan di container `nexus-ssh-test` |
 | Sematan sertifikat di app sungguhan | Jabat tangan TLS sungguhan diuji di `flutter test` dengan sertifikat openssl sementara; belum dengan cluster yang sertifikatnya di atas 825 hari |
 | Aksi tahap 3 dari layar sungguhan | Tes lab menjalankan `ActionRunner`, `DrainRun`, dan alur container debug dengan dialog tiruan. Tombol aksi yang tampil diperiksa terhadap RBAC yang menolak ("Butuh izin") hanya dengan server tiruan |
 | ~~Tes yang kadang gagal saat laptop sibuk~~ | ~~`kube_channel_test` ("ping kanal diam"), `port_forwarder_test`, `kubectl_fallback_test` (port-forward): lolos bila dijalankan sendiri~~ Diperbaiki 25 Des 2026: jeda ping lebih longgar, satu tes per jenis workload, dan tenggat lebih panjang |
