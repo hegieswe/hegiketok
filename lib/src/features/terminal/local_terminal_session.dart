@@ -84,6 +84,7 @@ class LocalTerminalSession implements TerminalSession {
   void writeInput(String data) {
     if (data.isEmpty) return;
     if (launch != null) return _launchInput(data);
+    if (_closed) return;
     _pty?.write(const Utf8Encoder().convert(data));
   }
 
@@ -113,6 +114,7 @@ class LocalTerminalSession implements TerminalSession {
   void _handleResize(int width, int height, int pixelWidth, int pixelHeight) {
     final pty = _pty;
     if (pty == null) {
+      if (_closed) return;
       final launch = this.launch;
       launch == null
           ? _spawn(width, height)
@@ -134,6 +136,8 @@ class LocalTerminalSession implements TerminalSession {
       ackRead: true,
     );
     _pty = pty;
+    _running = true;
+    _live.add(this);
 
     // shell -> terminal, lewat saringan: program apa pun bisa mencetak urutan
     // escape yang membekukan xterm (mis. `cat` berkas biner).
@@ -142,11 +146,14 @@ class LocalTerminalSession implements TerminalSession {
 
     // terminal -> shell (sambil menyalurkan ke keran synchronized-input)
     terminal.onOutput = (data) {
+      if (_closed) return;
       _onUserInput?.call(data);
       pty.write(const Utf8Encoder().convert(data));
     };
 
-    pty.exitCode.then((code) {
+    _exited = pty.exitCode.then((code) {
+      _running = false;
+      _live.remove(this);
       // Sesudah sisa keluarannya, supaya pesannya di baris terakhir.
       output.addAfterSources(
         '\r\n\x1b[90m[sesi berakhir — kode $code]\x1b[0m\r\n',
@@ -154,14 +161,23 @@ class LocalTerminalSession implements TerminalSession {
     });
   }
 
-  // --- Shell dari [launch] --------------------------------------------------
-
+  /// Selesai saat shell-nya berhenti (null = belum pernah dimulai).
   Future<void>? _exited;
   bool _running = false;
   bool _closed = false;
+  Future<void>? _closing;
 
-  /// Shell dari [launch] pernah dimulai.
+  /// Shell biasa (tanpa [launch]) yang masih berjalan, termasuk yang tabnya
+  /// sudah ditutup tetapi shell-nya belum berhenti.
+  static final _live = <LocalTerminalSession>{};
+
+  /// Tenggang antara SIGHUP dan SIGKILL.
+  static const closeGrace = Duration(seconds: 1);
+
+  /// Shell pernah dimulai.
   bool get started => _exited != null;
+
+  // --- Shell dari [launch] --------------------------------------------------
 
   void _spawnLaunch(LocalLaunch launch, int columns, int rows) {
     if (_closed || started) return;
@@ -207,32 +223,45 @@ class LocalTerminalSession implements TerminalSession {
     _pty!.write(const Utf8Encoder().convert(data));
   }
 
-  /// Hentikan shell dari [launch] dan tunggu sampai berhenti. Boleh berulang.
+  /// Hentikan shell-nya dan tunggu sampai berhenti, seperti Terminal.app
+  /// menutup jendela: SIGHUP, lalu SIGKILL bila masih hidup sesudah [grace].
+  /// Boleh berulang; panggilan berikutnya menunggu penutupan yang pertama.
   ///
   /// SIGHUP, bukan SIGTERM: shell interaktif mengabaikan SIGTERM, sedangkan
-  /// SIGHUP diteruskannya ke program yang dijalankannya.
-  Future<void> close({Duration grace = const Duration(seconds: 1)}) async {
+  /// SIGHUP diteruskannya ke job-nya. Sinyal hanya ke shell (pid-nya), bukan
+  /// ke seluruh grup proses: program yang mengabaikan SIGHUP, misalnya yang
+  /// dijalankan dengan `nohup`, tetap hidup, sama seperti di Terminal.app.
+  Future<void> close({Duration grace = closeGrace}) {
     _closed = true;
+    return _closing ??= _stop(grace);
+  }
+
+  Future<void> _stop(Duration grace) async {
+    final pty = _pty;
+    final exited = _exited;
+    if (pty == null || exited == null) return;
     for (final signal in [ProcessSignal.sighup, ProcessSignal.sigkill]) {
       if (!_running) return;
-      _pty!.kill(signal);
-      await _exited!.timeout(grace, onTimeout: () {});
+      pty.kill(signal);
+      await exited.timeout(grace, onTimeout: () {});
     }
   }
 
+  /// App akan berhenti: semua shell biasa dihentikan bersamaan dengan
+  /// [close], jadi paling lama sekitar satu [grace], berapa pun jumlah tabnya.
+  /// Shell dari [launch] ditutup pemiliknya (terminal kubectl).
+  static Future<void> closeAll({Duration grace = closeGrace}) =>
+      Future.wait([for (final s in [..._live]) s.close(grace: grace)]);
+
+  /// Tidak menunggu shell-nya berhenti (lihat [close]): penutupannya tetap
+  /// berjalan sesudah tabnya hilang. Antrean keluaran yang di-dispose tetap
+  /// membaca PTY sampai habis, jadi shell yang sedang menulis tidak tertahan.
   @override
   void dispose() {
-    if (launch != null) {
-      _output?.dispose();
-      unawaited(close());
-      _connected.value = false;
-      return;
-    }
     _output?.dispose();
-    _pty?.kill();
-    _pty = null;
+    unawaited(close());
     _connected.value = false;
-    _connected.dispose();
+    if (launch == null) _connected.dispose();
   }
 
   static String _resolveShell() {

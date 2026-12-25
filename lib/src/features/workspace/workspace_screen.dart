@@ -198,16 +198,21 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
     // tertelan terminal.
     FocusManager.instance.addEarlyKeyEventHandler(_onEarlyKey);
 
-    // App ditutup: tab tidak di-dispose, padahal shell terminal kubectl,
-    // kubectl untuk shell dan port-forward, dan berkas sementaranya harus
-    // ikut hilang.
+    // App ditutup: tab tidak di-dispose, padahal shell terminal lokal dan
+    // kubectl, kubectl untuk shell dan port-forward, dan berkas sementaranya
+    // harus ikut hilang.
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         // Aksi pengubah atau drain yang sedang berjalan terputus tanpa hasil
         // yang pasti: tanya dulu. Port-forward dan shell tidak (spec 11).
         if (!await _confirmExitActions()) return AppExitResponse.cancel;
         try {
-          await widget.closeForExit();
+          // Shell terminal lokal juga, bersamaan: paling lama satu tenggang
+          // SIGHUP-SIGKILL, berapa pun jumlah tabnya.
+          await Future.wait([
+            widget.closeForExit(),
+            LocalTerminalSession.closeAll(),
+          ]);
         } catch (e) {
           // Galat di sini tidak boleh membuat app tidak bisa ditutup.
           debugPrint('Penutupan sebelum keluar gagal (${e.runtimeType})');
