@@ -1301,7 +1301,7 @@ class FakeKubeApi {
       next ??= req.method == 'PUT'
           ? body
           : contentType == 'application/json-patch+json'
-          ? _jsonPatch(view, body)
+          ? _jsonPatch(view, body, goEscaped: !_htmlChars.hasMatch(raw))
           : _mergePatch(view, body);
     } on _PatchFailed {
       // Seperti API server sungguhan (k3s v1.31, dicek di lab 24 Des 2026):
@@ -1451,8 +1451,48 @@ class FakeKubeApi {
     return out;
   }
 
+  /// Nilai JSON sama secara makna: urutan kunci objek tidak berpengaruh.
+  static bool _jsonEqual(Object? a, Object? b) {
+    if (a is Map && b is Map) {
+      return a.length == b.length &&
+          a.keys.every((k) => b.containsKey(k) && _jsonEqual(a[k], b[k]));
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_jsonEqual(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a == b;
+  }
+
+  /// Karakter yang ditulis encoding/json Go sebagai `\u0026` dst. di
+  /// dalam string (escape HTML aktif). Di luar string JSON tidak memuatnya.
+  static final _htmlChars = RegExp('[&<>\u2028\u2029]');
+
+  static bool _hasHtmlChars(Object? v) => switch (v) {
+    String() => _htmlChars.hasMatch(v),
+    Map() => v.values.any(_hasHtmlChars),
+    List() => v.any(_hasHtmlChars),
+    _ => false,
+  };
+
   /// JSON patch (RFC 6902): `add`, `replace`, `remove`, `test`.
-  static Object? _jsonPatch(Object? target, Object? ops) {
+  ///
+  /// `test` seperti evanphx/json-patch v4 di API server: objek dibandingkan
+  /// per kunci (urutan tidak berpengaruh) dan daftar per elemen, tetapi
+  /// nilai primitif sebagai byte. Dokumennya ditulis encoding/json Go, yang
+  /// menulis `&`, `<`, `>`, U+2028, dan U+2029 dalam string sebagai
+  /// `\u0026` dst., jadi string berisi karakter itu hanya sama bila body
+  /// yang dikirim juga menuliskannya begitu ([goEscaped]: body mentahnya
+  /// tidak memuat karakter itu apa adanya). Dicek di lab k3s v1.31.5,
+  /// 25 Des 2026.
+  static Object? _jsonPatch(
+    Object? target,
+    Object? ops, {
+    required bool goEscaped,
+  }) {
     if (ops is! List) throw const _PatchFailed('patch must be a list');
     var doc = jsonDecode(jsonEncode(target));
     for (final op in ops) {
@@ -1475,8 +1515,13 @@ class FakeKubeApi {
       final last = path.last;
       switch (op['op']) {
         case 'test':
-          final v = parent is Map ? parent[last] : null;
-          if (jsonEncode(v) != jsonEncode(op['value'])) {
+          final v = parent is Map
+              ? parent[last]
+              : parent is List
+              ? parent[int.parse(last)]
+              : null;
+          if (!_jsonEqual(v, op['value']) ||
+              (!goEscaped && _hasHtmlChars(op['value']))) {
             throw _PatchFailed('test failed at ${op['path']}');
           }
         case 'add' || 'replace':

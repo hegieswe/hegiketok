@@ -306,6 +306,30 @@ enum PatchKind {
   final String contentType;
 }
 
+/// JSON [value] seperti ditulis encoding/json Go (dan kubectl): `&`, `<`,
+/// `>`, U+2028, dan U+2029 dalam string ditulis `\u0026` dst. Maknanya
+/// sama dengan [jsonEncode], tetapi `test` JSON patch hanya cocok begini:
+/// API server membandingkan nilai primitif sebagai byte dengan dokumen yang
+/// ditulis Go, jadi template berisi `sh -c "a && b"` yang ditulis apa
+/// adanya selalu ditolak (dicek di lab k3s v1.31.5, 25 Des 2026). Karakter
+/// itu hanya bisa muncul di dalam string JSON, jadi menggantinya di teks
+/// hasil [jsonEncode] aman. Lainnya sudah sama dengan Go ≥ 1.22 (`\b`,
+/// `\f`, `\n`, `\r`, `\t`, `\u00xx`); Go lebih lama menulis `\b` dan
+/// `\f` sebagai `\u0008`/`\u000c`, yang berarti `test` atas string berisi
+/// karakter itu ditolak (gagal tertutup).
+String goJsonEncode(Object? value) => jsonEncode(value).replaceAllMapped(
+  _goEscaped,
+  (m) => switch (m[0]!) {
+    '&' => r'\u0026',
+    '<' => r'\u003c',
+    '>' => r'\u003e',
+    '\u2028' => r'\u2028',
+    _ => r'\u2029',
+  },
+);
+
+final _goEscaped = RegExp('[&<>\u2028\u2029]');
+
 /// Satu permintaan pengubah untuk [KubeClient.mutate]: satu objek, satu
 /// metode. Dibuat lewat konstruktor bernamanya, yang menolak
 /// ([ArgumentError]) permintaan tanpa prasyarat: hapus, eviction, dan patch
@@ -326,7 +350,7 @@ class MutationRequest {
        // Dibekukan saat dibuat, di panggilan yang sama dengan pemeriksaan
        // konstruktornya: mengubah map asal sesudahnya tidak mengubah yang
        // dikirim.
-       bodyText = body == null ? null : jsonEncode(body),
+       bodyText = body == null ? null : goJsonEncode(body),
        // API server mengabaikan `?dryRun=All` pada DELETE yang membawa body
        // `DeleteOptions` dan benar-benar menghapus (dicek di lab k3s
        // v1.31): dry-run-nya ditulis juga di body, seperti kubectl. Eviction
@@ -337,11 +361,11 @@ class MutationRequest {
   static String? _dryRunBody(String method, String? sub, Object? body) {
     if (body == null) return null;
     if (method == 'DELETE' && body is Map) {
-      return jsonEncode({...body, 'dryRun': const ['All']});
+      return goJsonEncode({...body, 'dryRun': const ['All']});
     }
     if (method == 'POST' && sub == 'eviction' && body is Map) {
       final options = body['deleteOptions'];
-      return jsonEncode({
+      return goJsonEncode({
         ...body,
         'deleteOptions': {
           if (options is Map) ...options,
@@ -349,7 +373,7 @@ class MutationRequest {
         },
       });
     }
-    return jsonEncode(body);
+    return goJsonEncode(body);
   }
 
   static bool _patchGuarded(Object body) {

@@ -25,6 +25,13 @@
 //   revisi tujuan tanpa label `pod-template-hash`. Anotasi lain dan status
 //   yang berubah tidak menolaknya.
 //
+// Body-nya ditulis seperti encoding/json Go ([goJsonEncode]): API server
+// membandingkan nilai primitif `test` sebagai byte dengan dokumen tulisan
+// Go, yang menulis `&<>` sebagai `\u0026` dst., jadi template berisi
+// `sh -c "a && b"` hanya cocok begitu (dicek di lab k3s v1.31.5). Bukan
+// `metadata.generation`: di Deployment generation juga naik saat anotasi
+// berubah (dicek di lab), padahal anotasi lain tidak boleh menolaknya.
+//
 // `test` yang gagal dijawab API server dengan 422 berpesan umum tanpa
 // rincian (dicek di lab), jadi dialognya memastikan lewat GET ulang apakah
 // nilai yang diuji memang sudah lain ([scaleStale], [rollbackStale]).
@@ -140,10 +147,30 @@ bool rollbackStale(
   Map<String, dynamic> latest,
 ) =>
     staleObject(f) ||
-    (_failedTest(f) &&
-        (_otherUid(seen, latest) ||
-            _revision(seen) != _revision(latest) ||
-            !_same(_template(seen), _template(latest))));
+    (_failedTest(f) && rollbackChange(seen, latest) != null);
+
+/// Apa yang diuji rollback yang berubah di Deployment [latest] dibanding
+/// [seen], untuk pesan penolakannya; null = tidak ada.
+RollbackChange? rollbackChange(
+  Map<String, dynamic> seen,
+  Map<String, dynamic> latest,
+) {
+  if (_otherUid(seen, latest)) return RollbackChange.replaced;
+  if (_revision(seen) != _revision(latest) ||
+      !_same(_template(seen), _template(latest))) {
+    return RollbackChange.template;
+  }
+  return null;
+}
+
+/// Jenis perubahan yang menolak rollback ([rollbackChange]).
+enum RollbackChange {
+  /// Objek pengganti bernama sama (uid lain).
+  replaced,
+
+  /// Revisi atau template pod lain.
+  template,
+}
 
 String _revision(Map<String, dynamic> o) =>
     _str(_map(_meta(o)['annotations'])[kRevisionAnnotation]);

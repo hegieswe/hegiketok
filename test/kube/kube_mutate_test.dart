@@ -468,6 +468,47 @@ void main() {
   });
 
   group('bentuk permintaan', () {
+    test('body ditulis seperti encoding/json Go (dan kubectl): & < > U+2028 '
+        'U+2029 dalam string sebagai \\u…, agar `test` JSON patch cocok '
+        'dengan dokumen server', () {
+      const command = 'migrate && serve <in >out \u2028\u2029';
+      final body = [
+        {'op': 'test', 'path': '/metadata/uid', 'value': 'u-1'},
+        {
+          'op': 'test',
+          'path': '/spec/template',
+          'value': {
+            'spec': {
+              'containers': [
+                {
+                  'command': ['sh', '-c', command],
+                  'env': [
+                    {'name': 'A', 'value': 'x\n\t"\\'},
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      ];
+      final r = MutationRequest.patch(
+        _deployments,
+        namespace: 'shop',
+        name: 'api',
+        patch: PatchKind.json,
+        body: body,
+      );
+      final text = r.bodyText!;
+      expect(text, isNot(matches(RegExp('[&<>\u2028\u2029]'))));
+      expect(
+        text,
+        contains(r'migrate \u0026\u0026 serve \u003cin \u003eout'),
+      );
+      expect(text, contains(r'\u2028\u2029'));
+      expect(text, contains(r'x\n\t\"\\'));
+      expect(jsonDecode(text), body);
+    });
+
     test('body dibekukan saat dibuat: mengubah map sesudahnya tidak mengubah '
         'yang dikirim', () async {
       final c = client();

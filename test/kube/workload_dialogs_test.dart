@@ -39,13 +39,17 @@ const _hpas = KubeResourceType(
   verbs: ['get', 'list', 'watch'],
 );
 
-Map<String, dynamic> _template(String image, {String? hash}) => {
+Map<String, dynamic> _template(
+  String image, {
+  String? hash,
+  List<String>? command,
+}) => {
   'metadata': {
     'labels': {'app': 'api', 'pod-template-hash': ?hash},
   },
   'spec': {
     'containers': [
-      {'name': 'app', 'image': image},
+      {'name': 'app', 'image': image, 'command': ?command},
     ],
   },
 };
@@ -765,6 +769,23 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('409 dengan jumlah replika yang tetap: pitanya tidak menuduh '
+        'replika berubah', (tester) async {
+      await start(tester);
+      await open(tester);
+      await enter(tester, '3');
+      api.rejectNextMutation(409, 'Conflict', 'the object has been modified');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.scale.conflict'), 'konflik');
+      expect(find.textContaining('berubah di server sejak dilihat'), findsOne);
+      expect(find.textContaining('Jumlah replika Deployment'), findsNothing);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
     testWidgets('hasil scale tidak pasti: pita "Hasilnya tidak pasti", bukan '
         'konflik, dan tombolnya tidak mengajak mengulang', (tester) async {
       await start(tester);
@@ -1045,6 +1066,78 @@ void main() {
       await stop(tester);
     });
 
+    testWidgets('template berisi & < > (API server menulisnya \\u0026 dst.): '
+        'rollback tetap diterapkan', (tester) async {
+      await start(tester);
+      const command = ['sh', '-c', 'migrate && serve <in >out'];
+      api.emit(
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!
+          ..['spec']['template'] = _template('nginx:1.27', command: command),
+      );
+      await open(tester);
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await confirmBothSteps(tester);
+      await waitGone(tester, const Key('kube.rollback.dialog'), 'tertutup');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template'],
+        _template('nginx:1.25'),
+      );
+      await stop(tester);
+    });
+
+    testWidgets('template diubah orang lain tanpa revisi baru → ditolak, '
+        'pita konflik, tidak ada yang diterapkan', (
+      tester,
+    ) async {
+      await start(tester);
+      await open(tester);
+      api.emit(
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!
+          ..['spec']['template'] = _template('nginx:1.28'),
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(find.textContaining('template pod-nya lain'), findsOneWidget);
+      expect(real(), isEmpty);
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template'],
+        _template('nginx:1.28'),
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('hanya jumlah replika yang berubah sejak dialog dibuka '
+        '(mis. oleh HPA): rollback tetap diterapkan', (tester) async {
+      await start(tester);
+      await open(tester);
+      api.emit(
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!..['spec']['replicas'] = 5,
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await confirmBothSteps(tester);
+      await waitGone(tester, const Key('kube.rollback.dialog'), 'tertutup');
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template'],
+        _template('nginx:1.25'),
+      );
+      await stop(tester);
+    });
+
     testWidgets('hanya status dan anotasi lain yang berubah sejak dialog '
         'dibuka: rollback tetap diterapkan', (tester) async {
       await start(tester);
@@ -1145,7 +1238,8 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('409 dari server juga dianggap objek berubah', (tester) async {
+    testWidgets('409 dari server juga dianggap objek berubah; pitanya tidak '
+        'menuduh revisi bila GET ulang tidak menunjukkannya', (tester) async {
       await start(tester);
       await open(tester);
       await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
@@ -1156,6 +1250,8 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
       await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
       expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(find.textContaining('berubah di server sejak dilihat'), findsOne);
+      expect(find.textContaining('template pod-nya lain'), findsNothing);
       await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
       await tester.pumpAndSettle();
       await stop(tester);

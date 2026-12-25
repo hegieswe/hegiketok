@@ -253,7 +253,7 @@ class _ScaleDialogState extends State<ScaleDialog> {
       case ActionDone():
         Navigator.of(context).pop(true);
       case ActionFailed(:final failure) when staleObject(failure):
-        await _reload(_staleNote);
+        await _reload(seen);
       case ActionFailed(:final failure) when failure.status == 422:
         // `test` yang gagal dijawab 422 berpesan umum: pastikan dengan
         // membaca ulang apakah uid atau jumlah replikanya memang lain.
@@ -280,9 +280,14 @@ class _ScaleDialogState extends State<ScaleDialog> {
     }
   }
 
-  String get _staleNote =>
-      'Jumlah replika ${widget.type.kind} $_name berubah sejak dilihat, jadi '
-      'belum di-scale.';
+  /// Penyebabnya dipilih dari [latest] yang dibaca ulang, bukan dari kode
+  /// status: 409 pun tidak menyebut apa yang berubah.
+  String _staleNote(Map<String, dynamic> seen, Map<String, dynamic>? latest) =>
+      latest != null && currentReplicas(seen) != currentReplicas(latest)
+      ? 'Jumlah replika ${widget.type.kind} $_name berubah sejak dilihat, '
+            'jadi belum di-scale.'
+      : '${widget.type.kind} $_name berubah di server sejak dilihat, jadi '
+            'belum di-scale.';
 
   /// Galat 422 tanpa keterangan: objek yang uid atau jumlah replikanya kini
   /// lain dari [seen] berarti berubah (dimuat ulang, true); selain itu galat
@@ -303,12 +308,13 @@ class _ScaleDialogState extends State<ScaleDialog> {
       return false;
     }
     if (!mounted || !scaleStale(failure, seen, latest)) return false;
-    _useLatest(latest, _staleNote);
+    _useLatest(latest, _staleNote(seen, latest));
     return true;
   }
 
   /// Baca versi terbaru dan jadikan dasar; masukan pengguna tidak diubah.
-  Future<void> _reload(String note) async {
+  Future<void> _reload(Map<String, dynamic> seen) async {
+    final note = _staleNote(seen, null);
     final client = widget.session.client;
     if (client == null) {
       setState(
@@ -323,7 +329,7 @@ class _ScaleDialogState extends State<ScaleDialog> {
         widget.type.path(namespace: _namespace, name: _name),
       );
       if (!mounted) return;
-      _useLatest(latest, note);
+      _useLatest(latest, _staleNote(seen, latest));
     } catch (e) {
       if (!mounted) return;
       final f = e is KubeFailure ? e : describeKubeError(e);

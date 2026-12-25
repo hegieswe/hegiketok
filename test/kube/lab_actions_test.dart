@@ -287,11 +287,19 @@ Future<List<Map<String, dynamic>>> _pods(String selector) async {
       .cast<Map<String, dynamic>>();
 }
 
+const _pauseImage = '          image: registry.k8s.io/pause:3.9\n';
+
+/// Template dengan `&` di command: Go menyimpannya sebagai `\u0026`.
+const _shellImage =
+    '          image: busybox:1.36\n'
+    '          command: ["sh", "-c", "true && sleep 3600"]\n';
+
 String _deployment(
   String name, {
   int replicas = 1,
   String version = 'satu',
   bool pin = false,
+  bool shell = false,
 }) =>
     '''
 apiVersion: apps/v1
@@ -308,8 +316,7 @@ spec:
       terminationGracePeriodSeconds: 1
 ${pin ? '      nodeSelector: {kubernetes.io/hostname: $_node}\n' : ''}      containers:
         - name: app
-          image: registry.k8s.io/pause:3.9
-          imagePullPolicy: IfNotPresent
+${shell ? _shellImage : _pauseImage}          imagePullPolicy: IfNotPresent
           env: [{name: VERSI, value: "$version"}]
           resources: {requests: {cpu: 1m, memory: 4Mi}}
 ''';
@@ -997,6 +1004,67 @@ data: {kunci: ${_b64(_fakeOld)}}
         },
       );
 
+      actionTest(
+        'rollback template berisi & (Go menulisnya \\u0026): diterapkan; '
+        'template yang diubah orang lain tetap ditolak',
+        () async {
+          const name = 'rollback-sh';
+          await labApply(_deployment(name, shell: true));
+          await _rollout(name);
+          await labKubectl(['set', 'env', 'deployment/$name', '-n', _ns, //
+            'VERSI=dua']);
+          await _rollout(name);
+          await _settled('deployment', name);
+          final t = rig.type('apps', 'deployments');
+          final rsType = rig.type('apps', 'replicasets');
+          Future<List<Map<String, dynamic>>> replicaSets() async => [
+            await for (final p in rig.client.listPages(rsType, namespace: _ns))
+              ...p.items,
+          ];
+
+          var dep = await rig.get(t, name);
+          final command =
+              ((((dep['spec'] as Map)['template'] as Map)['spec']
+                          as Map)['containers']
+                      as List)
+                  .first['command'];
+          expect(command, ['sh', '-c', 'true && sleep 3600']);
+          var revs = revisionsOf(dep, await replicaSets());
+          final r = await rig.run(
+            rollbackSpec(dep, revs.singleWhere((r) => r.number == 1), type: t),
+            probe: _probe('deployment', name),
+          );
+          expect(r, isA<ActionDone>(), reason: _why(r));
+          await _until(
+            () async =>
+                _meta(await _kget('deployment', name))['annotations']?[
+                    kRevisionAnnotation] ==
+                '3',
+            'revisi 3',
+          );
+          await _rollout(name);
+          expect(_env(await _kget('deployment', name)), 'satu');
+          await _settled('deployment', name);
+
+          // Orang lain mengubah template sesudah dialognya dibuka.
+          dep = await rig.get(t, name);
+          revs = revisionsOf(dep, await replicaSets());
+          final to = revs.singleWhere((r) => r.number == 2);
+          await labKubectl(['set', 'env', 'deployment/$name', '-n', _ns, //
+            'VERSI=empat']);
+          await _rollout(name);
+          final r2 = await rig.run(
+            rollbackSpec(dep, to, type: t),
+            probe: _probe('deployment', name),
+          );
+          expect(r2, isA<ActionFailed>(), reason: _why(r2));
+          final f = (r2 as ActionFailed).failure;
+          expect((f.status, r2.dryRun), (422, true));
+          expect(rollbackStale(f, dep, await rig.get(t, name)), isTrue);
+          expect(_env(await _kget('deployment', name)), 'empat');
+        },
+      );
+
       actionTest('hapus Pod berprasyarat uid: pod pengganti bernama sama tidak '
           'terhapus (409); pod yang dilihat terhapus', () async {
         await labApply(_pod('hapus-pod'));
@@ -1585,6 +1653,7 @@ spec:
           ('Deployment', 'restart-web', 'patch', false),
           ('Deployment', 'scale-web', 'patch', false),
           ('Deployment', 'rollback-web', 'patch', false),
+          ('Deployment', 'rollback-sh', 'patch', false),
           ('Pod', 'hapus-pod', 'delete', false),
           ('Node', _node, 'patch', false),
           ('Pod', 'drain-bebas-', 'create', true),

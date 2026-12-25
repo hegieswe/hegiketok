@@ -227,17 +227,24 @@ class _RollbackDialogState extends State<RollbackDialog> {
   }
 
   /// Pesan untuk Deployment [seen] yang ditolak karena kini [latest].
+  /// Penyebabnya dipilih dari [latest] yang dibaca ulang, bukan dari kode
+  /// status: 409 pun tidak menyebut apa yang berubah.
   String _staleNote(Map<String, dynamic> seen, Map<String, dynamic> latest) =>
-      _uidOf(seen) != _uidOf(latest)
-      ? 'Deployment $_name sudah diganti objek baru bernama sama sejak '
-            'dilihat, jadi rollback belum dijalankan. Daftar revisi dan diff '
-            'di bawah milik objek baru itu; periksa, lalu rollback lagi.'
-      : 'Deployment $_name berubah sejak dilihat (revisi atau template '
-            'pod-nya lain), jadi rollback belum dijalankan. Daftar revisi dan '
-            'diff di bawah sudah dimuat ulang; periksa, lalu rollback lagi.';
-
-  static Object? _uidOf(Map<String, dynamic> o) =>
-      (o['metadata'] as Map?)?['uid'];
+      switch (rollbackChange(seen, latest)) {
+        RollbackChange.replaced =>
+          'Deployment $_name sudah diganti objek baru bernama sama sejak '
+              'dilihat, jadi rollback belum dijalankan. Daftar revisi dan diff '
+              'di bawah milik objek baru itu; periksa, lalu rollback lagi.',
+        RollbackChange.template =>
+          'Deployment $_name berubah sejak dilihat (revisi atau template '
+              'pod-nya lain), jadi rollback belum dijalankan. Daftar revisi '
+              'dan diff di bawah sudah dimuat ulang; periksa, lalu rollback '
+              'lagi.',
+        null =>
+          'Deployment $_name berubah di server sejak dilihat, jadi rollback '
+              'belum dijalankan. Daftar revisi dan diff di bawah sudah dimuat '
+              'ulang; periksa, lalu rollback lagi.',
+      };
 
   /// Galat 422 tanpa keterangan: Deployment yang uid, revisi, atau
   /// template-nya kini lain dari [seen] berarti berubah (dimuat ulang,

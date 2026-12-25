@@ -676,6 +676,8 @@ void main() {
         ..['status'] = {'replicas': 2};
       expect(rollbackStale(generic, seen, other), isFalse);
       expect(rollbackStale(generic, seen, _workload(revision: '4')), isTrue);
+      // Bagian spec lain berubah (mis. replika oleh HPA): bukan template.
+      expect(rollbackStale(generic, seen, _workload(replicas: 5)), isFalse);
       expect(
         rollbackStale(
           generic,
