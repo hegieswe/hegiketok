@@ -1,5 +1,6 @@
 // Pengaman keluaran terminal: urutan wajar lewat utuh, yang berbahaya tidak
 // sampai ke xterm, dan tidak ada teks yang hilang selamanya.
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -384,6 +385,29 @@ void main() {
       _feed(t, f, 'Z');
       final b = t.buffer;
       expect(b.currentLine.getCodePoint(b.cursorX - 1), 90, reason: why);
+    }
+  });
+
+  test('jalur cepat CSI sama persis dengan jalur byte demi byte', () {
+    // Satu karakter per potong tidak pernah memakai jalur cepat.
+    const atoms = [
+      '$_e[', '$_e[?', '$_e[>', '$_e]', _e, ';', ':', ' ', '!', '0', '1',
+      '5', '8', '9', '38', '48', '255', '256', '512', '513', '9999', '10000',
+      '1049', '1047', '18446744073709551624', '\x00', '\x08', '\x18', '\n',
+      '\r', '\x07', '漢', 'é', 'teks', 'b', 'm', 't', 'h', 'l', 'H', 'J', 'S',
+      'q', 'p', '~', '@', //
+    ];
+    for (var seed = 0; seed < 2000; seed++) {
+      final r = Random(seed);
+      final text = [
+        for (var i = r.nextInt(40); i > 0; i--) atoms[r.nextInt(atoms.length)],
+      ].join();
+      final slow = TerminalOutputFilter();
+      final want = text.split('').map(slow.add).join() + slow.release();
+      final fast = TerminalOutputFilter();
+      final got = fast.add(text) + fast.release();
+      expect(got, want, reason: 'benih $seed: ${jsonEncode(text)}');
+      expect(fast.holdsText, slow.holdsText);
     }
   });
 }

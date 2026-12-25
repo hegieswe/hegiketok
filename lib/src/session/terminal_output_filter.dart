@@ -60,14 +60,27 @@ class TerminalOutputFilter {
     if (_state == _State.text && !text.contains('\x1b')) return text;
     final out = StringBuffer();
     var i = 0;
+    // Awal teks yang lewat apa adanya tetapi belum disalin ke [out].
+    var from = 0;
     while (i < text.length) {
       if (_state == _State.text) {
         final esc = text.indexOf('\x1b', i);
-        if (esc < 0) {
-          out.write(text.substring(i));
-          break;
+        if (esc < 0) break;
+        final end = _csiEnd(text, esc);
+        if (end > 0) {
+          _sequence++;
+          final csi = text.substring(esc, end);
+          final safe = _smallParams(csi) ? csi : _safeCsi(csi);
+          if (!identical(safe, csi)) {
+            out
+              ..write(text.substring(from, esc))
+              ..write(safe);
+            from = end;
+          }
+          i = end;
+          continue;
         }
-        out.write(text.substring(i, esc));
+        out.write(text.substring(from, esc));
         i = esc + 1;
         _begin();
         continue;
@@ -83,8 +96,26 @@ class TerminalOutputFilter {
         _State.stringEscape => _onStringEscape(c, out),
       };
       if (taken) i++;
+      if (_state == _State.text) from = i;
     }
+    if (_state != _State.text) return out.toString();
+    if (from == 0 && out.isEmpty) return text;
+    out.write(text.substring(from));
     return out.toString();
+  }
+
+  /// Jalur cepat untuk CSI yang lengkap di dalam [text] mulai dari [esc] dan
+  /// hanya berisi parameter dan perantara biasa: akhirnya, atau -1 bila harus
+  /// lewat jalur byte demi byte. Hasilnya sama dengan jalur itu.
+  static int _csiEnd(String text, int esc) {
+    if (esc + 1 >= text.length || text.codeUnitAt(esc + 1) != 0x5b) return -1;
+    final last = min(text.length, esc + _maxCsi);
+    for (var j = esc + 2; j < last; j++) {
+      final c = text.codeUnitAt(j);
+      if (c >= 0x40 && c <= 0x7e) return j + 1;
+      if (c < 0x20 || c > 0x3f) return -1;
+    }
+    return -1;
   }
 
   /// Berhenti menunggu penutup OSC: teks yang tertahan, tanpa karakter
@@ -238,6 +269,24 @@ String _safeCsi(String csi) {
   if (same) return csi;
   return '\x1b[${prefix == null ? '' : String.fromCharCode(prefix)}'
       '${safe.join(';')}${String.fromCharCode(last)}';
+}
+
+/// [csi] pasti dibiarkan [_safeCsi]: bukan `t`, `h`, atau `l`, dan tidak ada
+/// parameter di atas 255, dihitung seperti [_parseLikeXterm].
+bool _smallParams(String csi) {
+  final last = csi.codeUnitAt(csi.length - 1);
+  if (last == 0x74 || last == 0x68 || last == 0x6c) return false;
+  var value = 0;
+  for (var i = 2; i < csi.length - 1; i++) {
+    final c = csi.codeUnitAt(i);
+    if (c == 0x3b) {
+      value = 0;
+    } else if (c >= 0x30 && c <= 0x39) {
+      value = value * 10 + c - 0x30;
+      if (value > 255) return false;
+    }
+  }
+  return true;
 }
 
 /// Parameter seperti yang dihitung `EscapeParser._consumeCsi`: hanya `;` yang

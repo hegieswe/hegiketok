@@ -47,15 +47,22 @@ class LocalLaunch {
 ///
 /// Fondasi "local-first": berjalan di mesin pengguna, tanpa server.
 class LocalTerminalSession implements TerminalSession {
-  LocalTerminalSession({this.launch});
+  LocalTerminalSession({this.launch, @visibleForTesting PtyStarter? startPty})
+    : _startPty = startPty ?? Pty.start;
 
   /// null = shell login pengguna, seperti biasa.
   final LocalLaunch? launch;
+
+  /// Pemulai PTY shell biasa (tanpa [launch]).
+  final PtyStarter _startPty;
 
   @override
   final Terminal terminal = Terminal(maxLines: 10000);
 
   Pty? _pty;
+
+  /// Keluaran shell menuju [terminal], disaring dan digambar per potong.
+  TerminalOutputQueue? _output;
 
   /// Shell lokal selalu "tersambung" (berjalan di mesin ini, tanpa jaringan).
   final ValueNotifier<bool> _connected = ValueNotifier(true);
@@ -112,7 +119,7 @@ class LocalTerminalSession implements TerminalSession {
   }
 
   void _spawn(int columns, int rows) {
-    final pty = Pty.start(
+    final pty = _startPty(
       _resolveShell(),
       columns: columns,
       rows: rows,
@@ -123,11 +130,17 @@ class LocalTerminalSession implements TerminalSession {
     );
     _pty = pty;
 
-    // shell -> terminal
-    pty.output
-        .cast<List<int>>()
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen(terminal.write);
+    // shell -> terminal, lewat saringan: program apa pun bisa mencetak urutan
+    // escape yang membekukan xterm (mis. `cat` berkas biner).
+    final output = _output = TerminalOutputQueue(terminal);
+    final drained = Completer<void>();
+    output.pipe(
+      pty.output,
+      onDone: () {
+        output.finish();
+        drained.complete();
+      },
+    );
 
     // terminal -> shell (sambil menyalurkan ke keran synchronized-input)
     terminal.onOutput = (data) {
@@ -135,14 +148,15 @@ class LocalTerminalSession implements TerminalSession {
       pty.write(const Utf8Encoder().convert(data));
     };
 
-    pty.exitCode.then((code) {
-      terminal.write('\r\n\x1b[90m[sesi berakhir — kode $code]\x1b[0m\r\n');
+    pty.exitCode.then((code) async {
+      // Sesudah sisa keluarannya, supaya pesannya di baris terakhir.
+      await drained.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+      output.add('\r\n\x1b[90m[sesi berakhir — kode $code]\x1b[0m\r\n');
     });
   }
 
   // --- Shell dari [launch] --------------------------------------------------
 
-  TerminalOutputQueue? _output;
   Future<void>? _exited;
   bool _running = false;
   bool _closed = false;
@@ -179,10 +193,7 @@ class LocalTerminalSession implements TerminalSession {
     // Isinya bisa dari mana saja (mis. `kubectl logs`), dan xterm bisa
     // membeku karena satu urutan escape.
     final output = _output = TerminalOutputQueue(terminal);
-    pty.output
-        .cast<List<int>>()
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen(output.add, onDone: output.finish);
+    output.pipe(pty.output, onDone: output.finish);
     terminal.onOutput = _launchInput;
     _exited = pty.exitCode.then((code) {
       _running = false;
@@ -217,6 +228,7 @@ class LocalTerminalSession implements TerminalSession {
       _connected.value = false;
       return;
     }
+    _output?.dispose();
     _pty?.kill();
     _pty = null;
     _connected.value = false;

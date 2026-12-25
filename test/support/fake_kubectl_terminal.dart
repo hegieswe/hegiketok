@@ -49,6 +49,7 @@ class FakePty implements Pty {
   bool get dead => _exit.isCompleted;
 
   void out(String s) => _out.add(utf8.encode(s));
+  void outBytes(List<int> bytes) => _out.add(Uint8List.fromList(bytes));
   Future<void> closeOutput() => _out.close();
 
   void exit(int code) {

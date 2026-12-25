@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../models/ssh_credentials.dart';
+import '../../session/terminal_output_queue.dart';
 import '../../session/terminal_session.dart';
 import '../../ssh/connection_progress.dart';
 import '../../ssh/port_forward.dart';
@@ -57,6 +58,10 @@ class SshTerminalSession implements TerminalSession {
 
   @override
   final Terminal terminal = Terminal(maxLines: 10000);
+
+  /// Semua yang ditulis ke [terminal], berurutan: keluaran server disaring
+  /// supaya urutan escape darinya tidak bisa membekukan xterm.
+  late final _output = TerminalOutputQueue(terminal);
 
   /// Progres koneksi (ditampilkan oleh UI sebagai handshake stepper).
   final ConnectionProgress progress = ConnectionProgress();
@@ -203,21 +208,7 @@ class SshTerminalSession implements TerminalSession {
     terminal.onResize =
         (width, height, pw, ph) => session.resizeTerminal(width, height);
 
-    // server -> terminal (stdout & stderr), sambil memindai saran port.
-    session.stdout
-        .cast<List<int>>()
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen((data) {
-      terminal.write(data);
-      _scan(data);
-    });
-    session.stderr
-        .cast<List<int>>()
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen((data) {
-      terminal.write(data);
-      _scan(data);
-    });
+    pipeOutput(session.stdout, session.stderr);
 
     // Sesi persisten: ganti shell dengan tmux bila tersedia (attach-or-create
     // ke sesi stabil). Tanpa tmux di server, perintah gagal dengan tenang dan
@@ -238,6 +229,14 @@ class SshTerminalSession implements TerminalSession {
 
     await session.done;
     return true;
+  }
+
+  /// server -> terminal (stdout & stderr), sambil memindai saran port.
+  @visibleForTesting
+  void pipeOutput(Stream<List<int>> stdout, Stream<List<int>> stderr) {
+    _output
+      ..pipe(stdout, onText: _scan, onDone: _output.finish)
+      ..pipe(stderr, onText: _scan);
   }
 
   /// Kirim perintah ke shell aktif. [run] true menambah newline (langsung
@@ -313,17 +312,18 @@ class SshTerminalSession implements TerminalSession {
   }
 
   void _status(String msg, {int ansi = 90}) {
-    terminal.write('\x1b[${ansi}m$msg\x1b[0m\r\n');
+    _output.add('\x1b[${ansi}m$msg\x1b[0m\r\n');
   }
 
   void _error(String msg) {
-    terminal.write('\r\n\x1b[31m$msg\x1b[0m\r\n');
+    _output.add('\r\n\x1b[31m$msg\x1b[0m\r\n');
   }
 
   @override
   void dispose() {
     _disposed = true; // hentikan loop reconnect
     _connected.value = false;
+    _output.dispose();
     _session?.close();
     forwards?.dispose();
     _conn?.close();
