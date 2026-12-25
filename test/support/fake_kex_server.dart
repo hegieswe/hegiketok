@@ -69,7 +69,8 @@ enum FakeKexMode {
 
 class FakeKexServer {
   FakeKexServer._(this._server, this._strictKex, this._mode, this._preBanner,
-      this._bareLf, this._extraKexNames, this._crlfCookie);
+      this._bareLf, this._extraKexNames, this._crlfCookie, this._ciphers,
+      this._macs);
 
   final ServerSocket _server;
   final bool _strictKex;
@@ -78,6 +79,8 @@ class FakeKexServer {
   final bool _bareLf;
   final List<String> _extraKexNames;
   final bool _crlfCookie;
+  final List<String> _ciphers;
+  final List<String> _macs;
   final _kexInit = Completer<ClientKexInit>();
   final _newKeys = Completer<void>();
   late final SSHKeyPair _hostKey =
@@ -85,7 +88,8 @@ class FakeKexServer {
 
   /// [bareLf]: banner server diakhiri `\n` saja. [crlfCookie]: cookie KEXINIT
   /// memuat byte `\r\n`. [extraKexNames]: nama kex tambahan (tidak dikenal
-  /// klien) untuk memperbesar KEXINIT.
+  /// klien) untuk memperbesar KEXINIT. [ciphers] dan [macs]: yang
+  /// ditawarkan server (bawaan [fakeServerCiphers], [fakeServerMacs]).
   static Future<FakeKexServer> start({
     required bool strictKex,
     FakeKexMode mode = FakeKexMode.normal,
@@ -93,10 +97,12 @@ class FakeKexServer {
     bool bareLf = false,
     bool crlfCookie = false,
     List<String> extraKexNames = const [],
+    List<String> ciphers = fakeServerCiphers,
+    List<String> macs = fakeServerMacs,
   }) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final fake = FakeKexServer._(server, strictKex, mode, preBanner, bareLf,
-        extraKexNames, crlfCookie);
+        extraKexNames, crlfCookie, ciphers, macs);
     server.listen(fake._serve);
     return fake;
   }
@@ -250,10 +256,10 @@ class FakeKexServer {
       ..._extraKexNames,
     ]);
     nameList(['ssh-ed25519']);
-    nameList(fakeServerCiphers);
-    nameList(fakeServerCiphers);
-    nameList(fakeServerMacs);
-    nameList(fakeServerMacs);
+    nameList(_ciphers);
+    nameList(_ciphers);
+    nameList(_macs);
+    nameList(_macs);
     nameList(['none']);
     nameList(['none']);
     nameList([]);

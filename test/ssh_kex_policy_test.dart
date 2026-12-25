@@ -12,6 +12,7 @@ import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/ssh/kex_policy.dart';
 import 'package:nexus_term/src/ssh/known_hosts.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
+import 'package:nexus_term/src/ssh/ssh_errors.dart';
 
 import 'support/fake_kex_server.dart';
 
@@ -126,6 +127,53 @@ void main() {
       ).timeout(const Duration(seconds: 8)),
       throwsA(isNot(isA<TimeoutException>())),
     );
+  });
+
+  group('tanpa algoritma bersama yang aman', () {
+    // Server tanpa strict kex yang hanya menawarkan chacha20, atau CTR dengan
+    // MAC *-etm saja: tidak ada yang bisa disepakati. Pesannya menyebut itu,
+    // bukan "diblokir sementara", dan chacha20/etm tetap tidak ditawarkan.
+    Future<SshFailure> failureFrom(FakeKexServer fake) async {
+      Object? error;
+      try {
+        await connectSsh(
+          SshCredentials(
+              host: '127.0.0.1', port: fake.port, username: 'u', password: 'p'),
+          knownHosts: store,
+          verifyHostKey: (_) async => false,
+        ).timeout(const Duration(seconds: 8));
+      } catch (e) {
+        error = e;
+      }
+      expect(error, isNotNull);
+      final k = await fake.clientKexInit.timeout(const Duration(seconds: 5));
+      expect(k.cipherC2S, isNot(contains(_chacha)));
+      expect(k.macC2S.where((m) => m.contains('-etm@')), isEmpty);
+      return describeSshError(error!);
+    }
+
+    for (final (name, ciphers, macs) in [
+      ('hanya chacha20', [_chacha], fakeServerMacs),
+      (
+        'CTR dengan MAC etm saja',
+        ['aes256-ctr', 'aes128-ctr'],
+        ['hmac-sha2-256-etm@openssh.com', 'hmac-sha2-512-etm@openssh.com'],
+      ),
+    ]) {
+      test('$name: pesan algoritma, bukan "diblokir sementara"', () async {
+        final fake = await FakeKexServer.start(
+            strictKex: false, ciphers: ciphers, macs: macs);
+        addTearDown(fake.close);
+        final f = await failureFrom(fake);
+        expect(f.kind, SshFailureKind.other);
+        expect(f.message, contains('algoritma'));
+        expect(f.full, contains('strict key exchange'));
+        expect(f.full, contains('OpenSSH 9.6'));
+        expect(f.full, contains('aes'));
+        expect(f.full, isNot(contains('setengah menit')));
+        expect(f.full, isNot(contains('memblokir')));
+      });
+    }
   });
 
   group('pertukaran kunci lengkap lewat soket putar-ulang', () {

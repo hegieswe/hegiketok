@@ -1,5 +1,7 @@
 // Satu tempat untuk menerjemahkan galat koneksi SSH menjadi pesan yang bisa
 // ditindaklanjuti pengguna. Murni (tanpa jaringan) agar bisa diuji unit.
+import 'package:dartssh2/dartssh2.dart' show SSHAuthAbortError;
+
 import '../models/ssh_credentials.dart';
 
 /// Host key server ditolak (oleh pengguna, atau karena tak ada yang bisa
@@ -73,6 +75,34 @@ class SshFailure {
   String toString() => full;
 }
 
+/// Negosiasi algoritma gagal (`No matching … algorithm` dari dartssh2).
+/// Mencoba lagi tidak membantu; yang bisa dilakukan hanya di server. Tidak
+/// pernah menawarkan chacha20 atau MAC *-etm tanpa strict kex sebagai jalan
+/// keluar (mitigasi Terrapin).
+SshFailure _noCommonAlgorithm(String why) {
+  if (why.contains('cipher') || why.contains('MAC')) {
+    return const SshFailure(
+      SshFailureKind.other,
+      'Server dan HegiKetok tidak punya algoritma enkripsi yang sama-sama '
+      'dianggap aman.',
+      hint: 'Biasanya karena server tidak mendukung strict key exchange '
+          '(mitigasi Terrapin), jadi HegiKetok tidak menawarkan '
+          'chacha20-poly1305 dan MAC *-etm. Mencoba lagi tidak membantu. '
+          'Perbarui server ke OpenSSH 9.6 atau yang lebih baru, atau '
+          'aktifkan aes128-gcm@openssh.com/aes256-gcm@openssh.com di server.',
+    );
+  }
+  return const SshFailure(
+    SshFailureKind.other,
+    'Server dan HegiKetok tidak punya algoritma pertukaran kunci atau host '
+    'key yang sama.',
+    hint: 'Server ini hanya menawarkan algoritma lama yang tidak didukung. '
+        'Mencoba lagi tidak membantu. Perbarui OpenSSH di server, atau '
+        'aktifkan curve25519-sha256 dan host key ed25519, ECDSA, atau '
+        'rsa-sha2 di server.',
+  );
+}
+
 /// Terjemahkan [error] menjadi [SshFailure]. [credentials] (bila ada) dipakai
 /// untuk menyebut username/alamat yang BENAR-BENAR dipakai — supaya salah
 /// ketik langsung terlihat.
@@ -105,6 +135,12 @@ SshFailure describeSshError(Object error, {SshCredentials? credentials}) {
                 'mengenalinya.',
           );
   }
+  // dartssh2 membungkus galat negosiasi dalam SSHAuthAbortError ("Connection
+  // closed before authentication"); sebab aslinya hanya ada di `reason`,
+  // yang tidak ikut toString(). Harus dicek sebelum cabang AuthAbort.
+  final why = error is SSHAuthAbortError ? '${error.reason}' : '$error';
+  if (why.contains('No matching')) return _noCommonAlgorithm(why);
+
   final raw = error.toString();
   final t = raw.toLowerCase();
   final user = credentials?.username;

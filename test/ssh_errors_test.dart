@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/ssh/ssh_errors.dart';
@@ -48,6 +49,40 @@ void main() {
       expect(f.hint, contains('Tunggu'));
       // Mengedit host tidak akan membantu.
       expect(f.fixableByEditingHost, isFalse);
+    });
+
+    test('negosiasi algoritma gagal: sebab dari reason, bukan "blokir '
+        'sementara"; kex/host key tidak menyalahkan strict kex', () {
+      SSHAuthAbortError abort(String what) => SSHAuthAbortError(
+            'Connection closed before authentication',
+            SSHInternalError(StateError('No matching $what algorithm')),
+          );
+      // AuthAbort tanpa sebab negosiasi tetap "blokir sementara".
+      expect(
+        describeSshError(SSHAuthAbortError('Connection closed before '
+                'authentication'))
+            .kind,
+        SshFailureKind.serverClosed,
+      );
+      for (final what in [
+        'client cipher',
+        'server cipher',
+        'client MAC',
+        'server MAC',
+      ]) {
+        final f = describeSshError(abort(what), credentials: _pw);
+        expect(f.kind, SshFailureKind.other, reason: what);
+        expect(f.full, contains('strict key exchange'), reason: what);
+        expect(f.full, contains('OpenSSH 9.6'), reason: what);
+        expect(f.full, isNot(contains('Tunggu')), reason: what);
+        expect(f.fixableByEditingHost, isFalse);
+      }
+      for (final what in ['key exchange', 'host key']) {
+        final f = describeSshError(abort(what));
+        expect(f.kind, SshFailureKind.other, reason: what);
+        expect(f.message, contains('pertukaran kunci atau host key'));
+        expect(f.full, isNot(contains('strict')), reason: what);
+      }
     });
 
     test('koneksi ditolak menyebut alamat & port', () {
