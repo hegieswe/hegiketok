@@ -7,11 +7,16 @@ import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/ssh/tmux_control.dart';
 import 'package:nexus_term/src/ssh/tmux_control_client.dart';
 
+import 'support/terminal_output_cases.dart';
+
 const _creds = SshCredentials(host: 'example.test', username: 'u');
 
 class _FakeTmux {
-  _FakeTmux() {
-    client = TmuxControlClient.forTest(_creds, sent.add);
+  _FakeTmux({int? backlogCap, int? backlogResume}) {
+    client = backlogCap == null
+        ? TmuxControlClient.forTest(_creds, sent.add)
+        : TmuxControlClient.forTest(_creds, sent.add,
+            backlogCap: backlogCap, backlogResume: backlogResume!);
   }
 
   final List<String> sent = [];
@@ -43,8 +48,14 @@ class _FakeTmux {
   String screen(int paneId) =>
       client.panes[paneId]!.terminal.buffer.getText();
 
-  /// Keluaran panel disaring lalu digambar bergiliran, tidak seketika.
-  Future<void> drawn() => Future<void>.delayed(const Duration(milliseconds: 20));
+  /// Keluaran panel disaring lalu digambar bergiliran, tidak seketika:
+  /// tunggu sampai semua terminal panel diam (bukan jeda tetap, yang bisa
+  /// terlalu pendek di bawah beban).
+  Future<void> drawn() async {
+    for (final p in client.panes.values) {
+      await settleTerminal(p.terminal);
+    }
+  }
 }
 
 void main() {
@@ -141,6 +152,27 @@ void main() {
       t.feed('%output %3 !\n');
       await t.drawn();
       expect(t.screen(3), contains('BARU!'));
+      t.client.dispose();
+    });
+
+    test('banjir keluaran: aliran control mode dijeda di atas batas, '
+        'dilanjutkan sesudah tergambar', () async {
+      final t = _FakeTmux(backlogCap: 4000, backlogResume: 1000)
+        ..bootOnePane();
+      t.reply(const []);
+      t.reply(['0,0']);
+      expect(t.client.outputPaused, isFalse);
+      for (var i = 0; i < 100; i++) {
+        t.feed('%output %3 ${'x' * 70}\\015\\012\n');
+      }
+      expect(t.client.outputPaused, isTrue);
+      final sw = Stopwatch()..start();
+      while (t.client.outputPaused) {
+        if (sw.elapsed > const Duration(seconds: 10)) fail('tidak dilanjutkan');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await t.drawn();
+      expect(t.screen(3), contains('x' * 70));
       t.client.dispose();
     });
 

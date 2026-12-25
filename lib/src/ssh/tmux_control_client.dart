@@ -93,7 +93,9 @@ class TmuxControlClient extends ChangeNotifier {
     TmuxConnect? connect,
   })  : sessionName = sessionName ?? 'hegi',
         _connect = connect ?? _defaultConnect,
-        _testSink = null;
+        _testSink = null,
+        _backlogCap = _maxPaneBacklog,
+        _backlogResume = _resumePaneBacklog;
 
   /// Klien tanpa SSH untuk pengujian: perintah yang dikirim ditulis ke [sink],
   /// dan keluaran tmux disuapkan lewat [debugFeed].
@@ -103,10 +105,43 @@ class TmuxControlClient extends ChangeNotifier {
     void Function(String data) sink, {
     this.label,
     String? sessionName,
+    this._backlogCap = _maxPaneBacklog,
+    this._backlogResume = _resumePaneBacklog,
   })  : sessionName = sessionName ?? 'hegi',
         _connect = _defaultConnect,
         _testSink = sink {
     _setConnected(true);
+  }
+
+  /// Batas pengaman memori: aliran control mode (satu untuk semua panel)
+  /// dijeda bila keluaran panel yang belum digambar melebihi [_backlogCap]
+  /// karakter, dan dilanjutkan di bawah [_backlogResume]. Pemakaian biasa
+  /// tidak pernah mencapainya; hanya banjir keluaran (mis. `cat` ratusan MB),
+  /// dan saat itu menahan semua panel memang yang benar. Ketikan tetap
+  /// terkirim. Aliran per panel lewat `pause-after` tmux ≥ 3.2 belum ada.
+  static const _maxPaneBacklog = 16 * 1024 * 1024;
+  static const _resumePaneBacklog = 4 * 1024 * 1024;
+  final int _backlogCap;
+  final int _backlogResume;
+  StreamSubscription<String>? _stdout;
+  Timer? _drainWatch;
+
+  /// Aliran control mode sedang dijeda karena batas [_backlogCap].
+  @visibleForTesting
+  bool get outputPaused => _drainWatch != null;
+
+  int get _paneBacklog =>
+      panes.values.fold(0, (n, p) => n + p._output.backlog);
+
+  void _limitBacklog() {
+    if (_drainWatch != null || _paneBacklog <= _backlogCap) return;
+    _stdout?.pause();
+    _drainWatch = Timer.periodic(const Duration(milliseconds: 50), (t) {
+      if (!_disposed && _paneBacklog >= _backlogResume) return;
+      t.cancel();
+      _drainWatch = null;
+      if (!_disposed) _stdout?.resume();
+    });
   }
 
   final void Function(String data)? _testSink;
@@ -193,7 +228,7 @@ class TmuxControlClient extends ChangeNotifier {
       // Dibaca sebagai byte (latin1 = satu unit kode per byte): data panel
       // bisa terpotong di tengah karakter UTF-8, jadi decoding dilakukan
       // per panel (lihat [Utf8Carry]), bukan pada aliran gabungan.
-      shell.stdout
+      _stdout = shell.stdout
           .cast<List<int>>()
           .transform(const Latin1Decoder(allowInvalid: true))
           .listen(_onData, onDone: _onClosed);
@@ -293,6 +328,7 @@ class TmuxControlClient extends ChangeNotifier {
       pane._held.write(text);
     } else {
       pane._output.add(text);
+      _limitBacklog();
     }
   }
 
@@ -524,6 +560,8 @@ class TmuxControlClient extends ChangeNotifier {
     _disposed = true;
     _bootstrapTimer?.cancel();
     _resizeDebounce?.cancel();
+    _drainWatch?.cancel();
+    _drainWatch = null;
     try {
       // Detach control client dengan sopan (program tetap hidup di server).
       _shell?.close();
