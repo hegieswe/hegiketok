@@ -91,6 +91,22 @@ class WorkspaceScreen extends ConsumerStatefulWidget {
   ConsumerState<WorkspaceScreen> createState() => _WorkspaceScreenState();
 }
 
+
+/// Penutupan sebelum app keluar: [kube] (tab cluster, kubectl, dan berkas
+/// sementaranya) dan [local] (shell terminal lokal) bersamaan, jadi paling
+/// lama satu tenggang SIGHUP-SIGKILL, berapa pun jumlah tabnya. Tidak pernah
+/// melempar: galat di sini tidak boleh membuat app tidak bisa ditutup.
+@visibleForTesting
+Future<void> closeForQuit(
+  Future<void> Function() kube,
+  Future<void> Function() local,
+) async {
+  try {
+    await Future.wait([kube(), local()]);
+  } catch (e) {
+    debugPrint('Penutupan sebelum keluar gagal (${e.runtimeType})');
+  }
+}
 class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   late final AppLifecycleListener _lifecycle;
@@ -206,17 +222,7 @@ class _WorkspaceScreenState extends ConsumerState<WorkspaceScreen> {
         // Aksi pengubah atau drain yang sedang berjalan terputus tanpa hasil
         // yang pasti: tanya dulu. Port-forward dan shell tidak (spec 11).
         if (!await _confirmExitActions()) return AppExitResponse.cancel;
-        try {
-          // Shell terminal lokal juga, bersamaan: paling lama satu tenggang
-          // SIGHUP-SIGKILL, berapa pun jumlah tabnya.
-          await Future.wait([
-            widget.closeForExit(),
-            LocalTerminalSession.closeAll(),
-          ]);
-        } catch (e) {
-          // Galat di sini tidak boleh membuat app tidak bisa ditutup.
-          debugPrint('Penutupan sebelum keluar gagal (${e.runtimeType})');
-        }
+        await closeForQuit(widget.closeForExit, LocalTerminalSession.closeAll);
         return AppExitResponse.exit;
       },
     );
