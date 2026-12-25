@@ -16,10 +16,46 @@ const _holdLimit = Duration(seconds: 2);
 const _holdTotal = Duration(seconds: 6);
 
 /// Sumber dijeda selama yang belum digambar melebihi [_highWater], dan
-/// dilanjutkan di bawah [_lowWater]: `cat` berkas besar tidak menumpuk di
-/// memori, dan datanya tertahan di soket atau PTY seperti biasa.
+/// dilanjutkan di bawah [_lowWater], supaya `cat` berkas besar tidak menumpuk
+/// di memori. Kanal SSH berhenti mengirim selama dijeda; PTY hanya bila
+/// sumbernya memberi `ackRead` (lihat [TerminalOutputQueue.pipe]).
 const _highWater = 512 * 1024;
 const _lowWater = 128 * 1024;
+
+/// Pesan app ([TerminalOutputQueue.addAfterSources]) ditulis paling lambat
+/// sesudah keluaran diam selama ini, walaupun sumbernya belum selesai.
+const _afterSourcesLimit = Duration(seconds: 1);
+
+/// Satu aliran keluaran yang digambar lewat antrean.
+class _Source {
+  _Source(this.ack);
+
+  late final StreamSubscription<List<int>> subscription;
+  late final ByteConversionSink decoder;
+
+  /// Izin membaca potongan berikutnya, atau null (aliran biasa).
+  final void Function()? ack;
+
+  /// Potongan yang sudah diterima tetapi izinnya ditahan selama dijeda.
+  int owed = 0;
+
+  void payOwed() {
+    for (; owed > 0; owed--) {
+      ack!();
+    }
+  }
+}
+
+class _TextSink implements Sink<String> {
+  _TextSink(this.onText);
+  final void Function(String text) onText;
+
+  @override
+  void add(String text) => onText(text);
+
+  @override
+  void close() {}
+}
 
 /// Keluaran yang tidak dipercaya menuju [terminal]: disaring
 /// [TerminalOutputFilter], lalu digambar sepotong-sepotong supaya satu baris
@@ -30,7 +66,8 @@ class TerminalOutputQueue {
   final Terminal terminal;
 
   final _filter = TerminalOutputFilter();
-  final _pending = ListQueue<String>();
+  /// Teks yang aman ([String]) dan langkah [then] (`void Function()`).
+  final _pending = ListQueue<Object>();
   int _drawn = 0;
   Timer? _drawTimer;
   bool _drawing = false;
@@ -44,33 +81,87 @@ class TerminalOutputQueue {
   int get backlog => _backlog;
   int _backlog = 0;
 
-  final _sources = <StreamSubscription<String>>[];
+  final _sources = <_Source>[];
   bool _paused = false;
+
+  final _afterSources = <String>[];
+  Timer? _afterSourcesTimer;
 
   /// Keluaran mentah [bytes] (UTF-8) digambar lewat antrean ini. [bytes]
   /// dijeda selama terlalu banyak yang belum digambar. [onText] melihat
   /// setiap teks yang datang; [onDone] dipanggil saat [bytes] habis.
+  ///
+  /// [ackRead]: sumbernya baru membaca potongan berikutnya sesudah dipanggil
+  /// sekali untuk tiap potongan (`Pty.start(ackRead: true)`). Dipanggil
+  /// sesudah potongannya masuk antrean, dan ditahan selama dijeda, supaya
+  /// PTY benar-benar berhenti dibaca.
   void pipe(
     Stream<List<int>> bytes, {
     void Function(String text)? onText,
     void Function()? onDone,
+    void Function()? ackRead,
   }) {
-    late final StreamSubscription<String> source;
-    source = bytes
-        .cast<List<int>>()
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen(
-          (text) {
-            add(text);
-            onText?.call(text);
-          },
-          onDone: () {
-            _sources.remove(source);
-            onDone?.call();
-          },
-        );
+    final source = _Source(ackRead);
+    source.decoder = const Utf8Decoder(
+      allowMalformed: true,
+    ).startChunkedConversion(
+      _TextSink((text) {
+        if (_disposed) return;
+        add(text);
+        onText?.call(text);
+      }),
+    );
+    source.subscription = bytes.listen(
+      (chunk) {
+        source.decoder.add(chunk);
+        if (ackRead == null) return;
+        // Sesudah dispose sisanya tetap dibaca dan dibuang, supaya pembaca
+        // PTY tidak tertahan selamanya.
+        if (_paused && !_disposed) {
+          source.owed++;
+        } else {
+          ackRead();
+        }
+      },
+      onDone: () {
+        if (!_disposed) source.decoder.close();
+        // Pembaca PTY mungkin masih menunggu izin; sisanya tidak terkirim
+        // lagi.
+        if (source.ack != null) source.payOwed();
+        _sources.remove(source);
+        if (_sources.isEmpty) _flushAfterSources();
+        onDone?.call();
+      },
+    );
     _sources.add(source);
-    if (_paused) source.pause();
+    if (_paused) source.subscription.pause();
+  }
+
+  /// Pesan app sesudah semua yang sudah dikirim sumber yang sedang berjalan:
+  /// saat sumbernya selesai, atau paling lambat sesudah keluaran diam
+  /// [_afterSourcesLimit].
+  void addAfterSources(String text) {
+    if (_disposed) return;
+    if (_sources.isEmpty) return add(text);
+    _afterSources.add(text);
+    _afterSourcesTimer ??= Timer(_afterSourcesLimit, _afterSourcesTimeout);
+  }
+
+  void _afterSourcesTimeout() {
+    _afterSourcesTimer = null;
+    if (_paused || _backlog > 0) {
+      _afterSourcesTimer = Timer(_afterSourcesLimit, _afterSourcesTimeout);
+    } else {
+      _flushAfterSources();
+    }
+  }
+
+  void _flushAfterSources() {
+    _afterSourcesTimer?.cancel();
+    _afterSourcesTimer = null;
+    final texts = [..._afterSources];
+    _afterSources.clear();
+    texts.forEach(add);
   }
 
   void add(String text) {
@@ -101,8 +192,29 @@ class TerminalOutputQueue {
     _drawTimer?.cancel();
     _pending.clear();
     _backlog = 0;
-    _resume();
-    _sources.clear();
+    _afterSourcesTimer?.cancel();
+    _afterSources.clear();
+    _paused = false;
+    for (final source in [..._sources]) {
+      if (source.ack == null) {
+        // Aliran biasa (kanal SSH): tidak perlu dibaca lagi.
+        _sources.remove(source);
+        unawaited(source.subscription.cancel());
+      } else {
+        // PTY: dibaca sampai habis dan dibuang, lihat [pipe].
+        source.subscription.resume();
+        source.payOwed();
+      }
+    }
+  }
+
+  /// Jalankan [action] sesudah semua yang sudah diantrekan tergambar:
+  /// seketika bila tidak ada yang menunggu. Untuk perubahan terminal yang
+  /// harus berurutan dengan keluarannya, mis. ukuran panel tmux.
+  void then(void Function() action) {
+    if (_disposed) return;
+    if (_pending.isEmpty) return action();
+    _pending.add(action);
   }
 
   void _release() => _queue(_filter.release());
@@ -114,7 +226,7 @@ class TerminalOutputQueue {
     if (_backlog > _highWater && !_paused) {
       _paused = true;
       for (final s in [..._sources]) {
-        s.pause();
+        s.subscription.pause();
       }
     }
     if (_drawTimer == null && !_drawing) _draw();
@@ -124,7 +236,8 @@ class TerminalOutputQueue {
     if (!_paused) return;
     _paused = false;
     for (final s in [..._sources]) {
-      s.resume();
+      s.subscription.resume();
+      if (s.ack != null) s.payOwed();
     }
   }
 
@@ -132,7 +245,14 @@ class TerminalOutputQueue {
     final watch = Stopwatch()..start();
     _drawing = true;
     while (_pending.isNotEmpty && watch.elapsed < _drawSlice) {
-      final text = _pending.first;
+      final next = _pending.first;
+      if (next is! String) {
+        _pending.removeFirst();
+        (next as void Function())();
+        if (_disposed) return;
+        continue;
+      }
+      final text = next;
       final end = terminalPieceEnd(text, _drawn);
       final piece = text.substring(_drawn, end);
       _backlog -= piece.length;

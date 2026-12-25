@@ -32,6 +32,7 @@ void main() {
             environment,
             rows = 25,
             columns = 80,
+            ackRead = false,
           }) => pty = _Pty(exe, arguments, environment!, workingDirectory),
     )..start();
     session.terminal.resize(80, 24);

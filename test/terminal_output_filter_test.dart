@@ -388,6 +388,25 @@ void main() {
     }
   });
 
+  test('batas panjang CSI: 255 dan 256 lewat, 257 dibuang', () {
+    for (final (length, kept) in [(255, true), (256, true), (257, false)]) {
+      // ESC [ ... m, parameternya nol semua supaya isinya tidak diubah.
+      final csi = '$_e[${'0;' * ((length - 3) ~/ 2)}${'0' * ((length - 3) % 2)}m';
+      expect(csi.length, length);
+      final text = 'a${csi}z';
+      final want = kept ? text : 'az';
+      expect(_filter(text), want, reason: 'utuh, $length');
+      for (var i = 0; i <= text.length; i++) {
+        final f = TerminalOutputFilter();
+        expect(
+          f.add(text.substring(0, i)) + f.add(text.substring(i)),
+          want,
+          reason: '$length, dibelah di $i',
+        );
+      }
+    }
+  });
+
   test('jalur cepat CSI sama persis dengan jalur byte demi byte', () {
     // Satu karakter per potong tidak pernah memakai jalur cepat.
     const atoms = [

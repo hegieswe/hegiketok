@@ -42,6 +42,9 @@ class _FakeTmux {
 
   String screen(int paneId) =>
       client.panes[paneId]!.terminal.buffer.getText();
+
+  /// Keluaran panel disaring lalu digambar bergiliran, tidak seketika.
+  Future<void> drawn() => Future<void>.delayed(const Duration(milliseconds: 20));
 }
 
 void main() {
@@ -114,7 +117,8 @@ void main() {
       t.client.dispose();
     });
 
-    test('isi awal ditulis; output lama dibuang, output baru tidak hilang', () {
+    test('isi awal ditulis; output lama dibuang, output baru tidak hilang',
+        () async {
       final t = _FakeTmux()..bootOnePane();
 
       // Tiba sebelum balasan capture → sudah tercakup capture → dibuang.
@@ -125,6 +129,7 @@ void main() {
       expect(t.screen(3), isNot(contains('file-a')));
 
       t.reply(['13,2']); // kursor di kolom 13, baris 2 (0-based)
+      await t.drawn();
 
       final text = t.screen(3);
       expect(text, contains('user@host:~\$ ls'));
@@ -134,6 +139,7 @@ void main() {
 
       // Setelah selesai, output langsung mengalir.
       t.feed('%output %3 !\n');
+      await t.drawn();
       expect(t.screen(3), contains('BARU!'));
       t.client.dispose();
     });
@@ -148,18 +154,21 @@ void main() {
       t.client.dispose();
     });
 
-    test('capture gagal (%error) tetap melepas output yang ditahan', () {
+    test('capture gagal (%error) tetap melepas output yang ditahan', () async {
       final t = _FakeTmux()..bootOnePane();
       t.reply(["can't find pane"], error: true);
       t.feed('%output %3 hidup\n');
       t.reply(['0,0'], error: true);
+      await t.drawn();
       expect(t.screen(3), contains('hidup'));
       t.feed('%output %3 -terus\n');
+      await t.drawn();
       expect(t.screen(3), contains('hidup-terus'));
       t.client.dispose();
     });
 
-    test('karakter multi-byte yang terpotong antar-%output tetap utuh', () {
+    test('karakter multi-byte yang terpotong antar-%output tetap utuh',
+        () async {
       final t = _FakeTmux()..bootOnePane();
       t.reply(const []);
       t.reply(['0,0']);
@@ -170,6 +179,7 @@ void main() {
       t.feed('%output %3 \\251 \\360\\237\n');
       t.feed('%output %3 \\232\n');
       t.feed('%output %3 \\200!\n');
+      await t.drawn();
       expect(t.screen(3), contains('café 🚀!'));
       t.client.dispose();
     });

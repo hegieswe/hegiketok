@@ -64,6 +64,10 @@ class LocalTerminalSession implements TerminalSession {
   /// Keluaran shell menuju [terminal], disaring dan digambar per potong.
   TerminalOutputQueue? _output;
 
+  /// Karakter keluaran yang sudah diterima tetapi belum digambar.
+  @visibleForTesting
+  int get outputBacklog => _output?.backlog ?? 0;
+
   /// Shell lokal selalu "tersambung" (berjalan di mesin ini, tanpa jaringan).
   final ValueNotifier<bool> _connected = ValueNotifier(true);
 
@@ -127,20 +131,14 @@ class LocalTerminalSession implements TerminalSession {
         ...Platform.environment,
         'TERM': 'xterm-256color',
       },
+      ackRead: true,
     );
     _pty = pty;
 
     // shell -> terminal, lewat saringan: program apa pun bisa mencetak urutan
     // escape yang membekukan xterm (mis. `cat` berkas biner).
     final output = _output = TerminalOutputQueue(terminal);
-    final drained = Completer<void>();
-    output.pipe(
-      pty.output,
-      onDone: () {
-        output.finish();
-        drained.complete();
-      },
-    );
+    output.pipe(pty.output, onDone: output.finish, ackRead: pty.ackRead);
 
     // terminal -> shell (sambil menyalurkan ke keran synchronized-input)
     terminal.onOutput = (data) {
@@ -148,10 +146,11 @@ class LocalTerminalSession implements TerminalSession {
       pty.write(const Utf8Encoder().convert(data));
     };
 
-    pty.exitCode.then((code) async {
+    pty.exitCode.then((code) {
       // Sesudah sisa keluarannya, supaya pesannya di baris terakhir.
-      await drained.future.timeout(const Duration(seconds: 1), onTimeout: () {});
-      output.add('\r\n\x1b[90m[sesi berakhir — kode $code]\x1b[0m\r\n');
+      output.addAfterSources(
+        '\r\n\x1b[90m[sesi berakhir — kode $code]\x1b[0m\r\n',
+      );
     });
   }
 
@@ -181,6 +180,7 @@ class LocalTerminalSession implements TerminalSession {
         environment: launch.environment,
         rows: rows,
         columns: columns,
+        ackRead: true,
       );
     } catch (e) {
       _exited = Future.value();
@@ -193,7 +193,7 @@ class LocalTerminalSession implements TerminalSession {
     // Isinya bisa dari mana saja (mis. `kubectl logs`), dan xterm bisa
     // membeku karena satu urutan escape.
     final output = _output = TerminalOutputQueue(terminal);
-    output.pipe(pty.output, onDone: output.finish);
+    output.pipe(pty.output, onDone: output.finish, ackRead: pty.ackRead);
     terminal.onOutput = _launchInput;
     _exited = pty.exitCode.then((code) {
       _running = false;

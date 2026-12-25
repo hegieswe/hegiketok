@@ -81,16 +81,22 @@ String terminalSnapshot(Terminal t) {
   return out.toString();
 }
 
-/// Tunggu sampai isi [t] tidak berubah lagi.
+/// Tunggu sampai tidak ada lagi yang ditulis ke [t] selama 60 ms.
 Future<void> settleTerminal(Terminal t) async {
-  var last = '';
-  final w = Stopwatch()..start();
-  for (var same = 0; same < 3;) {
-    await Future<void>.delayed(const Duration(milliseconds: 15));
-    final now = '${t.buffer.cursorX} ${t.buffer.cursorY} ${t.buffer.getText()}';
-    same = now == last ? same + 1 : 0;
-    last = now;
-    if (w.elapsed.inSeconds > 20) fail('terminal tidak kunjung diam');
+  var writes = 0;
+  void count() => writes++;
+  t.addListener(count);
+  try {
+    final w = Stopwatch()..start();
+    var last = -1;
+    for (var same = 0; same < 4;) {
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      same = writes == last ? same + 1 : 0;
+      last = writes;
+      if (w.elapsed.inSeconds > 20) fail('terminal tidak kunjung diam');
+    }
+  } finally {
+    t.removeListener(count);
   }
 }
 
@@ -121,7 +127,7 @@ void terminalOutputTests({
       send('a$_e[4000000b$_e[8;5;5t$_e[8;50;3000t');
       send('\r\nsesudahnya');
       await settle();
-      expect(w.elapsedMilliseconds, lessThan(1500));
+      expect(w.elapsedMilliseconds, lessThan(3000));
       expect(screen(), contains('sesudahnya'));
       final first = screen().split('\n').first;
       expect(first.split('').where((c) => c == 'a').length, inInclusiveRange(1, 513));

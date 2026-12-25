@@ -101,6 +101,7 @@ class ClusterTab implements WorkspaceTab {
           environment,
           rows = 25,
           columns = 80,
+          ackRead = false,
         }) => _host().startPty(
           exe,
           arguments: arguments,
@@ -108,6 +109,7 @@ class ClusterTab implements WorkspaceTab {
           environment: environment,
           rows: rows,
           columns: columns,
+          ackRead: ackRead,
         ),
     startProcess:
         (exe, args, {environment, includeParentEnvironment = true}) =>

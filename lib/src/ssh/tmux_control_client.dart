@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
 import '../models/ssh_credentials.dart';
+import '../session/terminal_output_queue.dart';
 import 'connection_progress.dart';
 import 'ssh_connector.dart';
 import 'ssh_errors.dart';
@@ -32,6 +33,10 @@ class TmuxPaneState {
   TmuxPaneState(this.id) : terminal = Terminal(maxLines: 10000);
   final int id;
   final Terminal terminal;
+
+  /// Semua yang ditulis ke [terminal], berurutan: keluaran server disaring
+  /// supaya urutan escape darinya tidak bisa membekukan xterm.
+  late final _output = TerminalOutputQueue(terminal);
 
   /// Tahap pengambilan isi awal panel saat attach.
   _CaptureStage _stage = _CaptureStage.done;
@@ -277,7 +282,7 @@ class TmuxControlClient extends ChangeNotifier {
     if (pane._stage == _CaptureStage.waitingCursor) {
       pane._held.write(text);
     } else {
-      pane.terminal.write(text);
+      pane._output.add(text);
     }
   }
 
@@ -319,10 +324,10 @@ class TmuxControlClient extends ChangeNotifier {
     final captured = pane._captured;
     pane._captured = null;
     if (captured != null && captured.any((l) => l.trim().isNotEmpty)) {
-      pane.terminal.write(buildTmuxCaptureWrite(captured, cursor: cursor));
+      pane._output.add(buildTmuxCaptureWrite(captured, cursor: cursor));
     }
     if (pane._held.isNotEmpty) {
-      pane.terminal.write(pane._held.toString());
+      pane._output.add(pane._held.toString());
       pane._held.clear();
     }
     pane._stage = _CaptureStage.done;
@@ -376,7 +381,8 @@ class TmuxControlClient extends ChangeNotifier {
       if (node.width > 0 &&
           node.height > 0 &&
           (t.viewWidth != node.width || t.viewHeight != node.height)) {
-        t.resize(node.width, node.height);
+        // Sesudah keluaran yang datang sebelum layout ini.
+        pane._output.then(() => t.resize(node.width, node.height));
       }
       return;
     }
@@ -411,7 +417,11 @@ class TmuxControlClient extends ChangeNotifier {
     }
     // Belum ada layout sama sekali → jangan buang apa pun.
     if (alive.isEmpty) return;
-    panes.removeWhere((id, _) => !alive.contains(id));
+    panes.removeWhere((id, pane) {
+      if (alive.contains(id)) return false;
+      pane._output.dispose();
+      return true;
+    });
   }
 
   // ───────────────────── Ukuran klien ──────────────────────
@@ -504,6 +514,9 @@ class TmuxControlClient extends ChangeNotifier {
       _shell?.close();
     } catch (_) {}
     _conn?.close();
+    for (final pane in panes.values) {
+      pane._output.dispose();
+    }
     progress.dispose();
     online.dispose();
     super.dispose();

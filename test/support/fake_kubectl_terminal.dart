@@ -173,6 +173,7 @@ class KubectlLab {
           environment,
           rows = 25,
           columns = 80,
+          ackRead = false,
         }) {
           beforePty?.call();
           final p = FakePty(exe, arguments, environment!, workingDirectory);

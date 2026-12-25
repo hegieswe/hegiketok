@@ -297,7 +297,8 @@ class SshTerminalSession implements TerminalSession {
     dismissSuggestion(s);
     try {
       final fwd = await forwards!.start(s.port);
-      _status('Port-forward aktif: ${fwd.label}', ansi: 32);
+      // Sesi masih berjalan: langsung, tidak menunggu keluarannya selesai.
+      _output.add('\x1b[32mPort-forward aktif: ${fwd.label}\x1b[0m\r\n');
       return null;
     } catch (e) {
       return 'Gagal forward port ${s.port}: $e';
@@ -311,12 +312,13 @@ class SshTerminalSession implements TerminalSession {
         suggestions.value.where((e) => e.port != s.port).toList();
   }
 
+  /// Pesan status sesudah sisa keluaran sesi sebelumnya.
   void _status(String msg, {int ansi = 90}) {
-    _output.add('\x1b[${ansi}m$msg\x1b[0m\r\n');
+    _output.addAfterSources('\x1b[${ansi}m$msg\x1b[0m\r\n');
   }
 
   void _error(String msg) {
-    _output.add('\r\n\x1b[31m$msg\x1b[0m\r\n');
+    _output.addAfterSources('\r\n\x1b[31m$msg\x1b[0m\r\n');
   }
 
   @override

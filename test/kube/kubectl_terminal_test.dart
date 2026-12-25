@@ -1464,6 +1464,7 @@ void main() {
           environment,
           rows = 25,
           columns = 80,
+          ackRead = false,
         }) => _ProcessPty(process = _started!, exe, arguments),
         onInput: (data) {
           launch.onInput(data);

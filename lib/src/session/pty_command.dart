@@ -10,6 +10,7 @@ typedef PtyStarter = Pty Function(
   Map<String, String>? environment,
   int rows,
   int columns,
+  bool ackRead,
 });
 
 /// Perintah untuk [executable] dengan environment persis [environment].

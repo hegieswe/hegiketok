@@ -134,6 +134,7 @@ class PipePty implements Pty {
     Map<String, String>? environment,
     int rows = 25,
     int columns = 80,
+    bool ackRead = false,
     bool exitFirst = false,
   }) {
     final p = PipePty._(executable, arguments, columns, rows, exitFirst);
@@ -352,6 +353,7 @@ extension FakeKubectlLab on KubectlLab {
           environment,
           rows = 25,
           columns = 80,
+          ackRead = false,
         }) {
           beforeStart?.call();
           final p = PipePty.start(

@@ -1,7 +1,9 @@
 // Ukuran biaya saringan keluaran di jalur `cat` berkas besar: teks bercampur
 // warna lewat xterm langsung dibanding lewat saringan dan penggambaran per
-// potong. Angkanya dicetak; batasnya longgar supaya tidak goyah di laptop
-// yang sibuk. HEGI_BENCH_MB mengganti ukurannya (bawaan 20).
+// potong. Hanya berjalan bila diminta, mis.
+//   HEGI_BENCH=1 flutter test test/terminal_output_benchmark_test.dart
+// HEGI_BENCH_MB mengganti ukurannya (bawaan 20). Angkanya dicetak; batasnya
+// longgar supaya tidak goyah di laptop yang sibuk.
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -40,8 +42,8 @@ double _mbps(int chars, Duration d) =>
 
 void main() {
   final mb = int.tryParse(Platform.environment['HEGI_BENCH_MB'] ?? '') ?? 20;
-  final chunks = _chunks(mb * 1024 * 1024);
-  final total = chunks.fold<int>(0, (n, c) => n + c.length);
+  late final chunks = _chunks(mb * 1024 * 1024);
+  late final total = chunks.fold<int>(0, (n, c) => n + c.length);
 
   Duration time(void Function() run) {
     final w = Stopwatch()..start();
@@ -50,7 +52,9 @@ void main() {
   }
 
   test('saringan tidak memperlambat cat berkas besar secara berarti',
-      () async {
+      skip: Platform.environment['HEGI_BENCH'] == null
+          ? 'tolok ukur: jalankan dengan HEGI_BENCH=1'
+          : null, () async {
     // Pemanasan JIT untuk semua jalur.
     final warm = _chunks(512 * 1024);
     final wt = _terminal();

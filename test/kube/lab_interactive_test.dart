@@ -304,6 +304,7 @@ users:
           environment,
           rows = 25,
           columns = 80,
+          ackRead = false,
         }) {
           final p = Pty.start(
             exe,
@@ -312,6 +313,7 @@ users:
             environment: environment,
             rows: rows,
             columns: columns,
+            ackRead: ackRead,
           );
           ptys.add(p);
           return p;

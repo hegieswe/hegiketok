@@ -24,6 +24,7 @@ void main() {
               environment,
               rows = 25,
               columns = 80,
+              ackRead = false,
             }) => pty = FakePty(exe, arguments, environment!, null),
         onInput: (_) => true,
         onOsc: (code, args) => osc.add('$code ${args.join(' ')}'),

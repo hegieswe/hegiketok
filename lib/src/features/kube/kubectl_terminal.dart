@@ -255,6 +255,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
     Map<String, String>? environment,
     int rows = 25,
     int columns = 80,
+    bool ackRead = false,
   }) {
     final refusal = _startRefusal;
     if (refusal != null) throw AccessDenied(refusal);
@@ -265,6 +266,7 @@ class KubectlTerminalItem extends ChangeNotifier implements DockItem {
       environment: environment,
       rows: rows,
       columns: columns,
+      ackRead: ackRead,
     );
   }
 

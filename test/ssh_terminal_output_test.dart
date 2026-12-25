@@ -78,6 +78,18 @@ void main() {
     expect(lines[lines.length - 2].toString().trimRight(), 'x' * 70);
   });
 
+  test('sesudah ditutup, keluaran yang masih datang diabaikan', () async {
+    final out = StreamController<Uint8List>();
+    final s = SshTerminalSession(
+      SshCredentials(host: '127.0.0.1', port: 22, username: 'u'),
+    )..terminal.resize(80, 24);
+    s.pipeOutput(out.stream, const Stream.empty());
+    s.dispose();
+    await Future<void>.delayed(Duration.zero);
+    expect(out.hasListener, isFalse);
+    await out.close();
+  });
+
   test('saran port tetap terbaca dari keluaran', () async {
     // Tanpa koneksi tidak ada pengelola forward, jadi tidak ada saran; yang
     // diuji: memindai tidak mengganggu penggambaran.
