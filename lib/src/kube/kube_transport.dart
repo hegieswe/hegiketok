@@ -391,12 +391,7 @@ KubeTransportException? certificateProblem(
   DateTime? now,
 }) {
   final t = now ?? DateTime.now();
-  String day(DateTime d) {
-    final l = d.toLocal();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${l.year}-${two(l.month)}-${two(l.day)}';
-  }
-
+  const day = certificateDay;
   if (t.isAfter(end)) {
     return KubeTransportException(
       'Sertifikat API server sudah kedaluwarsa sejak ${day(end)}.',
@@ -454,7 +449,12 @@ class KubeCertificateRefusal extends KubeTransportException {
     required this.end,
     required this.fingerprint,
     this.pinned,
+    this.server,
   }) : super(kind: KubeTransportErrorKind.tls);
+
+  /// [kubeServerIdentity] server cluster yang menolak sertifikat ini; sematan
+  /// hanya boleh disimpan untuk server itu.
+  final String? server;
 
   /// Nama yang diverifikasi (tls-server-name atau host server).
   final String host;
@@ -510,26 +510,21 @@ CertificateDecision decideServerCertificate({
   required String host,
   required bool macOS,
   String? pinned,
+  String? server,
   DateTime? now,
 }) {
   final t = now ?? DateTime.now();
   final fingerprint = sha256Fingerprint(der);
   if (pinned != null && pinned != fingerprint) {
     return CertificateRefused(
-      KubeCertificateRefusal(
-        'Sertifikat API server berbeda dari yang Anda percayai untuk cluster '
-        'ini. Sidik jari tersemat: $pinned. Sidik jari sekarang: $fingerprint.',
-        hint:
-            'Bisa jadi admin cluster menerbitkan sertifikat baru, bisa juga ada '
-            'yang menyadap koneksi. Tanyakan admin cluster. Bila sertifikat '
-            'baru itu memang benar, hapus sematan di Pengaturan cluster, lalu '
-            'sambungkan lagi.',
+      certificateChanged(
         host: host,
         subject: subject,
         start: start,
         end: end,
         fingerprint: fingerprint,
         pinned: pinned,
+        server: server,
       ),
     );
   }
@@ -538,8 +533,21 @@ CertificateDecision decideServerCertificate({
   // punya pesannya sendiri dan tidak pernah bisa disematkan.
   final lifetimeOnly = reason != null && !t.isAfter(end) && !t.isBefore(start);
   if (!lifetimeOnly) return CertificateRefused(reason);
-  if (verifyServerCertificate(der, anchors, host: host, now: t) != null) {
-    return CertificateRefused(reason);
+  final problem = verifyServerCertificate(der, anchors, host: host, now: t);
+  if (problem != null) {
+    // Tanpa CA di kubeconfig: tidak bisa diperiksa sendiri, pesan lama.
+    if (anchors.isEmpty) return CertificateRefused(reason);
+    return CertificateRefused(
+      KubeTransportException(
+        reason.message,
+        hint:
+            'Sertifikat ini juga gagal pemeriksaan lain ($problem), jadi tidak '
+            'bisa dipercayai dari HegiKetok. Periksa certificate-authority'
+            '(-data) dan tls-server-name di kubeconfig. Bila keduanya benar, '
+            'mungkin ada yang menyadap koneksi; tanyakan admin cluster.',
+        kind: KubeTransportErrorKind.tls,
+      ),
+    );
   }
   if (pinned == fingerprint) return const CertificateAccepted();
   return CertificateRefused(
@@ -556,9 +564,37 @@ CertificateDecision decideServerCertificate({
       start: start,
       end: end,
       fingerprint: fingerprint,
+      server: server,
     ),
   );
 }
+
+/// Penolakan karena sertifikat [fingerprint] berbeda dari sematan [pinned].
+/// Tidak pernah bisa disematkan dari sini.
+KubeCertificateRefusal certificateChanged({
+  required String host,
+  required String subject,
+  required DateTime start,
+  required DateTime end,
+  required String fingerprint,
+  required String pinned,
+  String? server,
+}) => KubeCertificateRefusal(
+  'Sertifikat API server berbeda dari yang Anda percayai untuk cluster '
+  'ini. Sidik jari tersemat: $pinned. Sidik jari sekarang: $fingerprint.',
+  hint:
+      'Bisa jadi admin cluster menerbitkan sertifikat baru, bisa juga ada '
+      'yang menyadap koneksi. Tanyakan admin cluster. Bila sertifikat '
+      'baru itu memang benar, hapus sematan di Pengaturan cluster, lalu '
+      'sambungkan lagi.',
+  host: host,
+  subject: subject,
+  start: start,
+  end: end,
+  fingerprint: fingerprint,
+  pinned: pinned,
+  server: server,
+);
 
 /// `HttpClient` untuk satu cluster. Proxy ditangani dialer ([findProxy]
 /// selalu DIRECT); TLS dipasang di `connectionFactory` dengan
@@ -778,6 +814,7 @@ class KubeTransport {
               host: name,
               macOS: Platform.isMacOS,
               pinned: pinnedCertificate,
+              server: kubeServerIdentity(cluster.server),
             );
             switch (decision) {
               case CertificateAccepted():
@@ -790,14 +827,40 @@ class KubeTransport {
           },
         );
         final ok = accepted;
+        final peer = tls.peerCertificate;
         // Diterima lewat sematan: sertifikat yang diperiksa harus sertifikat
         // yang benar-benar dipakai server di jabat tangan ini.
-        if (ok != null && !_sameBytes(tls.peerCertificate?.der, ok)) {
+        if (ok != null && !_sameBytes(peer?.der, ok)) {
           tls.destroy();
           throw KubeTransportException(
             'Sertifikat API server $name tidak bisa diverifikasi.',
             kind: KubeTransportErrorKind.tls,
           );
+        }
+        // Ada sematan: sertifikat lain DITOLAK, juga yang sah menurut
+        // platform (mis. sertifikat baru dari CA yang sama), sebelum satu
+        // bita permintaan pun terkirim.
+        final pin = own ? pinnedCertificate : null;
+        if (pin != null) {
+          final fp = peer == null ? null : sha256Fingerprint(peer.der);
+          if (fp != pin) {
+            tls.destroy();
+            if (peer == null) {
+              throw KubeTransportException(
+                'Sertifikat API server $name tidak bisa diverifikasi.',
+                kind: KubeTransportErrorKind.tls,
+              );
+            }
+            throw certificateChanged(
+              host: name,
+              subject: peer.subject,
+              start: peer.startValidity,
+              end: peer.endValidity,
+              fingerprint: fp!,
+              pinned: pin,
+              server: kubeServerIdentity(cluster.server),
+            );
+          }
         }
         return tls;
       } on HandshakeException {

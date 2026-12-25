@@ -9,6 +9,7 @@ import '../../kube/action_runner.dart';
 import '../../kube/cluster_session.dart';
 import '../../kube/kube_access.dart';
 import '../../kube/kube_providers.dart';
+import '../../kube/kubeconfig.dart' show kubeServerIdentity;
 import '../../kube/kubectl_fallback.dart';
 import '../../kube/port_forwarder.dart';
 import '../../session/link_state.dart';
@@ -241,6 +242,7 @@ class ClusterTab implements WorkspaceTab {
                 cluster: ctx.name,
                 server: kubeServerLabel(ctx.cluster.server),
                 certificate: cert,
+                currentServer: kubeServerIdentity(ctx.cluster.server),
                 pin: (fp) => settings.pinCertificate(ctx, fp),
                 reconnect: () {
                   if (identical(session.context, ctx)) {

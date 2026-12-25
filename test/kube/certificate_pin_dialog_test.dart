@@ -36,7 +36,10 @@ KubeCertificateRefusal _offer() => KubeCertificateRefusal(
   start: _start,
   end: _end,
   fingerprint: _fp,
+  server: _server,
 );
+
+const _server = 'https://api.lab.test:6443';
 
 /// Penolakan karena sidik jari berbeda dari yang tersemat.
 KubeCertificateRefusal _refusal({required String pinned}) {
@@ -221,6 +224,7 @@ void main() {
             cluster: 'lab',
             server: 'api.lab.test',
             certificate: _offer(),
+            currentServer: _server,
             pin: (fp) async => calls.add('pin $fp'),
             reconnect: () => calls.add('reconnect'),
           ),
@@ -241,6 +245,7 @@ void main() {
             cluster: 'lab',
             server: 'api.lab.test',
             certificate: _offer(),
+            currentServer: _server,
             pin: (fp) async => calls.add('pin'),
             reconnect: () => calls.add('reconnect'),
           ),
@@ -263,6 +268,7 @@ void main() {
             cluster: 'lab',
             server: 'api.lab.test',
             certificate: _offer(),
+            currentServer: _server,
             pin: (fp) async => throw const KubeSettingsNotSaved(),
             reconnect: () => calls.add('reconnect'),
           ),
@@ -272,6 +278,31 @@ void main() {
       await tester.pumpAndSettle();
       expect(calls, isEmpty);
       expect(find.textContaining('gagal disimpan'), findsOneWidget);
+    });
+
+    testWidgets('server berubah sejak penolakan → tidak disematkan', (
+      tester,
+    ) async {
+      final calls = <String>[];
+      await _pumpButton(
+        tester,
+        (context) => unawaited(
+          trustCertificateFlow(
+            context,
+            cluster: 'lab',
+            server: 'lain.lab.test',
+            certificate: _offer(),
+            currentServer: 'https://lain.lab.test:6443',
+            pin: (fp) async => calls.add('pin'),
+            reconnect: () => calls.add('reconnect'),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(CertificatePinDialog), findsNothing);
+      expect(find.textContaining('berubah sejak sertifikat itu ditolak'),
+          findsOneWidget);
+      expect(calls, isEmpty);
     });
 
     testWidgets('sidik jari berbeda → dialog tidak pernah dibuka', (
@@ -286,6 +317,7 @@ void main() {
             cluster: 'lab',
             server: 'api.lab.test',
             certificate: _refusal(pinned: _fp),
+            currentServer: _server,
             pin: (fp) async => calls.add('pin'),
             reconnect: () => calls.add('reconnect'),
           ),

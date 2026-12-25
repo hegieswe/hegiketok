@@ -2807,6 +2807,7 @@ void main() {
         start: start,
         end: start.add(const Duration(days: 3650)),
         fingerprint: fp,
+        server: kubeServerIdentity(ctx.cluster.server),
       );
       final session = ClusterSession(
         ctx,

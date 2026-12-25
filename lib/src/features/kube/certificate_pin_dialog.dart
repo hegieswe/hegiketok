@@ -39,16 +39,29 @@ Future<bool> showCertificatePinDialog(
 
 /// Alur lengkap dari panel "Gagal tersambung": dialog, lalu [pin] menyimpan
 /// sidik jarinya dan [reconnect] menyambung lagi. Gagal menyimpan dilaporkan
-/// dan tidak menyambung.
+/// dan tidak menyambung. Dialog hanya dibuka bila sertifikatnya ditolak oleh
+/// [currentServer] (`kubeServerIdentity` server konteks saat ini).
 Future<void> trustCertificateFlow(
   BuildContext context, {
   required String cluster,
   required String server,
   required KubeCertificateRefusal certificate,
+  required String currentServer,
   required Future<void> Function(String fingerprint) pin,
   required void Function() reconnect,
 }) async {
   if (!certificate.pinnable) return;
+  // Sematan hanya untuk server yang menolak sertifikat ini: kubeconfig bisa
+  // berubah di antara penolakan dan klik.
+  if (certificate.server != currentServer) {
+    kubeToast(
+      context,
+      'Server cluster ini berubah sejak sertifikat itu ditolak. Sambungkan '
+      'lagi, lalu tinjau sertifikatnya.',
+      duration: const Duration(seconds: 6),
+    );
+    return;
+  }
   final ok = await showCertificatePinDialog(
     context,
     cluster: cluster,

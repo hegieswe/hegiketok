@@ -48,6 +48,19 @@ class _Pki {
     '-keyout', '$name.key', '-out', '$name.crt',
   ]);
 
+  /// CA dengan ekstensi persis [ext] (tanpa bawaan openssl), mis. CA tanpa
+  /// `cA=TRUE` atau dengan nameConstraints.
+  void caWith(String name, String ext) {
+    File('$d/$name.cnf').writeAsStringSync(
+      '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n'
+      '[dn]\nCN=HegiKetok Test $name\n[ext]\n$ext\n',
+    );
+    _openssl(d, [
+      'req', '-x509', ..._ec, '-nodes', '-days', '3', //
+      '-config', '$name.cnf', '-keyout', '$name.key', '-out', '$name.crt',
+    ]);
+  }
+
   /// Sertifikat server [name] berlaku [days] hari, ditandatangani [ca].
   void leaf(
     String name, {
@@ -55,11 +68,14 @@ class _Pki {
     int days = 900,
     String san = 'DNS:api.lab.test,IP:127.0.0.1',
     String eku = 'serverAuth',
+    String extra = '',
     List<String> key = _ec,
+    String digest = '-sha256',
   }) {
     File('$d/$name.ext').writeAsStringSync(
       'subjectAltName=$san\n'
-      '${eku.isEmpty ? '' : 'extendedKeyUsage=$eku\n'}',
+      '${eku.isEmpty ? '' : 'extendedKeyUsage=$eku\n'}'
+      '$extra',
     );
     _openssl(d, [
       'req', '-new', ...key, '-nodes', '-subj', '/CN=api.lab.test', //
@@ -68,7 +84,7 @@ class _Pki {
     _openssl(d, [
       'x509', '-req', '-in', '$name.csr', '-CA', '$ca.crt', //
       '-CAkey', '$ca.key', '-CAcreateserial', '-days', '$days',
-      '-extfile', '$name.ext', '-out', '$name.crt',
+      '-extfile', '$name.ext', digest, '-out', '$name.crt',
     ]);
   }
 
@@ -121,6 +137,7 @@ void main() {
 
   group('dengan sertifikat uji', skip: skip, () {
     late _Pki pki;
+    late bool sha1Made;
     final now = DateTime.now().add(const Duration(hours: 1));
 
     setUpAll(() async {
@@ -135,7 +152,25 @@ void main() {
         ..leaf('noeku', ca: 'ca', eku: '')
         ..leaf('client', ca: 'ca', eku: 'clientAuth')
         ..leaf('wild', ca: 'ca', san: 'DNS:*.lab.test')
-        ..leaf('long2', ca: 'ca');
+        ..leaf('long2', ca: 'ca')
+        ..caWith('notca', 'basicConstraints=critical,CA:FALSE')
+        ..caWith('nosign',
+            'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature')
+        ..caWith('nc',
+            'basicConstraints=critical,CA:TRUE\n'
+            'keyUsage=critical,keyCertSign\n'
+            'nameConstraints=critical,permitted;DNS:lab.test')
+        ..leaf('bynotca', ca: 'notca')
+        ..leaf('bynosign', ca: 'nosign')
+        ..leaf('bync', ca: 'nc')
+        ..leaf('cleaf', ca: 'ca', extra: 'basicConstraints=critical,CA:TRUE\n')
+        ..leaf('rsa1024', ca: 'rsaca', key: const ['-newkey', 'rsa:1024']);
+      try {
+        pki.leaf('sha1', ca: 'ca', digest: '-sha1');
+        sha1Made = true;
+      } on StateError {
+        sha1Made = false; // openssl ini menolak SHA-1
+      }
     });
 
     tearDownAll(() => pki.dir.delete(recursive: true));
@@ -189,6 +224,35 @@ void main() {
       final f = describeKubeError(r);
       expect(f.kind, KubeFailureKind.tls);
       expect(identical(f.certificate, r), isTrue);
+    });
+
+    test('alasan gagal pemeriksaan lain disebut (tanpa isi sertifikat)', () {
+      final d = decide('long', anchors: 'other') as CertificateRefused;
+      expect(d.reason!.message, contains('825 hari'));
+      expect(d.reason!.hint, contains('tidak ditandatangani CA di kubeconfig'));
+      expect(d.reason!.hint, isNot(contains('menerbitkan ulang')));
+      final h = decide('long', host: 'evil.lab.test') as CertificateRefused;
+      expect(h.reason!.hint, contains('"evil.lab.test" tidak tercantum'));
+      // Tanpa CA di kubeconfig: pesan lama apa adanya.
+      final sys = decide('long', anchors: '') as CertificateRefused;
+      expect(sys.reason!.hint, contains('menerbitkan ulang'));
+    });
+
+    test('penolakan mencatat server yang menolaknya', () {
+      final der = pki.der('long');
+      final c = _parsedDates(der);
+      final d = decideServerCertificate(
+        der: der,
+        subject: '/CN=api.lab.test',
+        start: c.$1,
+        end: c.$2,
+        anchors: pki.anchors('ca'),
+        host: 'api.lab.test',
+        macOS: true,
+        server: 'https://api.lab.test:6443',
+        now: now,
+      );
+      expect(refusalOf(d).server, 'https://api.lab.test:6443');
     });
 
     test('kunci RSA dan CA RSA juga diperiksa', () {
@@ -322,6 +386,86 @@ void main() {
               host: 'api.lab.test', now: now),
           isNotNull,
         );
+      });
+      test('algoritma tanda tangan dalam dan luar berbeda → ditolak', () {
+        final der = Uint8List.fromList(pki.der('long'));
+        // ecdsa-with-SHA256; kemunculan terakhir = AlgorithmIdentifier luar.
+        const oid = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        final i = _lastIndexOf(der, oid);
+        expect(i, greaterThan(_indexOf(der, oid)));
+        der[i + oid.length - 1] = 0x03; // ecdsa-with-SHA384
+        expect(
+          verifyServerCertificate(der, pki.anchors('ca'),
+              host: 'api.lab.test', now: now),
+          'sertifikat tidak terbaca',
+        );
+      });
+      test('CA kedaluwarsa → ditolak', () {
+        expect(
+          verifyServerCertificate(pki.der('long'), pki.anchors('ca'),
+              host: 'api.lab.test', now: now.add(const Duration(days: 10))),
+          isNotNull,
+        );
+      });
+      test('CA tanpa cA=TRUE, tanpa keyCertSign, atau dengan nameConstraints', () {
+        expect(v('bynotca', anchors: 'notca'), contains('CA'));
+        expect(v('bynosign', anchors: 'nosign'), contains('CA'));
+        expect(v('bync', anchors: 'nc'), contains('CA'));
+      });
+      test('leaf ber-cA=TRUE ditolak, kecuali ia sendiri di kubeconfig', () {
+        expect(v('cleaf'), contains('sertifikat CA'));
+        expect(v('cleaf', anchors: 'cleaf'), isNull);
+      });
+      test('RSA di bawah 2048 bit → ditolak', () {
+        expect(v('rsa1024', anchors: 'rsaca'), contains('2048'));
+      });
+      test('tanda tangan SHA-1 → ditolak', () {
+        if (!sha1Made) {
+          markTestSkipped('openssl menolak membuat sertifikat SHA-1');
+          return;
+        }
+        expect(v('sha1'), isNotNull);
+      });
+      test('bita ekstensi rusak → penolakan biasa, bukan galat Dart', () {
+        final good = pki.der('long');
+        // EKU: OID 2.5.29.37 lalu OCTET STRING berisi SEQUENCE.
+        final eku = _indexOf(good, const [0x06, 0x03, 0x55, 0x1d, 0x25]);
+        final san = _indexOf(good, utf8.encode('api.lab.test'), from: eku - 60);
+        final variants = <String, Uint8List>{
+          'SEQUENCE EKU jadi SET': Uint8List.fromList(good)
+            ..[eku + 7] = 0x31,
+          'tag OID EKU rusak': Uint8List.fromList(good)
+            ..[eku + 9] = 0x7f,
+          'dNSName bukan ASCII': Uint8List.fromList(good)..[san] = 0xff,
+          'terpotong': Uint8List.sublistView(good, 0, good.length - 40),
+          'panjang DER tidak minimal': Uint8List.fromList(
+            [0x30, 0x81, 0x03, 0x02, 0x01, 0x00],
+          ),
+        };
+        for (final e in variants.entries) {
+          String? r;
+          expect(
+            () => r = verifyServerCertificate(e.value, pki.anchors('ca'),
+                host: 'api.lab.test', now: now),
+            returnsNormally,
+            reason: e.key,
+          );
+          expect(r, isNotNull, reason: e.key);
+          final c = _parsedDates(good);
+          final d = decideServerCertificate(
+            der: e.value,
+            subject: '/CN=api.lab.test',
+            start: c.$1,
+            end: c.$2,
+            anchors: pki.anchors('ca'),
+            host: 'api.lab.test',
+            macOS: true,
+            now: now,
+          );
+          expect(d, isA<CertificateRefused>(), reason: e.key);
+          expect((d as CertificateRefused).reason,
+              isNot(isA<KubeCertificateRefusal>()), reason: e.key);
+        }
       });
       test('bukan sertifikat', () {
         expect(
@@ -458,9 +602,20 @@ void main() {
   return (out[0], out[1]);
 }
 
-int _indexOf(List<int> hay, List<int> needle) {
+int _lastIndexOf(List<int> hay, List<int> needle) {
+  for (var i = hay.length - needle.length; i >= 0; i--) {
+    var ok = true;
+    for (var j = 0; j < needle.length && ok; j++) {
+      ok = hay[i + j] == needle[j];
+    }
+    if (ok) return i;
+  }
+  throw StateError('tidak ketemu');
+}
+
+int _indexOf(List<int> hay, List<int> needle, {int from = 0}) {
   outer:
-  for (var i = 0; i + needle.length <= hay.length; i++) {
+  for (var i = from < 0 ? 0 : from; i + needle.length <= hay.length; i++) {
     for (var j = 0; j < needle.length; j++) {
       if (hay[i + j] != needle[j]) continue outer;
     }

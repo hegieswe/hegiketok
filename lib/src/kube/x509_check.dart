@@ -66,6 +66,21 @@ String? verifyServerCertificate(
   required String host,
   DateTime? now,
 }) {
+  // Bita dari peer (bisa dari penyerang): apa pun yang dilempar pengurai
+  // berakhir sebagai penolakan biasa, tidak pernah galat Dart mentah.
+  try {
+    return _verify(leafDer, anchors, host, now);
+  } catch (_) {
+    return 'sertifikat tidak terbaca';
+  }
+}
+
+String? _verify(
+  List<int> leafDer,
+  List<Uint8List> anchors,
+  String host,
+  DateTime? now,
+) {
   final t = (now ?? DateTime.now()).toUtc();
   final _Cert leaf;
   try {
@@ -97,20 +112,22 @@ String? verifyServerCertificate(
   for (final a in anchors) {
     if (_bytesEqual(a, leaf.der)) return null; // sertifikat itu sendiri dipercaya
   }
+  // Sertifikat CA bukan sertifikat server (kecuali ia sendiri di kubeconfig).
+  if (leaf.isCA == true) return 'sertifikat CA, bukan sertifikat server';
   for (final a in anchors) {
     final _Cert ca;
     try {
       ca = _Cert.parse(a);
-    } on FormatException {
+      if (!_bytesEqual(ca.subjectRaw, leaf.issuerRaw)) continue;
+      if (t.isBefore(ca.notBefore) || t.isAfter(ca.notAfter)) continue;
+      if (ca.isCA != true) continue;
+      if (ca.keyUsage case final k? when !k.keyCertSign) continue;
+      if (ca.hasExtension(_nameConstraints)) continue;
+      if (ca.unknownCritical(_caCritical) != null) continue;
+      if (ca.weakKey() != null) continue;
+    } catch (_) {
       continue;
     }
-    if (!_bytesEqual(ca.subjectRaw, leaf.issuerRaw)) continue;
-    if (t.isBefore(ca.notBefore) || t.isAfter(ca.notAfter)) continue;
-    if (ca.isCA != true) continue;
-    if (ca.keyUsage case final k? when !k.keyCertSign) continue;
-    if (ca.hasExtension(_nameConstraints)) continue;
-    if (ca.unknownCritical(_caCritical) != null) continue;
-    if (ca.weakKey() != null) continue;
     if (_signatureValid(leaf, ca)) return null;
   }
   return 'tidak ditandatangani CA di kubeconfig';
@@ -205,9 +222,8 @@ bool _signatureValid(_Cert leaf, _Cert ca) {
     final params = ECDomainParameters(curve);
     final q = params.curve.decodePoint(ca.keyBits);
     if (q == null || q.isInfinity) return false;
-    final sig = _Der.read(leaf.signature);
-    final rs = sig.sequence();
-    if (sig.tag != 0x30 || rs.length != 2) return false;
+    final rs = _Der.whole(leaf.signature, 0x30).sequence();
+    if (rs.length != 2) return false;
     final signer = ECDSASigner(Digest(digest))
       ..init(false, PublicKeyParameter<ECPublicKey>(ECPublicKey(q, params)));
     return signer.verifySignature(
@@ -248,15 +264,11 @@ class _Cert {
 
   static _Cert parse(Uint8List der) {
     final c = _Cert._(der);
-    final top = _Der.read(der);
-    if (top.tag != 0x30 || top.end != der.length) {
-      throw const FormatException('sertifikat');
-    }
-    final parts = top.sequence();
+    final parts = _Der.whole(der, 0x30).sequence();
     if (parts.length != 3) throw const FormatException('sertifikat');
-    final tbs = parts[0];
+    final tbs = parts[0].expect(0x30);
     c.tbs = tbs.raw;
-    final outerAlg = parts[1];
+    final outerAlg = parts[1].expect(0x30);
     c.signatureOid = outerAlg.sequence().first.oid();
     c.signature = parts[2].bitString();
 
@@ -268,13 +280,14 @@ class _Cert {
     if (!_bytesEqual(innerAlg.raw, outerAlg.raw)) {
       throw const FormatException('algoritma tanda tangan tidak sama');
     }
-    c.issuerRaw = f[i++].raw;
-    final validity = f[i++].sequence();
+    c.issuerRaw = f[i++].expect(0x30).raw;
+    final validity = f[i++].expect(0x30).sequence();
+    if (validity.length != 2) throw const FormatException('validity');
     c.notBefore = validity[0].time();
     c.notAfter = validity[1].time();
-    c.subjectRaw = f[i++].raw;
-    final spki = f[i++].sequence();
-    final alg = spki[0].sequence();
+    c.subjectRaw = f[i++].expect(0x30).raw;
+    final spki = f[i++].expect(0x30).sequence();
+    final alg = spki[0].expect(0x30).sequence();
     c.keyOid = alg[0].oid();
     if (c.keyOid == _ecPublicKey && alg.length > 1 && alg[1].tag == 0x06) {
       c.curveOid = alg[1].oid();
@@ -282,14 +295,17 @@ class _Cert {
     c.keyBits = spki[1].bitString();
     for (; i < f.length; i++) {
       if (f[i].tag != 0xa3) continue;
-      for (final e in f[i].sequence().single.sequence()) {
-        final p = e.sequence();
+      for (final e in f[i].sequence().single.expect(0x30).sequence()) {
+        final p = e.expect(0x30).sequence();
+        if (p.length < 2 || p.length > 3) {
+          throw const FormatException('ekstensi');
+        }
         final oid = p[0].oid();
-        final critical = p.length == 3 && p[1].tag == 0x01 && p[1].value[0] != 0;
+        final critical = p.length == 3 && p[1].boolean();
         if (c._ext.containsKey(oid)) {
           throw const FormatException('ekstensi ganda');
         }
-        c._ext[oid] = (critical, p.last.value);
+        c._ext[oid] = (critical, p.last.expect(0x04).value);
       }
     }
     return c;
@@ -309,24 +325,26 @@ class _Cert {
   List<String>? get extendedKeyUsage {
     final v = _extValue(_extKeyUsage);
     if (v == null) return null;
-    return [for (final o in _Der.read(v).sequence()) o.oid()];
+    return [for (final o in _Der.whole(v, 0x30).sequence()) o.oid()];
   }
 
   _KeyUsage? get keyUsage {
     final v = _extValue(_keyUsage);
-    return v == null ? null : _KeyUsage(_Der.read(v).bitString(allowUnused: true));
+    return v == null
+        ? null
+        : _KeyUsage(_Der.whole(v, 0x03).bitString(allowUnused: true));
   }
 
   bool? get isCA {
     final v = _extValue(_basicConstraints);
     if (v == null) return null;
-    final s = _Der.read(v).sequence();
-    return s.isNotEmpty && s[0].tag == 0x01 && s[0].value[0] != 0;
+    final s = _Der.whole(v, 0x30).sequence();
+    return s.isNotEmpty && s[0].tag == 0x01 && s[0].boolean();
   }
 
   List<_Der> get _altNames {
     final v = _extValue(_subjectAltName);
-    return v == null ? const [] : _Der.read(v).sequence();
+    return v == null ? const [] : _Der.whole(v, 0x30).sequence();
   }
 
   List<String> get dnsNames => [
@@ -340,7 +358,8 @@ class _Cert {
   ];
 
   RSAPublicKey rsaKey() {
-    final s = _Der.read(keyBits).sequence();
+    final s = _Der.whole(keyBits, 0x30).sequence();
+    if (s.length != 2) throw const FormatException('kunci RSA');
     return RSAPublicKey(s[0].integer(), s[1].integer());
   }
 
@@ -379,16 +398,35 @@ class _Der {
     var len = src[p++];
     if (len & 0x80 != 0) {
       final n = len & 0x7f;
-      if (n == 0 || n > 4 || p + n > max) {
+      if (n == 0 || n > 4 || p + n > max || src[p] == 0) {
         throw const FormatException('panjang DER');
       }
       len = 0;
       for (var k = 0; k < n; k++) {
         len = (len << 8) | src[p++];
       }
+      // DER: bentuk panjang hanya untuk panjang >= 128, tanpa nol di depan.
+      if (len < 0x80) throw const FormatException('panjang DER');
     }
     if (p + len > max) throw const FormatException('DER terpotong');
     return _Der._(src, tag, pos, p, len);
+  }
+
+  /// Satu elemen bertag [tag] yang mengisi seluruh [src], tanpa sisa.
+  static _Der whole(Uint8List src, int tag) {
+    final d = read(src);
+    if (d.end != src.length) throw const FormatException('sisa DER');
+    return d.expect(tag);
+  }
+
+  _Der expect(int t) {
+    if (tag != t) throw const FormatException('tag DER');
+    return this;
+  }
+
+  bool boolean() {
+    if (tag != 0x01 || length != 1) throw const FormatException('BOOLEAN');
+    return value[0] != 0;
   }
 
   List<_Der> sequence() {

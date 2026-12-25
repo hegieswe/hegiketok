@@ -99,6 +99,9 @@ Future<HttpServer> _longServer(_Pki pki, int days) async {
   return server;
 }
 
+/// Jumlah permintaan HTTP yang sampai di [_tlsServer].
+var served = 0;
+
 /// Server HTTPS lokal (127.0.0.1) bersertifikat `api.lab.test`; membalas JSON
 /// berisi subject sertifikat klien (bila dikirim).
 Future<HttpServer> _tlsServer(_Pki pki) async {
@@ -114,6 +117,7 @@ Future<HttpServer> _tlsServer(_Pki pki) async {
     requestClientCertificate: true,
   );
   server.listen((req) {
+    served++;
     req.response
       ..headers.contentType = ContentType.json
       ..write(
@@ -552,6 +556,56 @@ void main() {
         final e = await failure(pinned(pin, caData: otherCa));
         expect(e, isNotNull);
         expect(e, isNot(isA<KubeCertificateRefusal>()));
+      });
+
+      // Sematan juga MEMBATASI: sertifikat lain ditolak walau sah menurut
+      // platform (keputusan pemilik "ditolak lagi bila sertifikatnya
+      // berganti").
+      group('sertifikat sah lain saat ada sematan', () {
+        late String shortPin;
+        setUpAll(() {
+          shortPin = sha256Fingerprint(
+            certificatesFrom(utf8.encode(pki.serverCertPem)).single,
+          );
+        });
+
+        KubeTransport toShort(String? fp) {
+          final t = KubeTransport(
+            cluster: KubeCluster(
+              name: 'lab',
+              server: Uri.parse('https://api.lab.test'),
+              caData: pki.caB64,
+            ),
+            dial: _redirect(server.port, []),
+            pinnedCertificate: fp,
+          );
+          transports.add(t);
+          return t;
+        }
+
+        test('sertifikat baru ≤ 825 hari dari CA yang sama → ditolak, kedua '
+            'sidik jari disebut, tanpa permintaan terkirim', () async {
+          final before = served;
+          final e = await failure(toShort(pin));
+          expect(e, isA<KubeCertificateRefusal>());
+          final r = e as KubeCertificateRefusal;
+          expect(r.pinnable, isFalse);
+          expect(r.pinned, pin);
+          expect(r.fingerprint, shortPin);
+          expect(r.message, allOf(contains(pin), contains(shortPin)));
+          expect(r.server, kubeServerIdentity(Uri.parse('https://api.lab.test')));
+          expect(served, before, reason: 'tidak ada permintaan HTTP');
+        });
+
+        test('sertifikat yang sama dengan sematan → diterima', () async {
+          final body = await _get(toShort(shortPin), '/sama');
+          expect(body['path'], '/sama');
+        });
+
+        test('tanpa sematan → diterima seperti biasa', () async {
+          final body = await _get(toShort(null), '/biasa');
+          expect(body['path'], '/biasa');
+        });
       });
 
       test('tls-server-name dipakai untuk nama yang diperiksa', () async {
