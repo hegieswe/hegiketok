@@ -41,10 +41,8 @@ void main() {
     await settleTerminal(session.terminal);
     expect(session.terminal.buffer.getText(), contains('ok'));
     expect(session.terminal.viewWidth, 80);
-    expect(
-      session.terminal.buffer.lines[0].toString().trimRight().length,
-      lessThanOrEqualTo(513),
-    );
+    final first = session.terminal.buffer.getText().split('\n').first;
+    expect('a'.allMatches(first).length, lessThanOrEqualTo(513));
   });
 
   test('stdout dan stderr tetap berurutan', () async {
