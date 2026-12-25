@@ -255,9 +255,9 @@ Future<void> _rollout(String deployment) => labKubectl([
 ], timeout: const Duration(seconds: 160));
 
 /// Tunggu sampai [resource] [name] tidak berubah lagi (resourceVersion
-/// sama selama 2 detik). Prasyarat resourceVersion di edit dan scale
-/// menolak SETIAP perubahan sejak dimuat, juga status dari controller,
-/// seperti kubectl edit; objek yang baru dibuat masih sering berubah.
+/// sama selama 2 detik). Prasyarat resourceVersion di edit menolak SETIAP
+/// perubahan sejak dimuat, juga status dari controller, seperti kubectl
+/// edit; objek yang baru dibuat masih sering berubah.
 Future<void> _settled(String resource, String name) async {
   var last = '';
   final sw = Stopwatch()..start();
@@ -751,7 +751,8 @@ data: {kunci: ${_b64(_fakeOld)}}
       });
 
       actionTest(
-        'scale 3 → 1 → 0 → 2; resourceVersion lama ditolak 409',
+        'scale 3 → 1 → 0 → 2; perubahan status saja tidak menolak; replika '
+        'yang berubah dan uid lain ditolak 422, dipastikan lewat GET',
         () async {
           await labApply(_deployment('scale-web', replicas: 3));
           await _rollout('scale-web');
@@ -759,6 +760,7 @@ data: {kunci: ${_b64(_fakeOld)}}
           Future<Object?> replicas() async =>
               ((await _kget('deployment', 'scale-web'))!['spec']
                   as Map)['replicas'];
+          // 0 → 2 menguji `test /spec` kosong: Scale tidak menulis replika 0.
           for (final (n, level) in [
             (1, ProtectionLevel.careful),
             (0, ProtectionLevel.production),
@@ -792,25 +794,74 @@ data: {kunci: ${_b64(_fakeOld)}}
           }
           rig.level = ProtectionLevel.careful;
           await _rollout('scale-web');
+          await _settled('deployment', 'scale-web');
 
-          final seen = await rig.get(t, 'scale-web');
+          // Hanya status yang berubah sejak dilihat: pod dihapus, status
+          // Deployment diperbarui controller (resourceVersion lain), spec
+          // tetap. Dulu (prasyarat resourceVersion) ini ditolak 409.
+          var seen = await rig.get(t, 'scale-web');
+          final pod = _meta((await _pods('app=scale-web')).first)['name'];
           await labKubectl([
-            'scale',
-            'deployment/scale-web',
-            '-n',
-            _ns,
-            '--replicas=3',
+            'delete', 'pod', '$pod', '-n', _ns, '--wait=false', //
           ]);
-          final r = await rig.run(scaleSpec(t, seen, 1), probe: replicas);
-          expect(r, isA<ActionFailed>(), reason: _why(r));
-          expect(((r as ActionFailed).failure.status, r.dryRun), (409, true));
+          await _until(
+            () async => _rvOf(await _kget('deployment', 'scale-web')) !=
+                _rvOf(seen),
+            'status Deployment berubah',
+          );
+          final moved = await _kget('deployment', 'scale-web');
+          expect(_meta(moved)['generation'], _meta(seen)['generation']);
+          expect(moved!['spec'], seen['spec']);
+          final r0 = await rig.run(scaleSpec(t, seen, 3), probe: replicas);
+          expect(r0, isA<ActionDone>(), reason: _why(r0));
           expect(await replicas(), 3);
+          await _rollout('scale-web');
+
+          // Orang lain (atau HPA) men-scale selagi dialog terbuka, juga ke
+          // angka yang diminta pengguna: ditolak di dry-run, bukan
+          // diterapkan diam-diam.
+          for (final (other, asked) in [(5, 1), (4, 4)]) {
+            seen = await rig.get(t, 'scale-web');
+            await labKubectl([
+              'scale', 'deployment/scale-web', '-n', _ns, //
+              '--replicas=$other',
+            ]);
+            final r = await rig.run(
+              scaleSpec(t, seen, asked),
+              probe: replicas,
+            );
+            expect(r, isA<ActionFailed>(), reason: _why(r));
+            final f = (r as ActionFailed).failure;
+            expect((f.status, r.dryRun), (422, true));
+            final latest = await rig.get(t, 'scale-web');
+            expect(scaleStale(f, seen, latest), isTrue);
+            // 422-nya sendiri tidak membedakan: tanpa GET ulang yang
+            // menunjukkan replika lain, ini galat biasa.
+            expect(scaleStale(f, seen, seen), isFalse);
+            expect(await replicas(), other);
+          }
+
+          // Objek pengganti bernama sama, replika sama: uid-nya lain.
+          await _rollout('scale-web');
+          seen = await rig.get(t, 'scale-web');
+          await labKubectl([
+            'delete', 'deployment', 'scale-web', '-n', _ns, '--wait=true', //
+          ]);
+          await labApply(_deployment('scale-web', replicas: 4));
+          final r3 = await rig.run(scaleSpec(t, seen, 2), probe: replicas);
+          expect(r3, isA<ActionFailed>(), reason: _why(r3));
+          final f3 = (r3 as ActionFailed).failure;
+          expect((f3.status, r3.dryRun), (422, true));
+          final fresh = await rig.get(t, 'scale-web');
+          expect(_uid(fresh), isNot(_uid(seen)));
+          expect(scaleStale(f3, seen, fresh), isTrue);
+          expect(await replicas(), 4);
         },
       );
 
       actionTest(
-        'rollback ke revisi 1; rollback dari Deployment yang sudah berubah '
-        '→ 422 umum, dikenali dengan membaca ulang',
+        'rollback ke revisi 1; anotasi lain berubah tidak menolak; revisi '
+        'berubah dan uid lain → 422 umum, dikenali dengan membaca ulang',
         () async {
           await labApply(_deployment('rollback-web'));
           await _rollout('rollback-web');
@@ -860,11 +911,12 @@ data: {kunci: ${_b64(_fakeOld)}}
           expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
           await _settled('deployment', 'rollback-web');
 
-          // Rollback dari dialog yang dibuka sebelum orang lain mengubahnya.
+          // Hanya anotasi lain dan status yang berubah sejak dilihat:
+          // rollback tetap diterapkan (dulu ditolak lewat resourceVersion).
           dep = await rig.get(t, 'rollback-web');
           revs = revisionsOf(dep, await replicaSets());
-          final back = revs.singleWhere((r) => !r.current);
-          expect(back.number, 2);
+          final back = revs.singleWhere((r) => r.number == 2);
+          expect(rollbackRefusal(back), isNull);
           await labKubectl([
             'annotate',
             'deployment',
@@ -874,16 +926,74 @@ data: {kunci: ${_b64(_fakeOld)}}
             'orang-lain=ubah',
           ]);
           await _settled('deployment', 'rollback-web');
-          final r2 = await rig.run(
+          expect(
+            _rvOf(await _kget('deployment', 'rollback-web')),
+            isNot(_rvOf(dep)),
+          );
+          final r1 = await rig.run(
             rollbackSpec(dep, back, type: t),
+            probe: _probe('deployment', 'rollback-web'),
+          );
+          expect(r1, isA<ActionDone>(), reason: _why(r1));
+          await _until(
+            () async =>
+                _meta(
+                  await _kget('deployment', 'rollback-web'),
+                )['annotations']?[kRevisionAnnotation] ==
+                '4',
+            'revisi 4',
+          );
+          await _rollout('rollback-web');
+          expect(_env(await _kget('deployment', 'rollback-web')), 'dua');
+          await _settled('deployment', 'rollback-web');
+
+          // Rollback dari dialog yang dibuka sebelum orang lain menjalankan
+          // rollout lain (revisi dan template berubah).
+          dep = await rig.get(t, 'rollback-web');
+          revs = revisionsOf(dep, await replicaSets());
+          final to3 = revs.singleWhere((r) => r.number == 3);
+          await labKubectl([
+            'set',
+            'env',
+            'deployment/rollback-web',
+            '-n',
+            _ns,
+            'VERSI=tiga',
+          ]);
+          await _rollout('rollback-web');
+          final r2 = await rig.run(
+            rollbackSpec(dep, to3, type: t),
             probe: _probe('deployment', 'rollback-web'),
           );
           expect(r2, isA<ActionFailed>(), reason: _why(r2));
           final f = (r2 as ActionFailed).failure;
           expect((f.status, r2.dryRun), (422, true));
-          final latest = await rig.get(t, 'rollback-web');
-          expect(rollbackStale(f, _rvOf(dep), latest), isTrue);
-          expect(_env(await _kget('deployment', 'rollback-web')), 'satu');
+          var latest = await rig.get(t, 'rollback-web');
+          expect(rollbackStale(f, dep, latest), isTrue);
+          expect(rollbackStale(f, dep, dep), isFalse);
+          expect(_env(await _kget('deployment', 'rollback-web')), 'tiga');
+
+          // Deployment pengganti bernama sama: uid-nya lain.
+          dep = await rig.get(t, 'rollback-web');
+          revs = revisionsOf(dep, await replicaSets());
+          final to4 = revs.singleWhere((r) => r.number == 4);
+          await labKubectl([
+            'delete', 'deployment', 'rollback-web', '-n', _ns, //
+            '--wait=true',
+          ]);
+          await labApply(_deployment('rollback-web', version: 'baru'));
+          await _rollout('rollback-web');
+          final r3 = await rig.run(
+            rollbackSpec(dep, to4, type: t),
+            probe: _probe('deployment', 'rollback-web'),
+          );
+          expect(r3, isA<ActionFailed>(), reason: _why(r3));
+          final f3 = (r3 as ActionFailed).failure;
+          expect((f3.status, r3.dryRun), (422, true));
+          latest = await rig.get(t, 'rollback-web');
+          expect(_uid(latest), isNot(_uid(dep)));
+          expect(rollbackStale(f3, dep, latest), isTrue);
+          expect(_env(await _kget('deployment', 'rollback-web')), 'baru');
         },
       );
 

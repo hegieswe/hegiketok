@@ -3,9 +3,11 @@
 // mengatur workload ini, lalu dijalankan lewat ActionRunner (izin sesuai
 // tingkat → dry-run → perubahan nyata). Scale ke 0 aksi destruktif.
 //
-// Prasyarat resourceVersion dari objek saat dialog dibuka: bila objeknya
-// berubah di server sejak itu, server menolak (409), objek dibaca ulang, dan
-// pengguna memutuskan lagi dengan jumlah terbaru.
+// Prasyarat uid dan jumlah replika dari objek saat dialog dibuka: bila
+// jumlahnya berubah di server sejak itu (mis. oleh HPA) atau objeknya
+// diganti, server menolak (422 berpesan umum), objek dibaca ulang untuk
+// memastikannya, dan pengguna memutuskan lagi dengan jumlah terbaru. Status
+// yang berubah tidak menolaknya.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -18,6 +20,7 @@ import '../../kube/kube_errors.dart';
 import '../../kube/workload_actions.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/ui.dart';
+import 'action_dialog.dart' show showActionResult;
 import 'workload_dialog_parts.dart';
 
 /// HPA yang dibaca paling banyak saat memeriksa (satu namespace).
@@ -222,13 +225,19 @@ class _ScaleDialogState extends State<ScaleDialog> {
     final check = checkReplicas(_text.text, _current());
     if (check is! ReplicasOk) return;
     if (_hpa is _HpaLoading) return;
-    // Konflik dijelaskan pita dialog ini sesudah dibaca ulang.
+    // Konflik dijelaskan pita dialog ini sesudah dibaca ulang; 422 baru
+    // ditampilkan sesudah dipastikan bukan konflik (lihat _confirmStale).
     final spec = scaleSpec(
       widget.type,
       _obj,
       check.value,
       hpaNote: _hpaNote(check.value),
-    ).shownBy((r) => r is ActionFailed && staleObject(r.failure));
+    ).shownBy(
+      (r) =>
+          r is ActionFailed &&
+          (staleObject(r.failure) || r.failure.status == 422),
+    );
+    final seen = _obj;
     setState(() {
       _running = true;
       _problem = null;
@@ -244,10 +253,19 @@ class _ScaleDialogState extends State<ScaleDialog> {
       case ActionDone():
         Navigator.of(context).pop(true);
       case ActionFailed(:final failure) when staleObject(failure):
-        await _reload(
-          '${widget.type.kind} $_name berubah di server sejak dialog dibuka, '
-          'jadi belum di-scale.',
-        );
+        await _reload(_staleNote);
+      case ActionFailed(:final failure) when failure.status == 422:
+        // `test` yang gagal dijawab 422 berpesan umum: pastikan dengan
+        // membaca ulang apakah uid atau jumlah replikanya memang lain.
+        if (!await _confirmStale(failure, seen) && mounted) {
+          await showActionResult(
+            context,
+            spec,
+            r,
+            cluster: widget.session.context.name,
+            production: widget.runner.production,
+          );
+        }
       case ActionUncertain(:final current?):
         _use(
           current,
@@ -260,6 +278,33 @@ class _ScaleDialogState extends State<ScaleDialog> {
       default:
         break;
     }
+  }
+
+  String get _staleNote =>
+      'Jumlah replika ${widget.type.kind} $_name berubah sejak dilihat, jadi '
+      'belum di-scale.';
+
+  /// Galat 422 tanpa keterangan: objek yang uid atau jumlah replikanya kini
+  /// lain dari [seen] berarti berubah (dimuat ulang, true); selain itu galat
+  /// biasa (false) yang ditampilkan pemanggil.
+  Future<bool> _confirmStale(
+    KubeFailure failure,
+    Map<String, dynamic> seen,
+  ) async {
+    final client = widget.session.client;
+    if (client == null) return false;
+    final Map<String, dynamic> latest;
+    try {
+      latest = await client.getJson(
+        widget.type.path(namespace: _namespace, name: _name),
+      );
+    } catch (_) {
+      // Tanpa versi terbaru tidak ada yang bisa dipastikan.
+      return false;
+    }
+    if (!mounted || !scaleStale(failure, seen, latest)) return false;
+    _useLatest(latest, _staleNote);
+    return true;
   }
 
   /// Baca versi terbaru dan jadikan dasar; masukan pengguna tidak diubah.
@@ -278,15 +323,7 @@ class _ScaleDialogState extends State<ScaleDialog> {
         widget.type.path(namespace: _namespace, name: _name),
       );
       if (!mounted) return;
-      final replaced = _uid(latest) != _uid(_obj);
-      _use(
-        latest,
-        replaced
-            ? '${widget.type.kind} $_name sudah diganti objek baru bernama '
-                  'sama sejak dialog dibuka, jadi belum di-scale. Jumlah di '
-                  'atas milik objek baru itu; periksa, lalu scale lagi.'
-            : '$note Periksa jumlahnya, lalu scale lagi.',
-      );
+      _useLatest(latest, note);
     } catch (e) {
       if (!mounted) return;
       final f = e is KubeFailure ? e : describeKubeError(e);
@@ -296,6 +333,20 @@ class _ScaleDialogState extends State<ScaleDialog> {
             : '$note Versi terbarunya tidak bisa dibaca: ${f.message}',
       );
     }
+  }
+
+  /// Jadikan [latest] dasar, dengan pita yang menyebut objek baru bila
+  /// uid-nya lain.
+  void _useLatest(Map<String, dynamic> latest, String note) {
+    final replaced = _uid(latest) != _uid(_obj);
+    _use(
+      latest,
+      replaced
+          ? '${widget.type.kind} $_name sudah diganti objek baru bernama '
+                'sama sejak dilihat, jadi belum di-scale. Jumlah di atas milik '
+                'objek baru itu; periksa, lalu scale lagi.'
+          : '$note Periksa jumlahnya, lalu scale lagi.',
+    );
   }
 
   static Object? _uid(Map<String, dynamic> o) =>

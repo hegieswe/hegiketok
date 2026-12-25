@@ -12,15 +12,22 @@
 //   sebagai prasyarat (bukan resourceVersion: status rollout terus
 //   mengubahnya). Objek pengganti bernama sama punya uid lain; API server
 //   menolaknya dengan 422 "field is immutable", yang dipetakan ke conflict.
-// - Scale: merge patch ke subresource `scale`. resourceVersion-nya diambil
-//   dari objek yang dilihat, bukan dari GET `scale` yang baru: Scale adalah
-//   tampilan objek yang sama dengan resourceVersion yang sama, dan GET baru
-//   justru akan menerima perubahan yang belum dilihat pengguna.
-// - Rollback: JSON patch `test /metadata/resourceVersion` lalu
-//   `replace /spec/template` dengan template ReplicaSet revisi tujuan tanpa
-//   label `pod-template-hash`. `test` yang gagal dijawab API server dengan
-//   422 berpesan umum (dicek di lab), jadi dialognya memastikan lewat GET
-//   apakah resourceVersion-nya memang sudah berubah ([rollbackStale]).
+// - Scale: JSON patch ke subresource `scale`: `test /metadata/uid` dan
+//   `test` jumlah replika yang dilihat, lalu `add /spec/replicas`. Bukan
+//   resourceVersion: status rollout terus mengubahnya, jadi scale di
+//   Deployment yang sibuk selalu ditolak walau replikanya tetap. Nilai yang
+//   diuji diambil dari objek yang dilihat, bukan dari GET `scale` yang baru,
+//   yang justru akan menerima perubahan (mis. dari HPA) yang belum dilihat
+//   pengguna. Scale tidak menulis `spec.replicas` bernilai 0 (omitempty,
+//   dicek di lab k3s v1.31.5), jadi dari 0 yang diuji `spec` kosong.
+// - Rollback: JSON patch `test` atas uid, anotasi revisi, dan template pod
+//   yang dilihat, lalu `replace /spec/template` dengan template ReplicaSet
+//   revisi tujuan tanpa label `pod-template-hash`. Anotasi lain dan status
+//   yang berubah tidak menolaknya.
+//
+// `test` yang gagal dijawab API server dengan 422 berpesan umum tanpa
+// rincian (dicek di lab), jadi dialognya memastikan lewat GET ulang apakah
+// nilai yang diuji memang sudah lain ([scaleStale], [rollbackStale]).
 import 'kube_client.dart';
 import 'kube_errors.dart';
 import 'kube_yaml.dart' show toYaml;
@@ -38,6 +45,9 @@ const _changeCause = 'kubernetes.io/change-cause';
 
 /// [_changeCause] sebagai bagian jalur JSON patch ("/" ditulis "~1").
 const _changeCauseJsonPath = 'kubernetes.io~1change-cause';
+
+/// [kRevisionAnnotation] sebagai bagian jalur JSON patch.
+const _revisionJsonPath = 'deployment.kubernetes.io~1revision';
 const _hashLabel = 'pod-template-hash';
 
 // ------------------------------------------------------------------ bantuan
@@ -56,17 +66,8 @@ String? _namespace(Map<String, dynamic> o) {
   return ns is String && ns.isNotEmpty ? ns : null;
 }
 
-/// resourceVersion objek; [ArgumentError] bila tidak ada (tanpanya tidak ada
+/// uid objek; [ArgumentError] bila tidak ada (tanpanya tidak ada
 /// prasyarat, jadi permintaan tidak dibuat).
-String _rv(Map<String, dynamic> o) {
-  final rv = _meta(o)['resourceVersion'];
-  if (rv is! String || rv.isEmpty) {
-    throw ArgumentError('objeknya tidak membawa resourceVersion');
-  }
-  return rv;
-}
-
-/// uid objek; [ArgumentError] bila tidak ada.
 String _uid(Map<String, dynamic> o) {
   final uid = _meta(o)['uid'];
   if (uid is! String || uid.isEmpty) {
@@ -108,13 +109,47 @@ bool _same(Object? a, Object? b) {
 /// (409, uid lain, atau pesan `test` resourceVersion yang dikenali).
 bool staleObject(KubeFailure f) => f.kind == KubeFailureKind.conflict;
 
-/// Rollback ditolak [f] dengan objek yang dikirim ber-resourceVersion
-/// [sentRv]; [latest] Deployment yang dibaca ulang sesudahnya. true = karena
-/// Deployment sudah berubah: 422 (`test` gagal, pesannya umum) dengan
-/// resourceVersion yang kini lain.
-bool rollbackStale(KubeFailure f, String sentRv, Map<String, dynamic> latest) =>
+/// 422 tanpa rincian: jawaban API server untuk operasi `test` JSON patch
+/// yang gagal. Belum berarti berubah; harus dibandingkan dengan GET ulang.
+bool _failedTest(KubeFailure f) => f.status == 422;
+
+bool _otherUid(Map<String, dynamic> seen, Map<String, dynamic> latest) =>
+    _str(_meta(seen)['uid']) != _str(_meta(latest)['uid']);
+
+/// Scale [seen] ditolak [f]; [latest] objek yang dibaca ulang sesudahnya.
+/// true = karena objeknya berubah sejak dilihat: 409, atau 422 (`test`
+/// gagal, pesannya umum) dengan uid atau jumlah replika yang kini lain.
+/// Status dan resourceVersion tidak dibandingkan.
+bool scaleStale(
+  KubeFailure f,
+  Map<String, dynamic> seen,
+  Map<String, dynamic> latest,
+) =>
     staleObject(f) ||
-    (f.status == 422 && _str(_meta(latest)['resourceVersion']) != sentRv);
+    (_failedTest(f) &&
+        (_otherUid(seen, latest) ||
+            currentReplicas(seen) != currentReplicas(latest)));
+
+/// Rollback [seen] ditolak [f]; [latest] Deployment yang dibaca ulang
+/// sesudahnya. true = karena Deployment berubah sejak dilihat: 409, atau 422
+/// (`test` gagal, pesannya umum) dengan uid, revisi, atau template pod yang
+/// kini lain. Status, anotasi lain, dan resourceVersion tidak dibandingkan.
+bool rollbackStale(
+  KubeFailure f,
+  Map<String, dynamic> seen,
+  Map<String, dynamic> latest,
+) =>
+    staleObject(f) ||
+    (_failedTest(f) &&
+        (_otherUid(seen, latest) ||
+            _revision(seen) != _revision(latest) ||
+            !_same(_template(seen), _template(latest))));
+
+String _revision(Map<String, dynamic> o) =>
+    _str(_map(_meta(o)['annotations'])[kRevisionAnnotation]);
+
+Map<String, dynamic> _template(Map<String, dynamic> o) =>
+    _map(_map(o['spec'])['template']);
 
 String _two(int n) => n.toString().padLeft(2, '0');
 
@@ -322,9 +357,10 @@ String hpaWarning(List<String> names, {int? replicas}) {
             'sesuai batas min/max dan bebannya.';
 }
 
-/// Scale [obj] ke [replicas] lewat subresource `scale`, dengan
-/// resourceVersion objek yang dilihat. Ke 0 = destruktif. [hpaNote]:
-/// peringatan HPA (atau bahwa HPA tidak bisa diperiksa) untuk dialognya.
+/// Scale [obj] ke [replicas] lewat subresource `scale`, dengan uid dan
+/// jumlah replika objek yang dilihat sebagai prasyarat. Ke 0 = destruktif.
+/// [hpaNote]: peringatan HPA (atau bahwa HPA tidak bisa diperiksa) untuk
+/// dialognya.
 KubeActionSpec scaleSpec(
   KubeResourceType t,
   Map<String, dynamic> obj,
@@ -348,8 +384,9 @@ KubeActionSpec scaleSpec(
         : 'Jumlah replika $what diubah dari $now menjadi $replicas.',
     details: [
       ?hpaNote,
-      'Bila $what sudah berubah di server sejak dilihat, server menolaknya '
-          'dan tidak ada yang diubah.',
+      'Bila jumlah replika $what berubah sejak dilihat (mis. oleh HPA) '
+          'atau objeknya sudah diganti, server menolaknya dan tidak ada yang '
+          'diubah.',
     ],
     logNote: 'replika $now → $replicas',
     build: () {
@@ -359,10 +396,17 @@ KubeActionSpec scaleSpec(
         namespace: ns,
         name: name,
         subresource: 'scale',
-        body: {
-          'metadata': {'resourceVersion': _rv(obj)},
-          'spec': {'replicas': replicas},
-        },
+        patch: PatchKind.json,
+        body: [
+          {'op': 'test', 'path': '/metadata/uid', 'value': _uid(obj)},
+          // Scale menghilangkan spec.replicas bernilai 0 (omitempty).
+          if (now == 0)
+            {'op': 'test', 'path': '/spec', 'value': <String, dynamic>{}}
+          else
+            {'op': 'test', 'path': '/spec/replicas', 'value': now},
+          // add, bukan replace: dari 0 jalurnya belum ada.
+          {'op': 'add', 'path': '/spec/replicas', 'value': replicas},
+        ],
       );
     },
   );
@@ -490,8 +534,9 @@ List<DiffLine> rollbackDiff(Map<String, dynamic> deployment, Revision to) =>
       toYaml(to.template),
     );
 
-/// Rollback [deployment] ke revisi [to]: JSON patch `test`
-/// `/metadata/resourceVersion` lalu `replace` `/spec/template`. Destruktif:
+/// Rollback [deployment] ke revisi [to]: JSON patch `test` uid, anotasi
+/// revisi, dan template pod yang dilihat, lalu `replace` `/spec/template`.
+/// Destruktif:
 /// template yang sedang berjalan diganti. [type]: tipe Deployment dari
 /// discovery; null = dari `apiVersion` objeknya (bawaan `apps/v1`).
 KubeActionSpec rollbackSpec(
@@ -516,8 +561,9 @@ KubeActionSpec rollbackSpec(
     details: [
       if (to.images.isNotEmpty) 'Image: ${to.images.join(', ')}.',
       if (to.changeCause case final c?) 'Catatan perubahan revisi itu: $c',
-      'Bila Deployment $name sudah berubah di server sejak dialog dibuka, '
-          'server menolaknya dan tidak ada yang diubah.',
+      'Bila revisi atau template pod Deployment $name berubah sejak '
+          'dilihat, atau Deployment-nya sudah diganti, server menolaknya dan '
+          'tidak ada yang diubah.',
     ],
     diff: rollbackDiff(deployment, to),
     logNote: 'ke revisi ${to.number} (${to.replicaSet})',
@@ -526,33 +572,37 @@ KubeActionSpec rollbackSpec(
         throw ArgumentError(why);
       }
       if (rollbackRefusal(to) case final why?) throw ArgumentError(why);
-      final annotations = _map(deployment['metadata'])['annotations'];
+      final revision = _revision(deployment);
+      if (revision.isEmpty) {
+        throw ArgumentError('Deployment-nya tidak membawa anotasi revisi');
+      }
       return MutationRequest.patch(
         type!,
         namespace: ns,
         name: name,
         patch: PatchKind.json,
         body: [
+          {'op': 'test', 'path': '/metadata/uid', 'value': _uid(deployment)},
           {
             'op': 'test',
-            'path': '/metadata/resourceVersion',
-            'value': _rv(deployment),
+            'path': '/metadata/annotations/$_revisionJsonPath',
+            'value': revision,
+          },
+          {
+            'op': 'test',
+            'path': '/spec/template',
+            'value': _template(deployment),
           },
           {'op': 'replace', 'path': '/spec/template', 'value': to.template},
           // Seperti kubectl rollout undo: catatan perubahan revisi itu ikut,
-          // jadi riwayat rollout menyebut asal templatenya.
+          // jadi riwayat rollout menyebut asal templatenya. Blok anotasinya
+          // pasti ada: anotasi revisi sudah diuji di atas.
           if (to.changeCause case final c?)
-            annotations is Map
-                ? {
-                    'op': 'add',
-                    'path': '/metadata/annotations/$_changeCauseJsonPath',
-                    'value': c,
-                  }
-                : {
-                    'op': 'add',
-                    'path': '/metadata/annotations',
-                    'value': {_changeCause: c},
-                  },
+            {
+              'op': 'add',
+              'path': '/metadata/annotations/$_changeCauseJsonPath',
+              'value': c,
+            },
         ],
       );
     },

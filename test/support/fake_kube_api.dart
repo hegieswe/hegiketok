@@ -18,7 +18,8 @@
 // - Permintaan pengubah (`mutations`): POST (buat objek, eviction), PUT,
 //   PATCH (merge, JSON patch, strategic), DELETE, dengan `dryRun=All`,
 //   prasyarat `resourceVersion`/`uid` (409, pesan seperti di lab),
-//   subresource `scale`, finalizer (DELETE hanya mengisi
+//   subresource `scale` (`spec.replicas` 0 tidak ditulis, seperti API
+//   server), finalizer (DELETE hanya mengisi
 //   `deletionTimestamp`),
 //   `rejectNextMutation` (mis. 422, 429), `mutationWarnings` (header
 //   `Warning`), dan `dropNextMutationAfterBody` (putus setelah body diterima).
@@ -1220,6 +1221,11 @@ class FakeKubeApi {
       return _status(res, 405, 'MethodNotAllowed', 'method not allowed');
     }
     final scale = p.sub == 'scale';
+    // Scale (autoscaling/v1) menulis spec.replicas dengan omitempty: bernilai
+    // 0 tidak ada di JSON-nya (dicek di lab k3s v1.31.5, 25 Des 2026).
+    Map<String, dynamic> scaleSpecOf(Object? replicas) => {
+      if (replicas != 0) 'replicas': replicas,
+    };
     final ephemeral =
         p.sub == 'ephemeralcontainers' &&
         p.type.plural == 'pods' &&
@@ -1238,7 +1244,7 @@ class FakeKubeApi {
               'resourceVersion': meta['resourceVersion'],
               'uid': meta['uid'],
             },
-            'spec': {'replicas': current['spec']?['replicas'] ?? 0},
+            'spec': scaleSpecOf(current['spec']?['replicas'] ?? 0),
           }
         : _withKind(p.type, current);
     Object? next;
@@ -1348,7 +1354,7 @@ class FakeKubeApi {
         ? (jsonDecode(jsonEncode(current)) as Map<String, dynamic>
             ..['spec'] = {
               ...?(current['spec'] as Map?)?.cast<String, dynamic>(),
-              'replicas': (next['spec'] as Map?)?['replicas'],
+              'replicas': (next['spec'] as Map?)?['replicas'] ?? 0,
             })
         : (Map<String, dynamic>.from(next)
             ..remove('kind')
@@ -1387,7 +1393,7 @@ class FakeKubeApi {
         ...view['metadata'] as Map,
         'resourceVersion': m['resourceVersion'],
       },
-      'spec': {'replicas': stored['spec']?['replicas']},
+      'spec': scaleSpecOf(stored['spec']?['replicas'] ?? 0),
     });
   }
 

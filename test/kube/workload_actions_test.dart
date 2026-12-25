@@ -1,7 +1,8 @@
 // Spec aksi workload (murni): restart rollout, scale, dan rollback
-// Deployment. Bentuk permintaan, prasyarat resourceVersion, jenis aksi
-// (pengubah/destruktif), alasan tidak tersedia, revisi dari ReplicaSet milik
-// Deployment, dan template rollback tanpa label pod-template-hash.
+// Deployment. Bentuk permintaan, prasyarat (uid dan nilai yang dilihat),
+// jenis aksi (pengubah/destruktif), alasan tidak tersedia, revisi dari
+// ReplicaSet milik Deployment, dan template rollback tanpa label
+// pod-template-hash.
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -294,8 +295,8 @@ void main() {
       }
     });
 
-    test('merge patch ke subresource scale berisi spec.replicas dan '
-        'metadata.resourceVersion objek yang dilihat', () {
+    test('JSON patch ke subresource scale: test uid dan replika yang '
+        'dilihat, lalu spec.replicas baru; tanpa resourceVersion', () {
       for (final t in [
         _deployments,
         _statefulSets,
@@ -307,33 +308,54 @@ void main() {
         expect(s.action, KubeAction.mutate, reason: t.kind);
         expect(s.verb, 'patch');
         expect(r.method, 'PATCH');
-        expect(r.patch, PatchKind.merge);
+        expect(r.patch, PatchKind.json);
         expect(r.subresource, 'scale');
         expect(r.type, t);
-        expect(_body(s), {
-          'metadata': {'resourceVersion': '41'},
-          'spec': {'replicas': 5},
-        });
+        expect(_ops(s), [
+          {'op': 'test', 'path': '/metadata/uid', 'value': 'dep-uid'},
+          {'op': 'test', 'path': '/spec/replicas', 'value': 2},
+          {'op': 'add', 'path': '/spec/replicas', 'value': 5},
+        ]);
+        expect(r.bodyText, isNot(contains('resourceVersion')));
         expect(s.title, 'Scale ${t.kind} api ke 5');
         expect(s.summary, contains('2'));
         expect(s.summary, contains('5'));
       }
     });
 
+    test('dari 0: Scale tidak menulis spec.replicas 0 (omitempty, dicek di '
+        'lab), jadi yang diuji spec kosong', () {
+      expect(_ops(scaleSpec(_deployments, _workload(replicas: 0), 2)), [
+        {'op': 'test', 'path': '/metadata/uid', 'value': 'dep-uid'},
+        {'op': 'test', 'path': '/spec', 'value': <String, dynamic>{}},
+        {'op': 'add', 'path': '/spec/replicas', 'value': 2},
+      ]);
+    });
+
     test('scale ke 0 adalah aksi destruktif', () {
       final s = scaleSpec(_deployments, _workload(), 0);
       expect(s.action, KubeAction.destructive);
-      expect(_body(s)['spec'], {'replicas': 0});
+      expect(_ops(s).last, {'op': 'add', 'path': '/spec/replicas', 'value': 0});
       expect(s.summary, contains('dihentikan'));
     });
 
-    test('nilai negatif atau tanpa resourceVersion: tidak bisa dibuat', () {
+    test('nilai negatif atau tanpa uid: tidak bisa dibuat; tanpa '
+        'resourceVersion tetap bisa', () {
       expect(
         () => scaleSpec(_deployments, _workload(), -1).build(),
         throwsArgumentError,
       );
-      final o = _workload()..['metadata'].remove('resourceVersion');
+      final o = _workload()..['metadata'].remove('uid');
       expect(() => scaleSpec(_deployments, o, 3).build(), throwsArgumentError);
+      final noRv = _workload()..['metadata'].remove('resourceVersion');
+      scaleSpec(_deployments, noRv, 3).build();
+    });
+
+    test('akibatnya menyebut replika yang berubah sejak dilihat', () {
+      expect(
+        scaleSpec(_deployments, _workload(), 3).details.last,
+        contains('berubah sejak dilihat'),
+      );
     });
 
     test('peringatan HPA ikut di akibatnya', () {
@@ -506,8 +528,8 @@ void main() {
       expect(rollbackRefusal(revs.firstWhere((r) => r.number == 1)), isNull);
     });
 
-    test('JSON patch: test resourceVersion dulu, lalu replace /spec/template; '
-        'destruktif', () {
+    test('JSON patch: test uid, revisi, dan template yang dilihat, lalu '
+        'replace /spec/template; destruktif; tanpa resourceVersion', () {
       final dep = _workload(rv: '77');
       final to = revisionsOf(dep, replicaSets).firstWhere((r) => r.number == 2);
       final s = rollbackSpec(dep, to);
@@ -521,7 +543,17 @@ void main() {
       expect(r.namespace, 'shop');
       final ops = _ops(s);
       expect(ops, [
-        {'op': 'test', 'path': '/metadata/resourceVersion', 'value': '77'},
+        {'op': 'test', 'path': '/metadata/uid', 'value': 'dep-uid'},
+        {
+          'op': 'test',
+          'path': '/metadata/annotations/deployment.kubernetes.io~1revision',
+          'value': '3',
+        },
+        {
+          'op': 'test',
+          'path': '/spec/template',
+          'value': dep['spec']['template'],
+        },
         {'op': 'replace', 'path': '/spec/template', 'value': to.template},
         {
           'op': 'add',
@@ -529,8 +561,10 @@ void main() {
           'value': 'naik ke 1.25',
         },
       ]);
+      expect(r.bodyText, isNot(contains('resourceVersion')));
       expect(s.title, 'Rollback Deployment api ke revisi 2');
       expect(s.summary, contains('api-222'));
+      expect(s.details.last, contains('berubah sejak dilihat'));
     });
 
     test('diff template: dari template sekarang ke revisi yang dipilih', () {
@@ -565,20 +599,12 @@ void main() {
       rollbackProbeSpec(_deployments, _workload()).build();
     });
 
-    test('catatan perubahan: tanpa anotasi di Deployment, blok anotasinya '
-        'dibuat; revisi tanpa catatan tidak menambah apa-apa', () {
-      final dep = _workload(revision: null)..['metadata'].remove('annotations');
-      final r2 = revisionsOf(dep, replicaSets).firstWhere((r) => r.number == 2);
-      expect(_ops(rollbackSpec(dep, r2)).last, {
-        'op': 'add',
-        'path': '/metadata/annotations',
-        'value': {'kubernetes.io/change-cause': 'naik ke 1.25'},
-      });
+    test('revisi tanpa catatan perubahan tidak menambah apa-apa', () {
       final r1 = revisionsOf(
         _workload(),
         replicaSets,
       ).firstWhere((r) => r.number == 1);
-      expect(_ops(rollbackSpec(_workload(), r1)), hasLength(2));
+      expect(_ops(rollbackSpec(_workload(), r1)), hasLength(4));
     });
 
     test('revisi aktif tidak bisa dijadikan tujuan rollback', () {
@@ -587,10 +613,18 @@ void main() {
       expect(() => rollbackSpec(dep, cur).build(), throwsArgumentError);
     });
 
-    test('Deployment tanpa resourceVersion: permintaan tidak bisa dibuat', () {
-      final dep = _workload()..['metadata'].remove('resourceVersion');
-      final to = revisionsOf(dep, replicaSets).firstWhere((r) => r.number == 1);
-      expect(() => rollbackSpec(dep, to).build(), throwsArgumentError);
+    test('Deployment tanpa uid atau tanpa anotasi revisi: permintaan tidak '
+        'bisa dibuat; tanpa resourceVersion tetap bisa', () {
+      final to = revisionsOf(
+        _workload(),
+        replicaSets,
+      ).firstWhere((r) => r.number == 1);
+      final noUid = _workload()..['metadata'].remove('uid');
+      expect(() => rollbackSpec(noUid, to).build(), throwsArgumentError);
+      final noRev = _workload(revision: null);
+      expect(() => rollbackSpec(noRev, to).build(), throwsArgumentError);
+      final noRv = _workload()..['metadata'].remove('resourceVersion');
+      rollbackSpec(noRv, to).build();
     });
   });
 
@@ -606,20 +640,67 @@ void main() {
       );
     });
 
-    test('rollback: 422 berpesan umum dipastikan lewat resourceVersion '
-        'terbaru', () {
-      final generic = KubeFailure(
-        KubeFailureKind.other,
-        'Server menolak permintaan: the server rejected our request due to '
-        'an error in our request',
-        status: 422,
+    final generic = KubeFailure(
+      KubeFailureKind.other,
+      'Server menolak permintaan: the server rejected our request due to '
+      'an error in our request',
+      status: 422,
+    );
+    final invalid = KubeFailure(KubeFailureKind.other, 'x', status: 400);
+    final conflict = KubeFailure(KubeFailureKind.conflict, 'x', status: 409);
+
+    test('scale: 422 berpesan umum dipastikan lewat uid dan replika '
+        'terbaru, bukan resourceVersion', () {
+      final seen = _workload(rv: '41');
+      // Hanya status/resourceVersion yang berubah: bukan karena berubah.
+      expect(
+        scaleStale(generic, seen, _workload(rv: '42')..['status'] = {'x': 1}),
+        isFalse,
       );
-      expect(rollbackStale(generic, '41', _workload(rv: '42')), isTrue);
-      expect(rollbackStale(generic, '41', _workload(rv: '41')), isFalse);
-      final invalid = KubeFailure(KubeFailureKind.other, 'x', status: 400);
-      expect(rollbackStale(invalid, '41', _workload(rv: '42')), isFalse);
-      final conflict = KubeFailure(KubeFailureKind.conflict, 'x', status: 409);
-      expect(rollbackStale(conflict, '41', _workload(rv: '41')), isTrue);
+      expect(scaleStale(generic, seen, _workload(replicas: 4)), isTrue);
+      expect(
+        scaleStale(generic, seen, _workload()..['metadata']['uid'] = 'baru'),
+        isTrue,
+      );
+      expect(scaleStale(invalid, seen, _workload(replicas: 4)), isFalse);
+      expect(scaleStale(conflict, seen, _workload()), isTrue);
+    });
+
+    test('rollback: 422 berpesan umum dipastikan lewat uid, revisi, dan '
+        'template terbaru, bukan resourceVersion', () {
+      final seen = _workload(rv: '41');
+      // Anotasi lain, status, dan resourceVersion berubah: bukan karena
+      // berubah.
+      final other = _workload(rv: '42')
+        ..['metadata']['annotations']['orang-lain'] = 'ubah'
+        ..['status'] = {'replicas': 2};
+      expect(rollbackStale(generic, seen, other), isFalse);
+      expect(rollbackStale(generic, seen, _workload(revision: '4')), isTrue);
+      expect(
+        rollbackStale(
+          generic,
+          seen,
+          _workload(
+            template: {
+              'metadata': {
+                'labels': {'app': 'api'},
+              },
+              'spec': {
+                'containers': [
+                  {'name': 'app', 'image': 'nginx:1.28'},
+                ],
+              },
+            },
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        rollbackStale(generic, seen, _workload()..['metadata']['uid'] = 'baru'),
+        isTrue,
+      );
+      expect(rollbackStale(invalid, seen, _workload(revision: '4')), isFalse);
+      expect(rollbackStale(conflict, seen, _workload()), isTrue);
     });
   });
 }

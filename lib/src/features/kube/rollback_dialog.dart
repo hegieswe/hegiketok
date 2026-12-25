@@ -3,9 +3,11 @@
 // tidak bisa dipilih, diff template pod sekarang → revisi tujuan, lalu
 // dijalankan lewat ActionRunner sebagai aksi destruktif.
 //
-// Prasyarat resourceVersion Deployment saat dialog dibuka (JSON patch
-// `test`): bila Deployment berubah di server sejak itu, server menolaknya,
-// lalu Deployment dan daftar revisinya dimuat ulang dan diff dihitung lagi.
+// Prasyarat dari Deployment yang dilihat (JSON patch `test` atas uid,
+// revisi, dan template pod): bila salah satunya berubah di server sejak
+// itu, server menolaknya, lalu Deployment dan daftar revisinya dimuat ulang
+// dan diff dihitung lagi. Status dan anotasi lain yang berubah tidak
+// menolaknya.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -184,7 +186,7 @@ class _RollbackDialogState extends State<RollbackDialog> {
           r is ActionFailed &&
           (staleObject(r.failure) || r.failure.status == 422),
     );
-    final sentRv = _meta('resourceVersion') ?? '';
+    final seen = _deployment;
     setState(() => _running = true);
     final ActionResult r;
     try {
@@ -197,11 +199,11 @@ class _RollbackDialogState extends State<RollbackDialog> {
       case ActionDone():
         Navigator.of(context).pop(true);
       case ActionFailed(:final failure) when staleObject(failure):
-        await _reload(_staleNote);
+        await _reload(seen);
       case ActionFailed(:final failure) when failure.status == 422:
-        // `test` resourceVersion yang gagal dijawab 422 berpesan umum:
-        // pastikan dengan membaca ulang apakah Deployment-nya berubah.
-        if (!await _confirmStale(failure, sentRv) && mounted) {
+        // `test` yang gagal dijawab 422 berpesan umum: pastikan dengan
+        // membaca ulang apakah uid, revisi, atau template-nya memang lain.
+        if (!await _confirmStale(failure, seen) && mounted) {
           await showActionResult(
             context,
             spec,
@@ -224,15 +226,27 @@ class _RollbackDialogState extends State<RollbackDialog> {
     }
   }
 
-  String get _staleNote =>
-      'Deployment $_name berubah di server sejak dialog dibuka, jadi '
-      'rollback belum dijalankan. Daftar revisi dan diff di bawah sudah '
-      'dimuat ulang; periksa, lalu rollback lagi.';
+  /// Pesan untuk Deployment [seen] yang ditolak karena kini [latest].
+  String _staleNote(Map<String, dynamic> seen, Map<String, dynamic> latest) =>
+      _uidOf(seen) != _uidOf(latest)
+      ? 'Deployment $_name sudah diganti objek baru bernama sama sejak '
+            'dilihat, jadi rollback belum dijalankan. Daftar revisi dan diff '
+            'di bawah milik objek baru itu; periksa, lalu rollback lagi.'
+      : 'Deployment $_name berubah sejak dilihat (revisi atau template '
+            'pod-nya lain), jadi rollback belum dijalankan. Daftar revisi dan '
+            'diff di bawah sudah dimuat ulang; periksa, lalu rollback lagi.';
 
-  /// Galat 422 tanpa keterangan: Deployment yang resourceVersion-nya sudah
-  /// lain dari yang dikirim berarti berubah (dimuat ulang, true); selain itu
-  /// galat biasa (false) yang ditampilkan pemanggil, tanpa memuat ulang.
-  Future<bool> _confirmStale(KubeFailure failure, String sentRv) async {
+  static Object? _uidOf(Map<String, dynamic> o) =>
+      (o['metadata'] as Map?)?['uid'];
+
+  /// Galat 422 tanpa keterangan: Deployment yang uid, revisi, atau
+  /// template-nya kini lain dari [seen] berarti berubah (dimuat ulang,
+  /// true); selain itu galat biasa (false) yang ditampilkan pemanggil, tanpa
+  /// memuat ulang.
+  Future<bool> _confirmStale(
+    KubeFailure failure,
+    Map<String, dynamic> seen,
+  ) async {
     final client = widget.session.client;
     if (client == null) return false;
     final Map<String, dynamic> latest;
@@ -244,12 +258,13 @@ class _RollbackDialogState extends State<RollbackDialog> {
       // Tanpa versi terbaru tidak ada yang bisa dipastikan.
       return false;
     }
-    if (!mounted || !rollbackStale(failure, sentRv, latest)) return false;
-    _use(latest, _staleNote);
+    if (!mounted || !rollbackStale(failure, seen, latest)) return false;
+    _use(latest, _staleNote(seen, latest));
     return true;
   }
 
-  Future<void> _reload(String note) async {
+  /// 409: Deployment berubah atau diganti sejak [seen]; muat ulang.
+  Future<void> _reload(Map<String, dynamic> seen) async {
     final client = widget.session.client;
     if (client == null) {
       setState(
@@ -264,7 +279,7 @@ class _RollbackDialogState extends State<RollbackDialog> {
         widget.type.path(namespace: _namespace, name: _name),
       );
       if (!mounted) return;
-      _use(latest, note);
+      _use(latest, _staleNote(seen, latest));
     } catch (e) {
       if (!mounted) return;
       final f = e is KubeFailure ? e : describeKubeError(e);

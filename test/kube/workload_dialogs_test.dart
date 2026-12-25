@@ -585,14 +585,11 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('scale ke 3: subresource scale, dry-run lalu nyata, '
-        'resourceVersion, tercatat; dialog tertutup', (tester) async {
+    testWidgets('scale ke 3: subresource scale, dry-run lalu nyata, JSON '
+        'patch test uid + replika yang dilihat, tercatat; dialog tertutup', (
+      tester,
+    ) async {
       await start(tester);
-      final rv = api.object(
-        _deployments,
-        'shop',
-        'api',
-      )!['metadata']['resourceVersion'];
       await open(tester);
       await enter(tester, '3');
       await tester.tap(find.byKey(const Key('kube.scale.submit')));
@@ -606,11 +603,12 @@ void main() {
       expect(dry().single.uri.path, endsWith('/deployments/api/scale'));
       final m = real().single;
       expect(m.uri.path, endsWith('/deployments/api/scale'));
-      expect(m.contentType, 'application/merge-patch+json');
-      expect(jsonDecode(m.body), {
-        'metadata': {'resourceVersion': rv},
-        'spec': {'replicas': 3},
-      });
+      expect(m.contentType, 'application/json-patch+json');
+      expect(jsonDecode(m.body), [
+        {'op': 'test', 'path': '/metadata/uid', 'value': 'dep-uid'},
+        {'op': 'test', 'path': '/spec/replicas', 'value': 2},
+        {'op': 'add', 'path': '/spec/replicas', 'value': 3},
+      ]);
       expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 3);
       final log = logLines();
       expect(log.where((l) => l['outcome'] == 'succeeded'), hasLength(2));
@@ -789,8 +787,83 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Deployment berubah sejak dialog dibuka → 409, jumlah '
-        'sekarang dimuat ulang, scale bisa diulang', (tester) async {
+    testWidgets('hanya status yang berubah sejak dialog dibuka '
+        '(resourceVersion lain): scale tetap diterapkan', (tester) async {
+      await start(tester);
+      await open(tester);
+      final rv = api.object(
+        _deployments,
+        'shop',
+        'api',
+      )!['metadata']['resourceVersion'];
+      // Controller memperbarui status rollout selagi dialog terbuka.
+      api.emit(
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!
+          ..['status'] = {'replicas': 2, 'readyReplicas': 1},
+      );
+      expect(
+        api.object(_deployments, 'shop', 'api')!['metadata']['resourceVersion'],
+        isNot(rv),
+      );
+      await enter(tester, '3');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await confirmBothSteps(tester);
+      await waitGone(tester, const Key('kube.scale.dialog'), 'tertutup');
+      expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 3);
+      await stop(tester);
+    });
+
+    testWidgets('dari 0: Scale tanpa spec.replicas (seperti API server), '
+        'scale ke 2 tetap diterapkan', (tester) async {
+      await start(
+        tester,
+        seed: (a) => a.addObjects(_deployments, [
+          _deployment()..['spec']['replicas'] = 0,
+        ]),
+      );
+      await open(tester);
+      await enter(tester, '2');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await confirmBothSteps(tester);
+      await waitGone(tester, const Key('kube.scale.dialog'), 'tertutup');
+      expect(jsonDecode(real().single.body)[1], {
+        'op': 'test',
+        'path': '/spec',
+        'value': <String, dynamic>{},
+      });
+      expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 2);
+      await stop(tester);
+    });
+
+    testWidgets('422 pesan umum tetapi replika tidak berubah → galat biasa, '
+        'tanpa pita konflik', (tester) async {
+      await start(tester);
+      await open(tester);
+      api.rejectNextMutation(
+        422,
+        'Invalid',
+        'the server rejected our request due to an error in our request',
+        details: const {},
+      );
+      await enter(tester, '3');
+      await tester.tap(find.byKey(const Key('kube.scale.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.action.result'), 'ditolak');
+      await tester.tap(find.byKey(const Key('kube.action.resultClose')));
+      await pumpReal(tester, 20);
+      expect(find.byKey(const Key('kube.scale.conflict')), findsNothing);
+      expect(find.byKey(const Key('kube.scale.dialog')), findsOneWidget);
+      expect(real(), isEmpty);
+      await tester.tap(find.byKey(const Key('kube.scale.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('replika berubah sejak dialog dibuka (mis. HPA) → 422 pesan '
+        'umum, dipastikan lewat GET, jumlah sekarang dimuat ulang, scale bisa '
+        'diulang', (tester) async {
       await start(tester);
       await open(tester);
       // Orang lain men-scale ke 4 selagi dialog terbuka.
@@ -805,7 +878,9 @@ void main() {
       await waitFor(tester, const Key('kube.scale.conflict'), 'konflik');
       expect(find.byKey(const Key('kube.action.result')), findsNothing);
       expect(real(), isEmpty);
+      expect(dry().single.contentType, 'application/json-patch+json');
       expect(find.byKey(const Key('kube.scale.dialog')), findsOneWidget);
+      expect(find.textContaining('berubah sejak dilihat'), findsOneWidget);
       expect(find.textContaining('sekarang 4'), findsWidgets);
       expect(api.object(_deployments, 'shop', 'api')!['spec']['replicas'], 4);
       // Ulangi dengan versi terbaru: berhasil.
@@ -904,11 +979,6 @@ void main() {
     testWidgets('pilih revisi 2: diff template tampil; rollback lewat '
         'dry-run (tegas) lalu JSON patch test + replace', (tester) async {
       await start(tester);
-      final rv = api.object(
-        _deployments,
-        'shop',
-        'api',
-      )!['metadata']['resourceVersion'];
       await open(tester);
       await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
       await tester.pump();
@@ -943,14 +1013,22 @@ void main() {
       expect(m.contentType, 'application/json-patch+json');
       expect(m.uri.path, endsWith('/deployments/api'));
       final ops = jsonDecode(m.body) as List;
-      expect(ops[0], {
-        'op': 'test',
-        'path': '/metadata/resourceVersion',
-        'value': rv,
-      });
-      expect(ops[1]['op'], 'replace');
-      expect(ops[1]['path'], '/spec/template');
-      expect(ops[1]['value'], _template('nginx:1.25'));
+      expect(ops.take(3), [
+        {'op': 'test', 'path': '/metadata/uid', 'value': 'dep-uid'},
+        {
+          'op': 'test',
+          'path': '/metadata/annotations/deployment.kubernetes.io~1revision',
+          'value': '3',
+        },
+        {
+          'op': 'test',
+          'path': '/spec/template',
+          'value': _template('nginx:1.27'),
+        },
+      ]);
+      expect(ops[3]['op'], 'replace');
+      expect(ops[3]['path'], '/spec/template');
+      expect(ops[3]['value'], _template('nginx:1.25'));
       expect(
         api.object(_deployments, 'shop', 'api')!['spec']['template'],
         _template('nginx:1.25'),
@@ -967,9 +1045,56 @@ void main() {
       await stop(tester);
     });
 
-    testWidgets('Deployment berubah sejak dialog dibuka → 422 pesan umum '
-        '(seperti API server), dipastikan lewat GET resourceVersion, daftar '
-        'revisi dimuat ulang', (tester) async {
+    testWidgets('hanya status dan anotasi lain yang berubah sejak dialog '
+        'dibuka: rollback tetap diterapkan', (tester) async {
+      await start(tester);
+      await open(tester);
+      api.emit(
+        _deployments,
+        api.object(_deployments, 'shop', 'api')!
+          ..['metadata']['annotations']['orang-lain'] = 'ubah'
+          ..['status'] = {'replicas': 2, 'readyReplicas': 1},
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await confirmBothSteps(tester);
+      await waitGone(tester, const Key('kube.rollback.dialog'), 'tertutup');
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template'],
+        _template('nginx:1.25'),
+      );
+      await stop(tester);
+    });
+
+    testWidgets('Deployment diganti objek baru bernama sama (uid lain) → '
+        'ditolak, pita konflik, tidak ada yang diterapkan', (tester) async {
+      await start(tester);
+      await open(tester);
+      final old = api.object(_deployments, 'shop', 'api')!;
+      api.emit(_deployments, old, event: 'DELETED');
+      api.emit(_deployments, old..['metadata']['uid'] = 'uid-baru');
+      await tester.tap(find.byKey(const Key('kube.rollback.rev.2')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('kube.rollback.submit')));
+      await waitFor(tester, const Key('kube.action.dialog'), 'dialog izin');
+      await tester.tap(find.byKey(const Key('kube.action.confirm')));
+      await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
+      expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(find.textContaining('diganti objek baru'), findsOneWidget);
+      expect(real(), isEmpty);
+      expect(
+        api.object(_deployments, 'shop', 'api')!['spec']['template'],
+        _template('nginx:1.27'),
+      );
+      await tester.tap(find.byKey(const Key('kube.rollback.cancel')));
+      await tester.pumpAndSettle();
+      await stop(tester);
+    });
+
+    testWidgets('revisi berubah sejak dialog dibuka → 422 pesan umum '
+        '(seperti API server), dipastikan lewat GET revisi dan template, '
+        'daftar revisi dimuat ulang', (tester) async {
       await start(tester);
       await open(tester);
       // Rollout lain selagi dialog terbuka: revisi 4 jadi aktif.
@@ -985,6 +1110,7 @@ void main() {
       await tester.tap(find.byKey(const Key('kube.action.confirm')));
       await waitFor(tester, const Key('kube.rollback.conflict'), 'konflik');
       expect(find.byKey(const Key('kube.action.result')), findsNothing);
+      expect(find.textContaining('berubah sejak dilihat'), findsOneWidget);
       expect(dry().single.uri.path, endsWith('/deployments/api'));
       expect(real(), isEmpty);
       await waitFor(tester, const Key('kube.rollback.rev.4'), 'revisi baru');
