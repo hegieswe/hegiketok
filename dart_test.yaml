@@ -2,3 +2,7 @@
 # hegi-uji-aksi); jalankan sendiri, tidak bersamaan dengan tes lab lain.
 tags:
   lab-aksi:
+  # probe: probe regresi yang berat (mis. pty_reader_thread_test); dilewati
+  # suite biasa. Jalankan dengan --run-skipped -t probe.
+  probe:
+    skip: 'Probe regresi berat; jalankan dengan --run-skipped -t probe.'

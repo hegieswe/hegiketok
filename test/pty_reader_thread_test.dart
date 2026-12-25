@@ -1,6 +1,15 @@
 // flutter_pty 0.4.2 dengan ackRead: utas pembaca menunggu izin sebelum setiap
 // `read`. PTY yang berhenti di tengah keluaran tidak boleh meninggalkan utas
 // itu tertahan selamanya.
+//
+// Probe regresi, bukan bukti drain-nya: di macOS keluarnya shell mencabut
+// tty-nya, jadi tes ini juga lulus tanpa drain di TerminalOutputQueue. Berat
+// (25 × 5 MB lewat xterm), jadi dilewati suite biasa (tag `probe` di
+// dart_test.yaml). Jalankan sendiri:
+//   flutter test --run-skipped -t probe test/pty_reader_thread_test.dart
+@Tags(['probe'])
+library;
+
 import 'dart:io';
 
 import 'package:flutter_pty/flutter_pty.dart';
