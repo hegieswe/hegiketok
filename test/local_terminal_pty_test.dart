@@ -131,12 +131,25 @@ void main() {
       s.dispose();
     });
     await Future<void>.delayed(const Duration(seconds: 1));
+    bool yesRunning() =>
+        Process.runSync('/usr/bin/pgrep', ['-P', '${pty.pid}', 'yes'])
+            .exitCode ==
+        0;
+    expect(yesRunning(), isTrue);
     final w = Stopwatch()..start();
     s.writeInput('\x03');
-    await quiet(s);
+    // Bukti Ctrl-C sampai: `yes` berhenti seketika, berapa pun yang masih
+    // mengantre untuk digambar (masukan tidak ikut dijeda).
+    while (yesRunning()) {
+      if (w.elapsed > const Duration(milliseconds: 1500)) {
+        fail('yes masih berjalan sesudah Ctrl-C');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    // Sisanya (antrean paling banyak 512 K dan isi PTY) tergambar, dengan
+    // batas longgar: menggambar baris sebanyak itu lambat di bawah beban.
+    await quiet(s, seconds: 20);
     final bytesAfter = pty.bytes;
-    // Yang tersisa hanya antrean (paling banyak 512 K) dan isi PTY.
-    expect(w.elapsedMilliseconds, lessThan(1500));
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(pty.bytes, bytesAfter, reason: 'tidak ada keluaran lagi');
   });
