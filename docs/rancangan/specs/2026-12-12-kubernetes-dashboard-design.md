@@ -140,8 +140,10 @@ didapat dengan klien native.
   (`connectionFactory`), dan TLS **tetap diverifikasi terhadap nama host asli
   API server** (bukan 127.0.0.1).
   Keterbatasan macOS: sertifikat server yang berlaku > 825 hari (atau tanpa
-  EKU `serverAuth`) ditolak sistem; app mengatakan sebabnya dan tidak
-  menyiasatinya.
+  EKU `serverAuth`) ditolak sistem; app mengatakan sebabnya. Sejak 25 Des 2026
+  sertifikat yang hanya melanggar aturan 825 hari boleh disematkan sidik
+  jarinya per cluster, dengan konfirmasi; pemeriksaan lainnya tetap dilakukan
+  app sendiri (§11, §12).
   *(Keputusan desain)* Tautan cluster→SSH disimpan di pengaturan app per
   konteks (kunci: path berkas + nama konteks), berisi id host tersimpan
   HegiKetok. Rantai jump host milik host itu ikut berlaku (`buildHostCredentials`
@@ -368,12 +370,12 @@ dengan gelombang perbaikan 25 Des 2026.
 | --- | --- |
 | Semua aksi lewat satu jalur (`ActionRunner`): RBAC → izin sesuai tingkat → catatan aksi → dry-run server → dialog hasil dry-run → permintaan nyata → hasil dicatat. Satu-satunya pintu ke POST (selain `SelfSubjectAccessReview`), PUT, PATCH, dan DELETE adalah `KubeClient.mutate`, yang menolak tanpa izin untuk target yang sama | Satu tempat untuk diperiksa; tombol tidak bisa melompati pengaman |
 | Di Produksi yang diketik adalah **nama objeknya** (pod, Deployment, node; untuk Namespace nama namespace-nya), persis, huruf besar-kecil dibedakan, tanpa isi otomatis. Dialog tetap menampilkan cluster, namespace, jenis, dan nama. Pengecualian: "Jalankan sekarang" meminta nama CronJob-nya ("Ketik nama CronJob"), karena nama Job-nya baru dibuat dengan akhiran acak. Label kolomnya selalu menyebut jenis yang diketik | Spec meminta "nama resource/namespace"; target lengkap terlalu panjang untuk diketik dan mendorong salin-tempel |
-| Dua dialog: langkah 1 persetujuan (klik, konfirmasi tegas, atau ketik nama), langkah 2 hasil dry-run dan peringatan server (pada drain termasuk peringatan dry-run eviction per pod) lalu "terapkan". Nama tidak diketik ulang di langkah 2. Aksi pengubah di Hati-hati jadi dua tekan | Persetujuan harus ada sebelum dry-run dikirim, dan permintaan nyata hanya setelah hasil dry-run dilihat |
+| Dua dialog: langkah 1 persetujuan (klik, konfirmasi tegas, atau ketik nama), langkah 2 hasil dry-run dan peringatan server (pada drain termasuk peringatan dry-run eviction per pod) lalu "terapkan". Nama tidak diketik ulang di langkah 2. Aksi pengubah di Hati-hati jadi dua tekan; dikukuhkan pemilik 25 Des 2026 (§12) | Persetujuan harus ada sebelum dry-run dikirim, dan permintaan nyata hanya setelah hasil dry-run dilihat |
 | "Konfirmasi tegas" di Hati-hati: tombol merah yang menyebut aksinya ("Hapus pod api-0"); Enter tidak pernah mengonfirmasi (fokus awal di Batal atau di kolom nama), Esc selalu membatalkan; ringkasan akibat selalu tampil | Membedakan aksi destruktif tanpa membuat Hati-hati serepot Produksi |
 | Aksi destruktif: hapus, drain, scale ke 0, rollback. Lainnya (edit, restart, scale, cordon/uncordon, suspend/lanjutkan, jalankan Job, container debug) aksi pengubah | Mengikuti §7.2; rollback mengganti template yang sedang berjalan |
 | Setiap aksi dikirim sebagai dry-run server dulu, termasuk hapus dan eviction. Untuk DELETE dan eviction, `dryRun` juga ditulis di body `DeleteOptions` | k3s v1.31.5 mengabaikan `?dryRun=All` pada DELETE yang ber-body dan benar-benar menghapus (ditemukan di lab) |
-| Prasyarat objek: edit, scale, dan hapus memakai `resourceVersion` (hapus juga `uid`); rollback memakai JSON patch `test /metadata/resourceVersion`. Restart, cordon/uncordon, suspend/lanjutkan, container debug, dan eviction memakai `metadata.uid`. "Jalankan sekarang" membaca ulang CronJob tepat sebelum permintaan nyata dan menolak bila uid atau `generation`-nya berubah | Yang pertama mengubah isi yang dilihat pengguna. Yang kedua aditif atau idempoten, sedangkan status objeknya berubah terus, jadi `resourceVersion` akan sering menolak tanpa alasan; uid tetap menolak objek pengganti bernama sama |
-| Penolakan karena objek berubah tidak dinilai dari teks galat server, tetapi dari GET ulang yang membandingkan uid dan `resourceVersion` | Di lab, `test` yang gagal dijawab 422 berpesan umum, dan uid lain dijawab 422 "field is immutable", bukan 409 |
+| Prasyarat objek: edit dan hapus memakai `resourceVersion` (hapus juga `uid`). Scale (sejak 25 Des 2026) memakai JSON patch ke subresource `scale`: `test /metadata/uid`, `test` jumlah replika yang dilihat, lalu `add /spec/replicas`; dari 0 yang diuji `/spec` kosong, karena Scale tidak menulis `replicas` bernilai 0. Rollback (sejak 25 Des 2026) memakai JSON patch `test` atas uid, anotasi `deployment.kubernetes.io/revision`, dan `spec.template` yang dilihat, lalu `replace /spec/template`. Restart, cordon/uncordon, suspend/lanjutkan, container debug, dan eviction memakai `metadata.uid`. "Jalankan sekarang" membaca ulang CronJob tepat sebelum permintaan nyata dan menolak bila uid atau `generation`-nya berubah | Edit dan hapus bergantung pada seluruh isi yang dilihat pengguna. Scale dan rollback hanya bergantung pada nilai yang dilihat (replika; revisi dan template), sedangkan status objeknya berubah terus selama rollout, jadi `resourceVersion` akan sering menolak tanpa alasan. Sisanya aditif atau idempoten. uid tetap menolak objek pengganti bernama sama |
+| Penolakan karena objek berubah tidak dinilai dari teks galat server, tetapi dari GET ulang: untuk edit dan hapus yang dibandingkan uid dan `resourceVersion`, untuk scale uid dan jumlah replika (`scaleStale`), untuk rollback uid, revisi, dan template pod (`rollbackStale`). Status dan `resourceVersion` tidak ikut dibandingkan untuk scale dan rollback | Di lab, `test` yang gagal dijawab 422 berpesan umum, dan uid lain dijawab 422 "field is immutable", bukan 409 |
 | Permintaan pengubah tidak pernah diulang otomatis setelah body mungkin terkirim, juga setelah jawaban 5xx apa pun (termasuk 520 dan 524 dari proxy), kecuali 501, 505, dan 503 yang memberi petunjuk coba lagi. Hasilnya dilaporkan "tidak bisa dipastikan", objeknya dibaca ulang, dan catatan aksi menyimpannya sebagai tidak pasti | Mengulang hapus atau scale bisa menggandakan efek |
 | Catatan aksi gagal ditulis → aksi tidak dijalankan. Bila hasilnya yang gagal dicatat setelah perubahan nyata, hasil itu tetap ditampilkan, dengan peringatan bahwa catatannya tidak lengkap | §7.2 butir 7 berlaku untuk setiap aksi |
 | Catatan aksi memuat kategori galat saja (kode HTTP, jenis, nama field), tidak pernah pesan server atau webhook. Pesan utuhnya hanya tampil di dialog | Pesan server bisa memantulkan nilai yang dikirim, mis. isi Secret |
@@ -438,13 +440,41 @@ dengan gelombang perbaikan 25 Des 2026.
 
 ## 11. Batas yang diketahui
 
-Berlaku per 25 Desember 2026, setelah gelombang perbaikan tahap 3, dan diterima untuk tahap 1 sampai 3. Yang masih
-ingin diperbaiki ada di §12.
+Berlaku per 25 Desember 2026, setelah gelombang perbaikan tahap 3 dan
+keputusan pemilik tanggal yang sama (§12), dan diterima untuk tahap 1 sampai 3.
+Yang masih ingin diperbaiki ada di §12.
 
 ### Koneksi dan jelajah
 
-- macOS menolak sertifikat server yang berlaku lebih dari 825 hari. Cluster
-  seperti itu belum bisa dibuka; app hanya menjelaskan sebabnya.
+- macOS menolak sertifikat server yang berlaku lebih dari 825 hari. Sejak
+  25 Des 2026 sidik jari SHA-256 sertifikat seperti itu bisa disematkan per
+  cluster lewat "Tinjau sertifikat…" di panel gagal tersambung. Sematan hanya
+  mengabaikan aturan 825 hari; sisanya diperiksa app sendiri, dan yang tidak
+  bisa diperiksa ditolak seperti dulu:
+  - Kubeconfig harus memuat CA-nya (`certificate-authority` atau
+    `-data`). Dengan CA sistem saja, sertifikatnya tidak bisa disematkan.
+  - Sertifikat server harus ditandatangani langsung oleh CA di kubeconfig,
+    atau sertifikat itu sendiri ada di sana. Perantara yang tidak ada di
+    kubeconfig tidak didukung, karena Dart hanya memberi sertifikat leaf.
+  - Tanda tangan yang dikenal hanya RSA PKCS#1 v1.5 (paling sedikit 2048 bit)
+    dan ECDSA P-256, P-384, atau P-521, dengan SHA-256, SHA-384, atau SHA-512.
+    SHA-1, RSA-PSS, dan Ed25519 ditolak.
+  - Nama host hanya dicocokkan dengan subjectAltName, tanpa cadangan ke CN, dan
+    EKU harus memuat serverAuth.
+  - Sematan disimpan per berkas kubeconfig, konteks, dan server. Konteks yang
+    pindah server tidak membawa sematannya.
+- Sematan juga membatasi: selama ada sematan, setiap sertifikat lain untuk
+  server cluster itu ditolak, juga sertifikat sah dari CA yang sama, dengan
+  kedua sidik jari ditampilkan. Sertifikat baru yang benar baru diterima
+  setelah sematannya dihapus dengan sengaja di Pengaturan cluster, lalu
+  disematkan lagi bila perlu. Pergantian sertifikat yang wajar karena itu
+  selalu butuh langkah tangan.
+- Pemeriksaan sematan berjalan setelah jabat tangan TLS, karena `dart:io` tidak
+  memberi kait yang lebih awal untuk sertifikat yang diterima platform.
+  Sertifikat pengganti dari CA yang sama karena itu masih sempat menerima
+  sertifikat klien dan tanda tangan CertificateVerify (bila login memakai
+  sertifikat klien) sebelum sambungannya ditolak. Tanda tangan itu terikat ke jabat tangan tersebut; permintaan HTTP
+  dan token tidak pernah terkirim.
 - Tiap namespace yang dipilih memakai satu koneksi watch. Pilihan yang sangat
   banyak bisa mencapai batas berkas terbuka; pemilih hanya memperingatkan.
   Koneksi HTTPS langsung memakai tiga berkas, bukan satu, supaya soketnya selalu
@@ -497,10 +527,21 @@ ingin diperbaiki ada di §12.
   Bila objeknya berubah di server sejak dilihat, walau hanya statusnya, simpan
   atau hapus ditolak; muat ulang lalu ulangi. Pada objek yang sangat sibuk,
   seperti pod yang terus restart, ini bisa perlu menunggu saat tenang.
-- Scale dan rollback juga memakai `resourceVersion` objek saat dialog dibuka.
-  Selama rollout statusnya terus berubah, jadi scale atau rollback bisa ditolak
-  sampai rollout tenang. Restart, cordon/uncordon, suspend/lanjutkan, dan
-  container debug hanya memakai uid dan tidak terpengaruh.
+- Scale dan rollback tidak lagi ditolak karena status objeknya berubah
+  (sejak 25 Des 2026). Scale menguji uid dan jumlah replika yang dilihat;
+  rollback menguji uid, anotasi revisi, dan template pod yang dilihat. Yang
+  ditolak: jumlah replika yang berubah sejak dilihat, juga oleh HPA dan juga
+  bila angkanya kini sama dengan yang diminta; revisi atau template yang
+  berubah; dan objek pengganti bernama sama. Restart, cordon/uncordon,
+  suspend/lanjutkan, dan container debug hanya memakai uid.
+- Subresource Scale tidak menulis `spec.replicas` bernilai 0 (omitempty, dicek
+  di k3s v1.31.5). Dari 0 yang diuji karena itu `spec` Scale yang kosong, dan
+  `replicas` ditulis dengan `add`, bukan `replace`.
+- Rollback menguji seluruh template pod sebagai JSON. Bila sesuatu di antara
+  GET dan PATCH menyusun ulang template secara berbeda, rollback ditolak dan
+  tampil sebagai galat biasa, karena GET ulangnya tampak sama. Lewat jalur
+  JSON app sendiri ini tidak terjadi. Deployment tanpa anotasi revisi tidak bisa
+  di-rollback.
 - Permintaan pengubah tidak pernah diulang otomatis. Bila sambungan putus
   setelah permintaan terkirim, atau server atau proxy menjawab 5xx (selain
   501, 505, dan 503 dengan petunjuk coba lagi), hasilnya dilaporkan "tidak bisa dipastikan" dan
@@ -603,7 +644,10 @@ ingin diperbaiki ada di §12.
 - Forward ke Service atau workload memegang dua sampai tiga watch, juga saat
   diam. Pod yang baru keluar dari Service masih bisa mendapat satu koneksi.
 - Forward ke Pod menambah satu permintaan per koneksi untuk memeriksa uid.
-- Lewat bastion sekitar 1,6 MB/dtk (§12).
+- Lewat bastion tanpa strict key exchange sekitar 1,6 MB/dtk (AES-GCM). Bila
+  bastion mendukung strict kex, dipakai chacha20, yang menurut ukuran
+  sebelumnya sekitar sepuluh kali lebih cepat; lewat port-forward belum
+  diukur ulang. Lihat "SSH" di bawah.
 
 ### Cadangan lewat kubectl
 
@@ -703,6 +747,61 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
 - Satu berkas kecil hanya-baca tanpa kredensial (berkas penutup, §7.4) tetap ada
   di folder data app.
 
+### SSH
+
+Berlaku untuk SSH, SFTP, tunnel, dan setiap hop di rantai bastion, karena
+semuanya lewat `connectSsh`.
+
+- Mitigasi Terrapin (sejak 25 Des 2026): app membaca KEXINIT server lebih dulu.
+  chacha20-poly1305 dan MAC `*-etm` hanya ditawarkan bila server mengiklankan
+  strict key exchange (`kex-strict-s-v00@openssh.com`); chacha20 lalu paling
+  depan. Tanpa strict kex yang ditawarkan AES-GCM, lalu AES-CTR dengan MAC
+  biasa.
+- Server tanpa strict kex yang hanya mengizinkan AES-CTR dengan MAC `*-etm`,
+  atau hanya chacha20 (tanpa GCM dan tanpa MAC biasa), tidak bisa disambungi
+  lagi. Konfigurasi
+  seperti itu hampir selalu OpenSSH 9.6 ke atas, yang sudah punya strict kex.
+- Server yang tidak mengirim KEXINIT dalam 3 detik setelah banner, misalnya
+  yang menunggu KEXINIT klien lebih dulu, mendapat daftar aman tanpa chacha20.
+  Sambungannya tetap jalan, hanya lebih lambat.
+- Tanpa strict kex, AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SFTP
+  dan port-forward.
+
+### Terminal SSH dan lokal
+
+- Saringan escape yang sama dengan shell ke container dan terminal kubectl
+  (sejak 25 Des 2026) dipasang di terminal SSH (stdout dan stderr), terminal
+  lokal biasa, dan panel tmux control mode. Akibatnya yang terlihat sama di
+  semua terminal: permintaan mengubah ukuran jendela (`CSI 8;…t`) dibuang,
+  pengulangan karakter paling banyak 512, angka parameter paling besar 9999,
+  warna palet di atas 255 dibuang, dan OSC paling panjang 128 KB. Menggambar
+  per potong menambah biaya gambar sekitar 13–14% di benchmark.
+- Terminal SSH dan lokal dijeda di sumbernya bila lebih dari 512 K karakter
+  belum tergambar, dan dilanjutkan di bawah 128 K. PTY lokal benar-benar
+  berhenti dibaca (`ackRead` flutter_pty).
+- Panel tmux control mode tidak punya jeda sumber: satu aliran SSH membawa
+  semua panel dan balasan perintah, jadi menjedanya untuk satu panel akan
+  menahan semuanya. Keluaran yang lebih deras daripada laju gambar menumpuk di
+  memori. Calon perbaikan di §12: `refresh-client -f pause-after` (tmux 3.2 ke
+  atas).
+- Sisa di flutter_pty 0.4.2: utas pembaca C hanya keluar saat `read` gagal.
+  App memberi izin baca selama 1 detik setelah prosesnya keluar. Program latar
+  yang mengabaikan SIGHUP dan masih menulis ke PTY lebih lama dari itu bisa
+  menahan satu utas pembaca sampai app ditutup. Di macOS ini tidak bisa
+  dimunculkan dalam tes. flutter_pty juga tidak pernah menutup fd master
+  PTY-nya, jadi setiap terminal lokal atau terminal kubectl yang pernah dibuka
+  memegang satu descriptor sampai app ditutup. Perbaikan penuhnya di paket (§12).
+- Shell yang keluar tepat saat antrean dijeda bisa kehilangan ekor keluaran
+  yang belum dibaca, karena flutter_pty menutup alirannya begitu kode keluar
+  datang. Dalam percobaan tidak pernah teramati.
+- Menutup tab terminal lokal (sejak 25 Des 2026) mengirim SIGHUP ke shell,
+  menunggu paling lama 1 detik, lalu SIGKILL bila shell masih hidup. Sinyalnya
+  hanya ke pid shell, bukan ke grup prosesnya, seperti Terminal.app. Program
+  latar depan yang mengabaikan SIGHUP, juga yang dijalankan dengan `nohup`,
+  tetap hidup sesudah tab ditutup; hentikan sendiri bila perlu.
+- Di Windows `Process.killPid` langsung menghentikan proses, sinyal apa pun.
+  Belum diuji di sana.
+
 ### Menutup app
 
 - Keluar dari app hanya minta konfirmasi bila ada aksi pengubah atau drain
@@ -710,6 +809,10 @@ Jaminannya hanya untuk `kubectl` dan `helm` yang diketik langsung di prompt.
   yang sedang di-drain tetap di-cordon. Port-forward, terminal kubectl, dan
   kubectl cadangan dihentikan tanpa ditanya, paling lama 4 detik. Menyambung
   ulang tab cluster juga menanyakan aksi yang sedang berjalan.
+- Shell terminal lokal yang masih hidup, juga yang tabnya sudah ditutup dan
+  masih dalam tenggang, dihentikan bersamaan dengan cara yang sama (SIGHUP,
+  lalu SIGKILL setelah 1 detik), sejajar dengan penutupan Kubernetes. Keluar
+  tertunda paling lama sekitar satu tenggang, berapa pun jumlah tabnya.
 
 ## 12. Titipan untuk tahap 3 dan 4
 
@@ -734,16 +837,28 @@ Semuanya selesai di tahap 3.
 | ~~Yang bisa dipakai lagi: `KubeClient.can` untuk izin RBAC, `confirmAccess` untuk dialog, `KubeActionButton` untuk tombol nonaktif dengan alasan. `PodPermission` hanya untuk subresource pod~~ | `kube/kube_client.dart`, `features/kube/access_dialog.dart`, `features/kube/kube_action_button.dart`, `features/kube/pod_permission.dart` |
 | ~~Container debug ephemeral, termasuk tawaran saat image tidak punya shell~~ | `features/kube/exec_launcher.dart`, `kube/exec_session.dart` |
 
-### Keputusan pemilik yang ditunggu
+### Keputusan pemilik (25 Des 2026)
 
-| Pertanyaan | Berkas |
+Keenam pertanyaan yang ditunggu sudah dijawab pemilik pada 25 Des 2026 dan
+diterapkan di cabang `keputusan-pemilik`. Batas yang tersisa ada di §11.
+
+| Pertanyaan | Keputusan | Yang dibangun | Berkas |
+| --- | --- | --- | --- |
+| Aksi pengubah di Hati-hati butuh dua tekan: persetujuan, lalu "terapkan" setelah hasil dry-run tampil. Cukup satu dialog untuk aksi pengubah yang tidak destruktif? | Tetap dua tekan | Tidak ada perubahan kode; hanya dokumentasi (§8, "Keputusan tahap 3") | `kube/action_runner.dart`, `features/kube/action_dialog.dart` |
+| Scale dan rollback ditolak selama status objeknya terus berubah. Ganti ke prasyarat uid plus pemeriksaan nilai yang dilihat? | Ya: uid ditambah replika untuk scale, revisi untuk rollback | Scale: JSON patch ke subresource `scale` dengan `test` uid dan replika yang dilihat (dari 0: `spec` kosong), lalu `add /spec/replicas`. Rollback: `test` uid, anotasi revisi, dan template pod yang dilihat, lalu `replace /spec/template`. `scaleStale` dan `rollbackStale` memastikan penolakan 422 lewat GET ulang, tanpa membandingkan status atau `resourceVersion`. Dialog scale dan rollback menampilkan pita "berubah sejak dilihat" atau "diganti objek baru". Dibuktikan di lab k3s | `kube/workload_actions.dart`, `features/kube/scale_dialog.dart`, `features/kube/rollback_dialog.dart` |
+| Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk; chacha20 sekitar sepuluh kali lebih cepat, tetapi rentan Terrapin tanpa strict key exchange | chacha20 lebih dulu hanya bila server mendukung strict kex; selain itu AES-GCM | `readKexPrelude` membaca banner dan KEXINIT server di soket yang sama, lalu memutarnya ulang apa adanya ke `SSHClient`, yang dibuat dengan daftar algoritma sesuai hasilnya. Tanpa strict kex: tanpa chacha20 dan tanpa MAC `*-etm`. Tanpa KEXINIT dalam 3 detik: daftar aman. Berlaku di setiap hop, termasuk bastion. Paket `dartssh2` tidak diubah | `ssh/kex_policy.dart`, `ssh/ssh_connector.dart` |
+| Sertifikat API server di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | Boleh, dengan konfirmasi; disimpan per cluster dan ditolak lagi bila sertifikatnya berganti | Tombol "Tinjau sertifikat…" di panel gagal membuka dialog "Percayai sertifikat API server?" dengan subjek, masa berlaku, dan SHA-256. Hanya sidik jari yang disimpan (kunci berkas kubeconfig, konteks, dan server). Di bawah sematan, rantai ke CA kubeconfig, tanda tangan, nama host, masa berlaku, dan EKU diperiksa app sendiri (`x509_check.dart`). Setiap sertifikat lain ditolak dengan kedua sidik jari sampai sematan dihapus di Pengaturan cluster, juga sertifikat sah dari CA yang sama | `kube/kube_transport.dart`, `kube/x509_check.dart`, `kube/cluster_settings.dart`, `features/kube/certificate_pin_dialog.dart`, `features/kube/cluster_settings_dialog.dart` |
+| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Terminal SSH dan terminal lokal biasa belum disaring | Pasang saringan yang sama di terminal SSH dan lokal | Terminal SSH (stdout dan stderr), terminal lokal biasa, dan panel tmux control mode memakai `TerminalOutputQueue` (saringan dan gambar per potong). Sumber SSH dan PTY lokal dijeda di atas 512 K karakter yang belum tergambar; PTY lokal lewat `ackRead`. Jalur cepat untuk CSI biasa. Pesan status app tampil sesudah ekor keluaran | `session/terminal_output_filter.dart`, `session/terminal_output_queue.dart`, `features/ssh/ssh_terminal_session.dart`, `features/terminal/local_terminal_session.dart`, `ssh/tmux_control_client.dart` |
+| Menutup tab terminal lokal biasa meninggalkan shell-nya, karena shell interaktif mengabaikan SIGTERM | SIGHUP, lalu SIGKILL bila masih hidup setelah tenggang, seperti Terminal.app | `close()`: SIGHUP ke pid shell, tunggu 1 detik, lalu SIGKILL. `closeAll()` menutup semua shell lokal saat app keluar, sejajar dengan penutupan Kubernetes. Program yang mengabaikan SIGHUP tetap hidup, seperti di Terminal.app | `features/terminal/local_terminal_session.dart`, `features/workspace/workspace_screen.dart` |
+
+### Terminal dan SSH (dari keputusan 25 Des 2026)
+
+| Titipan | Berkas |
 | --- | --- |
-| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Shell ke container dan terminal kubectl disaring, tetapi terminal SSH dan terminal lokal biasa tidak. Pasang saringan yang sama, atau perbaiki paketnya? | `session/terminal_output_filter.dart`, `features/terminal/`, `features/ssh/` |
-| Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SSH dan SFTP biasa; chacha20 sekitar sepuluh kali lebih cepat. Dengan bastion tanpa strict key exchange, chacha20 rentan terhadap Terrapin | `ssh/ssh_connector.dart` |
-| Menutup tab terminal lokal biasa kemungkinan besar meninggalkan shell-nya sampai app ditutup, karena shell interaktif mengabaikan SIGTERM | `features/terminal/local_terminal_session.dart` |
-| Sertifikat di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | `kube/kube_transport.dart` |
-| Aksi pengubah di Hati-hati butuh dua tekan: persetujuan, lalu "terapkan" setelah hasil dry-run tampil. Cukup satu dialog untuk aksi pengubah yang tidak destruktif? | `kube/action_runner.dart`, `features/kube/action_dialog.dart` |
-| Scale dan rollback ditolak selama status objeknya terus berubah (§11). Ganti ke prasyarat uid plus pemeriksaan nilai yang dilihat (replika, revisi)? | `kube/workload_actions.dart` |
+| Panel tmux control mode belum punya jeda sumber (§11). Calon perbaikan: flow control tmux sendiri, `refresh-client -f pause-after` (tmux 3.2 ke atas), supaya satu panel yang deras bisa dijeda tanpa menahan panel lain dan balasan perintah | `ssh/tmux_control_client.dart` |
+| Utas pembaca flutter_pty bisa tertahan oleh program latar yang terus menulis setelah 1 detik drain, dan fd master PTY tidak pernah ditutup (§11). Perbaikan penuh di paket: keluar dari `read_loop` bila `Dart_PostCObject_DL` gagal, dan tutup fd ptm saat PTY selesai | `flutter_pty`, `session/terminal_output_queue.dart` |
+| Bila pemilik ingin program latar depan yang mengabaikan SIGHUP ikut berhenti saat tab ditutup: SIGKILL ke grup latar depan tty (`tcgetpgrp` pada fd master). flutter_pty belum mengekspos fd itu | `features/terminal/local_terminal_session.dart` |
+| Tes cipher SSH membaca teks debug dan field privat `dartssh2`, karena pustakanya tidak punya API publik untuk cipher yang terpilih. Periksa tesnya saat `dartssh2` dinaikkan | `test/ssh_kex_policy_test.dart`, `test/ssh_kex_policy_integration_test.dart` (dari akar repo) |
 
 ### Aksi pengubah (dari tahap 3)
 
@@ -758,7 +873,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | ~~Setelah patch container debug terkirim tetapi hasilnya gagal atau tidak pasti, pesannya harus menyebut bahwa container-nya mungkin sudah ada~~ | `features/kube/exec_launcher.dart` |
 | ~~Nilai Secret di bawah 4 karakter tidak disamarkan bila server menggemakannya; nilai yang diketik di anotasi Secret yang tersamar tidak disamarkan di diff~~ | `kube/yaml_edit.dart` |
 | ~~Hasil simpan yang tidak pasti di editor tampil dengan pita "Objek berubah di server"~~ | `features/kube/yaml_editor.dart` |
-| `rollbackStale` menganggap setiap 422 sebagai basi bila `resourceVersion` berubah, jadi galat validasi sungguhan bisa tertutup selama rollout | `kube/workload_actions.dart` |
+| ~~`rollbackStale` menganggap setiap 422 sebagai basi bila `resourceVersion` berubah, jadi galat validasi sungguhan bisa tertutup selama rollout~~ Selesai 25 Des 2026: kini dibandingkan uid, revisi, dan template pod | `kube/workload_actions.dart` |
 | ~~Rollback yang basi menampilkan dialog hasil umum dulu; pita konfliknya baru tampil setelah dialog ditutup. Hapus juga memberi dua umpan balik (dialog, lalu toast)~~ | `features/kube/rollback_dialog.dart`, `features/kube/delete_flow.dart` |
 | ~~Scale bisa dikirim selagi HPA masih dibaca; pencarian HPA mengabaikan grup `scaleTargetRef` dan berhenti diam-diam di 2.000~~ | `kube/workload_actions.dart`, `features/kube/scale_dialog.dart` |
 | ~~Drain: galat tak terduga membuat fasenya "berjalan" selamanya; masalah catatan aksi per langkah dibuang; `Retry-After` pada 429 selain PDB diabaikan (tetap 5 detik); tingkat yang turun lalu naik lagi di antara dua langkah tidak menghentikannya~~ | `kube/drain.dart`, `features/kube/drain_view.dart`, `kube/kube_access.dart` |
@@ -830,7 +945,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | Titipan | Berkas |
 | --- | --- |
 | Penyangga terminal yang rusak dicoba ulang berdasarkan jumlah, bukan waktu: tersendat sekitar 20 ms | `kube/exec_session.dart` |
-| OSC 52 yang macet di tengah tampil sebagai teks base64 | `session/terminal_output_filter.dart` |
+| OSC 52 yang macet di tengah tampil sebagai teks base64; sejak 25 Des 2026 juga di terminal SSH, lokal, dan panel tmux | `session/terminal_output_filter.dart` |
 | zsh bisa menyisakan `~` di prompt setelah tempelan terpotong | `kube/exec_session.dart` |
 | Kode keluar `open` diabaikan, jadi "Browser tidak bisa dibuka" jarang muncul | `util/open_external.dart` |
 | Membuang daftar forward bisa memberi tahu pendengarnya selagi layar dilepas (assert di debug, jarang) | `features/kube/forward_view.dart` |
@@ -869,7 +984,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 
 | Yang belum | Catatan |
 | --- | --- |
-| App sungguhan dengan `flutter_pty` | Rantai terminal kubectl dan shell lewat kubectl diuji di `flutter test` dengan pustaka PTY yang sama. Periksa di app: buka terminal kubectl, lalu ⌘Q selagi terbuka, dan ⌘J (macOS memakainya untuk "Jump to Selection") |
+| App sungguhan dengan `flutter_pty` | Rantai terminal kubectl dan shell lewat kubectl diuji di `flutter test` dengan pustaka PTY yang sama. Periksa di app: buka terminal kubectl, lalu ⌘Q selagi terbuka, dan ⌘J (macOS memakainya untuk "Jump to Selection"). Juga: tutup tab terminal lokal dan ⌘Q selagi shell lokal terbuka; `closeAll` diuji langsung, tetapi pemanggilannya dari `onExitRequested` belum |
 | Linux | `env -u`, keluar app saat jendela ditutup, dan pemeriksaan port lokal. Periksa sebelum merilis versi Linux |
 | Windows | Terminal kubectl dan cadangan kubectl bergantung pada shell Unix, `/usr/bin/env`, dan `ps` |
 | Shell | fish di macOS, fish 3, bash 4.3, 5.0, dan 5.1. Sudah diuji: zsh 5.9, bash 3.2, 4.2, 4.4, 5.2, 5.3, dan fish 4 (di container) |
@@ -880,5 +995,8 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | Pod di belakang Service diganti selagi forward terbuka | Hanya dengan server tiruan; tes lab memakai target Pod |
 | Sertifikat klien berganti selagi log terbuka | Belum ada tes |
 | `KubectlContext.sweep()` di `main()` | Fungsinya diuji, pemanggilannya tidak (`lib/main.dart`) |
+| Saringan terminal lewat SSH dan tmux sungguhan | Kabel SSH diuji lewat `pipeOutput` dengan aliran tiruan, panel tmux dengan keluaran tiruan berformat tmux. Tes integrasi SSH dan tmux belum dijalankan dengan saringan ini, karena container `nexus-ssh-test` (dan tmux di dalamnya) tidak ada saat itu |
+| Sematan sertifikat di app sungguhan | Jabat tangan TLS sungguhan diuji di `flutter test` dengan sertifikat openssl sementara; belum dengan cluster yang sertifikatnya di atas 825 hari |
 | Aksi tahap 3 dari layar sungguhan | Tes lab menjalankan `ActionRunner`, `DrainRun`, dan alur container debug dengan dialog tiruan. Tombol aksi yang tampil diperiksa terhadap RBAC yang menolak ("Butuh izin") hanya dengan server tiruan |
 | ~~Tes yang kadang gagal saat laptop sibuk~~ | ~~`kube_channel_test` ("ping kanal diam"), `port_forwarder_test`, `kubectl_fallback_test` (port-forward): lolos bila dijalankan sendiri~~ Diperbaiki 25 Des 2026: jeda ping lebih longgar, satu tes per jenis workload, dan tenggat lebih panjang |
+| `port_forwarder_test` "pod yang disetujui diganti" | Gagal sekali lagi pada 25 Des 2026 di suite penuh saat load sekitar 6 (listener ditutup berlomba dengan koneksi baru); lolos sendiri 3 kali. Belum diselidiki |

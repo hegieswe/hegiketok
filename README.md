@@ -46,6 +46,15 @@ takes the opposite approach:
 - **Search in scrollback** (`⌘F`), and a **right-click menu** in the terminal
   for copy, paste, select all, search, and clear.
 - **Snippets**: saved commands you can run in the active session.
+- **Guarded terminal output**: SSH sessions, local shells, and tmux panes
+  filter escape sequences that could freeze the terminal or exhaust memory,
+  and pause a fast source until the screen catches up. Normal output, colors,
+  UTF-8, and full-screen programs are unaffected.
+- **Closing a local tab ends its shell**: HegiKetok sends `SIGHUP`, and
+  `SIGKILL` if the shell is still running a second later. Quitting the app
+  does the same for every local shell. As in Terminal.app, only the shell is
+  signalled, so a program that ignores `SIGHUP` (for example one started
+  with `nohup`) keeps running.
 - **Keyboard shortcuts** for tabs, splits, and navigation; see
   [Keyboard shortcuts](#keyboard-shortcuts).
 
@@ -68,6 +77,10 @@ takes the opposite approach:
   (the equivalent of `ssh-copy-id`).
 - **Agent forwarding**, opt-in per host and applied to the target host only.
 - **Jump hosts** (bastions), including multi-hop chains.
+- **Terrapin-safe cipher choice**: the fast `chacha20-poly1305` cipher, and
+  encrypt-then-MAC modes, are only offered when the server supports strict key
+  exchange. Other servers get AES-GCM first. This applies to every hop,
+  including bastions.
 - **Host key verification** on first use, with a manageable known-hosts list.
 - **Local port forwarding.**
 - **Import from `~/.ssh/config`.**
@@ -83,6 +96,9 @@ takes the opposite approach:
   not installed.
 - **Control mode** (`tmux -CC`, experimental): tmux windows appear as tabs and
   panes as native splits, with resize and existing pane content on attach.
+  Pane output is filtered like any terminal, but not paused: all panes share
+  one SSH stream, so very fast output in one pane is buffered in memory until
+  it is drawn.
 
 ### Server panels
 
@@ -216,7 +232,9 @@ and the dock.
   can use them but other computers cannot. Each carries up to 64 connections
   at a time, TCP only. If a connection breaks midway, the program using it sees
   a normal end; the reason is shown in the dock. Large transfers through an SSH
-  bastion can be slow (about 1.6 MB per second in our lab).
+  bastion without strict key exchange can be slow (about 1.6 MB per second in
+  our lab, with AES-GCM). A bastion with strict key exchange uses
+  `chacha20-poly1305`, which was about ten times faster in earlier tests.
 - **Older servers**: when the API server, or a proxy in front of it, refuses
   WebSocket, HegiKetok uses your installed `kubectl` for the shell or the port
   forward and labels it *lewat kubectl* (via kubectl).
@@ -300,6 +318,8 @@ Every action goes the same way:
    real change is only sent if the access level and the global read-only
    switch still allow it and the tab still points at the same server.
    Warnings that come back with the real change are shown in a dialog.
+   This holds for every change, so even a non-destructive change in Careful
+   takes two presses: approve, then apply after you have seen the dry run.
 
 | Level | Change | Destructive (delete, drain, scale to 0, rollback) |
 | --- | --- | --- |
@@ -314,13 +334,17 @@ CronJob's name instead (the field says *Ketik nama CronJob*). Pasting is
 allowed; the field is never filled in for you. The dialog also shows the
 cluster, namespace, kind, and name. `Esc` always cancels.
 
-**Every change refers to the object you saw.** Edits, scale, rollback, and
-delete send the object's `resourceVersion` (delete also its `uid`). If the
-object changed on the server in the meantime, even only its status, the server
-refuses and nothing is changed; reload and try again. Restart, cordon,
-suspend, debug containers, and the evictions of a drain only check that it is
-still the same object (its `uid`), so a running rollout does not get in their
-way. *Jalankan sekarang* reads the CronJob again just before it creates the
+**Every change refers to the object you saw.** Edits and delete send the
+object's `resourceVersion` (delete also its `uid`). If the object changed on
+the server in the meantime, even only its status, the server refuses and
+nothing is changed; reload and try again. Scale checks the `uid` and the
+replica count you saw, and rollback checks the `uid`, the revision, and the
+pod template you saw, so a running rollout no longer gets in their way; they
+are refused only when one of those values changed, for example when an HPA
+changed the replica count, or when the object was replaced by a new one with
+the same name. Restart, cordon, suspend, debug containers, and the evictions
+of a drain only check that it is still the same object (its `uid`).
+*Jalankan sekarang* reads the CronJob again just before it creates the
 Job, and refuses if the CronJob was replaced or its spec changed.
 
 **Nothing is sent twice.** If the connection drops after a change was sent, or
@@ -339,8 +363,10 @@ again, and logs the action as uncertain. Check before you try again.
   refused, because kubectl reads it as octal; write the decimal number or
   quote it. Objects over 1 MB cannot be edited here.
 - **Scale** warns when an HPA controls the workload; the HPA will change the
-  number again. At 0 replicas the HPA stops working, and the workload stays
-  at 0 until you scale it by hand.
+  number again. If the replica count changes between opening the dialog and
+  applying, the scale is refused, even when the new count equals the one you
+  asked for. At 0 replicas the HPA stops working, and the workload stays at 0
+  until you scale it by hand.
 - **Delete** removes one object, in the background like `kubectl delete`.
   There is no force delete and no bulk delete. An object waiting for a
   finalizer is shown as *sedang dihapus* (being deleted).
@@ -379,21 +405,34 @@ shell or a kubectl terminal are not logged.
 
 ### Known limits
 
-- **Server certificates valid for more than 825 days do not work on macOS.**
-  macOS rejects them, even when the CA is in your kubeconfig, and HegiKetok
-  cannot override that. `kubectl` usually accepts them. Ask the cluster
-  administrator for a certificate with a shorter validity. macOS also rejects
-  server certificates without the `serverAuth` usage.
+- **Server certificates valid for more than 825 days** are rejected by macOS,
+  even when the CA is in your kubeconfig. If that is the only problem, the
+  failed connection offers *Tinjau sertifikat…* (review certificate): after
+  you confirm, HegiKetok trusts that one certificate for that cluster and
+  stores only its SHA-256 fingerprint. HegiKetok still checks everything else
+  itself: the certificate must be signed directly by a CA in your kubeconfig
+  (intermediates that are not in the kubeconfig are not supported), match the
+  server name in its subjectAltName, be within its validity dates, and allow
+  `serverAuth`. Without a CA in the kubeconfig it cannot be pinned. A shorter
+  certificate from the cluster administrator is still the better fix.
+- **A pinned certificate is the only one accepted** for that cluster. Any other
+  certificate is refused with both fingerprints, even a valid one from the same
+  CA, until you remove the pin in the cluster settings (*Hapus sematan*). A
+  routine certificate renewal therefore needs that step. The pin is checked
+  right after the TLS handshake, so a substitute certificate from the same CA
+  still receives your client certificate during the handshake, if you log in
+  with one; no request or token is sent.
+- macOS also rejects server certificates without the `serverAuth` usage.
 - Each selected namespace uses its own connection. If you select many,
   *Semua namespace* (all namespaces) is lighter, when you are allowed to use it.
 - Types that the cluster cannot watch are reloaded every minute instead of
   live. APIs that the server lists but cannot serve are shown under *API tidak
   tersedia* (unavailable APIs).
 - **Actions**: one object per action and one action at a time per tab; no
-  force delete and no bulk delete. Because edits, scale, rollback, and delete
-  refer to the object you saw, a very busy object (a pod that keeps
-  restarting, a Deployment in the middle of a rollout) can be refused until it
-  is quiet for a moment. Rollback is not offered for a paused Deployment.
+  force delete and no bulk delete. Because edits and delete refer to the
+  exact version you saw, a very busy object (a pod that keeps restarting) can
+  be refused until it is quiet for a moment. Scale and rollback are not
+  affected by status changes. Rollback is not offered for a paused Deployment.
 - **Drain** treats a pod whose controller was deleted as managed and evicts
   it without a tick (kubectl refuses it without `--force`); the plan says that
   controllers are not checked.
@@ -493,7 +532,12 @@ panels with sample data). The integration tests (SSH, SFTP, key install,
 agent forwarding, tmux) expect an OpenSSH server on `127.0.0.1:2222` with user
 `nexus` and password `nexus123`, and tmux installed for the tmux tests. When
 that server is not running they are reported as skipped. These are throwaway
-credentials for a local test container only.
+credentials for a local test container only. The tests do not start that
+server themselves. The SSH key test runs only when the private key
+`~/.ssh/hegiketok_test_ed25519` exists, and then needs its public key in the
+server's `authorized_keys`. The cipher test through a bastion is skipped
+unless the server allows TCP forwarding, and needs Docker Desktop on macOS
+(it reaches the host through `host.docker.internal`).
 
 ### Kubernetes lab
 
@@ -555,7 +599,8 @@ flutter test test/visual/render_screens.dart   # writes build/visual/*.png
   (`kubectl-terminal-ditutup.yaml`) stays in the app support folder.
 - Kubernetes settings are stored on your device: the access level, server
   address, and bastion of each cluster you opened or saved, the debug
-  container image per cluster, the paths of the extra kubeconfig files you
+  container image per cluster, the SHA-256 fingerprint of a server
+  certificate you chose to trust, the paths of the extra kubeconfig files you
   added, and log view choices per workload (not the filter text).
 - The action log (`kube-actions.jsonl`) stays on your device, readable only
   by you, and contains no request bodies, YAML, Secret values, or tokens. See
