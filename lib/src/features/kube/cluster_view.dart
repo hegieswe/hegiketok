@@ -10,6 +10,7 @@ import '../../kube/cluster_settings.dart';
 import '../../kube/delete_action.dart' show deleteOffered;
 import '../../kube/kube_client.dart';
 import '../../kube/kube_errors.dart';
+import '../../kube/kube_transport.dart' show KubeCertificateRefusal;
 import '../../kube/kubeconfig.dart' show isUnencrypted;
 import '../../kube/list_permissions.dart';
 import '../../kube/log_session.dart' show LogSession;
@@ -128,6 +129,7 @@ class ClusterView extends StatefulWidget {
     required this.settings,
     this.globalReadOnly = false,
     this.onOpenSettings,
+    this.onTrustCertificate,
     this.hiddenPauseAfter = kHiddenPauseAfter,
     this.dock,
     this.logs,
@@ -145,6 +147,10 @@ class ClusterView extends StatefulWidget {
 
   /// Buka dialog pengaturan cluster (tingkat perlindungan, bastion).
   final VoidCallback? onOpenSettings;
+
+  /// Tinjau lalu percayai sertifikat API server yang ditolak hanya karena
+  /// berlaku di atas 825 hari ([KubeCertificateRefusal.pinnable]).
+  final void Function(KubeCertificateRefusal certificate)? onTrustCertificate;
 
   /// Lama tersembunyi sebelum watch dijeda (dipersingkat di tes).
   final Duration hiddenPauseAfter;
@@ -1041,6 +1047,18 @@ class _ClusterViewState extends State<ClusterView> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
+                  if (f.certificate case final cert?
+                      when cert.pinnable && widget.onTrustCertificate != null)
+                    FilledButton.icon(
+                      key: const Key('kube.reviewCertificate'),
+                      onPressed: () => widget.onTrustCertificate!(cert),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppTheme.accent,
+                        foregroundColor: AppTheme.onAccent,
+                      ),
+                      icon: const Icon(Icons.verified_user_outlined, size: 15),
+                      label: const Text('Tinjau sertifikat…'),
+                    ),
                   OutlinedButton.icon(
                     onPressed: _reconnect,
                     style: OutlinedButton.styleFrom(

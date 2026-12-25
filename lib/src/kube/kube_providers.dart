@@ -36,6 +36,18 @@ class ClusterSettingsNotifier extends Notifier<Map<String, ClusterSettings>> {
     await _repo.save(s);
     state = {...state, s.contextKey: s};
   }
+
+  /// Lihat [ClusterSettingsRepository.pinCertificate].
+  Future<void> pinCertificate(KubeContext ctx, String fingerprint) async {
+    await _repo.pinCertificate(ctx, fingerprint);
+    state = {...state, ctx.key: _repo.forContext(ctx)};
+  }
+
+  /// Lihat [ClusterSettingsRepository.removeCertificatePin].
+  Future<void> removeCertificatePin(KubeContext ctx) async {
+    await _repo.removeCertificatePin(ctx);
+    state = {...state, ctx.key: _repo.forContext(ctx)};
+  }
 }
 
 /// Mode hanya-baca global (sakelar di bilah atas).

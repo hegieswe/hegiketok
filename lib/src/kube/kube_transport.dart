@@ -13,6 +13,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
@@ -21,6 +22,7 @@ import 'kube_credentials.dart';
 import 'kubeconfig.dart';
 import 'socket_bridge.dart';
 import 'socks5.dart';
+import 'x509_check.dart';
 
 export 'socks5.dart' show socks5Dialer;
 
@@ -428,6 +430,136 @@ KubeTransportException? certificateProblem(
   return null;
 }
 
+/// Tanggal (zona lokal) untuk pesan dan dialog sertifikat.
+String certificateDay(DateTime d) {
+  final l = d.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${l.year}-${two(l.month)}-${two(l.day)}';
+}
+
+/// Sertifikat API server yang ditolak, dengan rincian untuk dialog sematan.
+///
+/// [pinned] null: ditolak HANYA karena masa berlakunya di atas
+/// [kMacMaxCertificateDays] hari (rantai ke CA kubeconfig, nama, dan
+/// tanggalnya sudah diperiksa sendiri), jadi pengguna boleh menyematkan
+/// [fingerprint]. [pinned] berisi: cluster ini sudah menyematkan sidik jari
+/// lain, jadi sertifikatnya berganti dan TIDAK bisa disematkan dari sini.
+class KubeCertificateRefusal extends KubeTransportException {
+  KubeCertificateRefusal(
+    super.message, {
+    super.hint,
+    required this.host,
+    required this.subject,
+    required this.start,
+    required this.end,
+    required this.fingerprint,
+    this.pinned,
+  }) : super(kind: KubeTransportErrorKind.tls);
+
+  /// Nama yang diverifikasi (tls-server-name atau host server).
+  final String host;
+
+  /// Subjek sertifikat, mis. `/CN=kube-apiserver`.
+  final String subject;
+  final DateTime start;
+  final DateTime end;
+
+  /// SHA-256 sertifikat yang ditolak (lihat [sha256Fingerprint]).
+  final String fingerprint;
+
+  /// Sidik jari yang tersemat untuk cluster ini, bila berbeda.
+  final String? pinned;
+
+  /// Boleh disematkan dari dialog.
+  bool get pinnable => pinned == null;
+
+  int get days => end.difference(start).inDays;
+}
+
+/// Keputusan atas sertifikat server yang ditolak platform.
+sealed class CertificateDecision {
+  const CertificateDecision();
+}
+
+/// Diterima: sidik jari tersemat cocok persis, dan sertifikatnya sah bila
+/// aturan 825 hari diabaikan.
+class CertificateAccepted extends CertificateDecision {
+  const CertificateAccepted();
+}
+
+/// Ditolak. [reason] null = pakai galat platform apa adanya.
+class CertificateRefused extends CertificateDecision {
+  const CertificateRefused(this.reason);
+  final KubeTransportException? reason;
+}
+
+/// Putuskan sertifikat server yang DITOLAK platform. Sematan hanya bisa
+/// mengabaikan aturan [kMacMaxCertificateDays] hari: rantai ke CA kubeconfig
+/// ([anchors]), nama [host], dan masa berlaku tetap diperiksa lewat
+/// [verifyServerCertificate].
+///
+/// [pinned]: sidik jari yang tersemat untuk server cluster ini (null = belum
+/// ada). Sidik jari lain selalu ditolak dan tidak pernah ditawarkan untuk
+/// disematkan.
+CertificateDecision decideServerCertificate({
+  required List<int> der,
+  required String subject,
+  required DateTime start,
+  required DateTime end,
+  required List<Uint8List> anchors,
+  required String host,
+  required bool macOS,
+  String? pinned,
+  DateTime? now,
+}) {
+  final t = now ?? DateTime.now();
+  final fingerprint = sha256Fingerprint(der);
+  if (pinned != null && pinned != fingerprint) {
+    return CertificateRefused(
+      KubeCertificateRefusal(
+        'Sertifikat API server berbeda dari yang Anda percayai untuk cluster '
+        'ini. Sidik jari tersemat: $pinned. Sidik jari sekarang: $fingerprint.',
+        hint:
+            'Bisa jadi admin cluster menerbitkan sertifikat baru, bisa juga ada '
+            'yang menyadap koneksi. Tanyakan admin cluster. Bila sertifikat '
+            'baru itu memang benar, hapus sematan di Pengaturan cluster, lalu '
+            'sambungkan lagi.',
+        host: host,
+        subject: subject,
+        start: start,
+        end: end,
+        fingerprint: fingerprint,
+        pinned: pinned,
+      ),
+    );
+  }
+  final reason = certificateProblem(start, end, macOS: macOS, now: t);
+  // Hanya masa berlaku yang terlalu panjang: kedaluwarsa dan belum berlaku
+  // punya pesannya sendiri dan tidak pernah bisa disematkan.
+  final lifetimeOnly = reason != null && !t.isAfter(end) && !t.isBefore(start);
+  if (!lifetimeOnly) return CertificateRefused(reason);
+  if (verifyServerCertificate(der, anchors, host: host, now: t) != null) {
+    return CertificateRefused(reason);
+  }
+  if (pinned == fingerprint) return const CertificateAccepted();
+  return CertificateRefused(
+    KubeCertificateRefusal(
+      reason.message,
+      hint:
+          'Selain masa berlakunya, sertifikat ini sah: ditandatangani CA di '
+          'kubeconfig dan cocok untuk nama $host. Anda bisa mempercayainya '
+          'untuk cluster ini saja, atau meminta admin cluster menerbitkan '
+          'ulang sertifikat API server dengan masa berlaku paling lama '
+          '$kMacMaxCertificateDays hari.',
+      host: host,
+      subject: subject,
+      start: start,
+      end: end,
+      fingerprint: fingerprint,
+    ),
+  );
+}
+
 /// `HttpClient` untuk satu cluster. Proxy ditangani dialer ([findProxy]
 /// selalu DIRECT); TLS dipasang di `connectionFactory` dengan
 /// `SecurityContext` milik cluster ini.
@@ -437,6 +569,7 @@ class KubeTransport {
     required this.dial,
     KubeCredential? credential,
     this.handshakeTimeout = kDialTimeout,
+    this.pinnedCertificate,
   }) : _credential = credential {
     _httpClient = _newClient(_buildContext(credential));
   }
@@ -452,6 +585,14 @@ class KubeTransport {
 
   /// Batas waktu tegas jabat tangan TLS dengan API server.
   final Duration handshakeTimeout;
+
+  /// Sidik jari SHA-256 yang disematkan pengguna untuk server cluster ini
+  /// (lihat [decideServerCertificate]); null = tidak ada.
+  final String? pinnedCertificate;
+
+  /// Sertifikat CA dari kubeconfig (DER), untuk memeriksa sendiri rantai
+  /// sertifikat yang tersemat. Kosong = CA sistem: sematan tidak berlaku.
+  List<Uint8List> _anchors = const [];
   late HttpClient _httpClient;
 
   /// HttpClient yang berlaku. Bisa berganti lewat [useCredential] (sertifikat
@@ -545,6 +686,7 @@ class KubeTransport {
       }
       try {
         ctx.setTrustedCertificatesBytes(bytes);
+        _anchors = certificatesFrom(bytes);
       } on TlsException {
         throw KubeTransportException(
           'Sertifikat CA cluster "${cluster.name}" tidak bisa dibaca.',
@@ -599,9 +741,12 @@ class KubeTransport {
       });
       if (scope.cancelled) throw const SocketException('Koneksi dibatalkan.');
       if (!secure) return raw;
-      X509Certificate? rejected;
+      KubeTransportException? refusal;
+      Uint8List? accepted;
+      // Sematan hanya untuk server cluster itu sendiri.
+      final own = uri.host == cluster.server.host;
       try {
-        return await secureBridged(
+        final tls = await secureBridged(
           raw,
           host: name,
           context: context,
@@ -616,19 +761,47 @@ class KubeTransport {
           ),
           onBadCertificate: (cert) {
             if (cluster.insecureSkipTlsVerify) return true;
-            rejected = cert; // hanya untuk menjelaskan penolakannya
-            return false;
-          },
-        );
-      } on HandshakeException {
-        final cert = rejected;
-        final reason = cert == null
-            ? null
-            : certificateProblem(
+            if (!own) {
+              refusal = certificateProblem(
                 cert.startValidity,
                 cert.endValidity,
                 macOS: Platform.isMacOS,
               );
+              return false;
+            }
+            final decision = decideServerCertificate(
+              der: cert.der,
+              subject: cert.subject,
+              start: cert.startValidity,
+              end: cert.endValidity,
+              anchors: _anchors,
+              host: name,
+              macOS: Platform.isMacOS,
+              pinned: pinnedCertificate,
+            );
+            switch (decision) {
+              case CertificateAccepted():
+                accepted = cert.der;
+                return true;
+              case CertificateRefused(:final reason):
+                refusal = reason; // hanya untuk menjelaskan penolakannya
+                return false;
+            }
+          },
+        );
+        final ok = accepted;
+        // Diterima lewat sematan: sertifikat yang diperiksa harus sertifikat
+        // yang benar-benar dipakai server di jabat tangan ini.
+        if (ok != null && !_sameBytes(tls.peerCertificate?.der, ok)) {
+          tls.destroy();
+          throw KubeTransportException(
+            'Sertifikat API server $name tidak bisa diverifikasi.',
+            kind: KubeTransportErrorKind.tls,
+          );
+        }
+        return tls;
+      } on HandshakeException {
+        final reason = refusal;
         if (reason != null) throw reason;
         rethrow;
       }
@@ -663,4 +836,12 @@ class KubeTransport {
     }
     _retired.clear();
   }
+}
+
+bool _sameBytes(List<int>? a, List<int> b) {
+  if (a == null || a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

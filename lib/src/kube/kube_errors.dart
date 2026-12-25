@@ -51,6 +51,7 @@ class KubeFailure implements Exception {
     this.causes = const [],
     this.retryAfter,
     this.warnings = const [],
+    this.certificate,
   });
 
   final KubeFailureKind kind;
@@ -75,6 +76,10 @@ class KubeFailure implements Exception {
   /// webhook), berurutan; teks server, tampil utuh di dialog tetapi tidak
   /// pernah masuk catatan aksi.
   final List<String> warnings;
+
+  /// Sertifikat API server yang ditolak, bila rinciannya diketahui (dialog
+  /// sematan sidik jari). Hanya data publik sertifikat, tanpa isinya.
+  final KubeCertificateRefusal? certificate;
 
   /// Pesan + saran dalam satu baris.
   String get full => hint == null ? message : '$message $hint';
@@ -316,7 +321,12 @@ KubeFailure _fromTransport(KubeTransportException e) {
     KubeTransportErrorKind.proxyAuth => KubeFailureKind.auth,
     KubeTransportErrorKind.config => KubeFailureKind.other,
   };
-  return KubeFailure(kind, e.message, hint: e.hint);
+  return KubeFailure(
+    kind,
+    e.message,
+    hint: e.hint,
+    certificate: e is KubeCertificateRefusal ? e : null,
+  );
 }
 
 final _cannotVerb = RegExp(r'cannot (\S+) resource');

@@ -15,6 +15,7 @@ import '../../session/link_state.dart';
 import '../../session/workspace_tab.dart';
 import '../../util/open_external.dart';
 import 'action_dialog.dart';
+import 'certificate_pin_dialog.dart';
 import 'cluster_dock.dart';
 import 'cluster_settings_dialog.dart';
 import 'cluster_view.dart';
@@ -231,6 +232,24 @@ class ClusterTab implements WorkspaceTab {
           runner: actions,
           onOpenSettings: () =>
               showClusterSettingsDialog(context, session.context),
+          onTrustCertificate: (cert) {
+            // Konteks saat dialog dibuka: sematan berlaku untuk server itu.
+            final ctx = session.context;
+            unawaited(
+              trustCertificateFlow(
+                context,
+                cluster: ctx.name,
+                server: kubeServerLabel(ctx.cluster.server),
+                certificate: cert,
+                pin: (fp) => settings.pinCertificate(ctx, fp),
+                reconnect: () {
+                  if (identical(session.context, ctx)) {
+                    unawaited(session.reconnect());
+                  }
+                },
+              ),
+            );
+          },
         ),
       );
     },

@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'kubeconfig.dart';
 import 'protection.dart';
+import 'x509_check.dart' show isSha256Fingerprint;
 
 const Object _keep = Object();
 
@@ -18,6 +19,7 @@ class ClusterSettings {
     this.protectionConfirmed = true,
     this.server,
     this.serverChanged = false,
+    this.certificatePin,
   });
 
   final String contextKey;
@@ -37,6 +39,12 @@ class ClusterSettings {
   /// dibaca, tidak disimpan). Tingkatnya sudah yang paling ketat dan menunggu
   /// tinjauan.
   final bool serverChanged;
+
+  /// Sidik jari SHA-256 sertifikat API server yang dipercayai pengguna walau
+  /// berlaku di atas 825 hari, untuk server konteks ini saja (diturunkan saat
+  /// dibaca dari simpanan terpisah, lihat
+  /// [ClusterSettingsRepository.pinCertificate]; tidak ikut [toJson]).
+  final String? certificatePin;
 
   /// Alamat API lewat bastion yang boleh DIPAKAI menyambung. Alamat yang
   /// dipilih untuk server lama diabaikan sampai ditinjau: kalau tidak,
@@ -64,6 +72,18 @@ class ClusterSettings {
         protectionConfirmed: protectionConfirmed ?? this.protectionConfirmed,
         server: server,
         serverChanged: serverChanged,
+        certificatePin: certificatePin,
+      );
+
+  ClusterSettings _withPin(String? pin) => ClusterSettings(
+        contextKey: contextKey,
+        protection: protection,
+        sshHostId: sshHostId,
+        apiServerViaBastion: apiServerViaBastion,
+        protectionConfirmed: protectionConfirmed,
+        server: server,
+        serverChanged: serverChanged,
+        certificatePin: pin,
       );
 
   /// Sudah ditinjau pengguna untuk server [ctx] saat ini.
@@ -73,6 +93,7 @@ class ClusterSettings {
         sshHostId: sshHostId,
         apiServerViaBastion: apiServerViaBastion,
         server: kubeServerIdentity(ctx.cluster.server),
+        certificatePin: certificatePin,
       );
 
   Map<String, Object?> toJson() => {
@@ -220,7 +241,10 @@ class ClusterSettingsRepository {
           protectionConfirmed: false)
       : ClusterSettings(contextKey: ctx.key);
 
-  ClusterSettings forContext(KubeContext ctx) {
+  ClusterSettings forContext(KubeContext ctx) =>
+      _forContext(ctx)._withPin(certificatePin(ctx));
+
+  ClusterSettings _forContext(KubeContext ctx) {
     final raw = _read(_keyFor(ctx.key));
     if (raw is! String) return _defaults(ctx);
     try {
@@ -293,6 +317,64 @@ class ClusterSettingsRepository {
       server: kubeServerIdentity(ctx.cluster.server),
     );
     return _write(key, () => _prefs.setString(key, jsonEncode(seen.toJson())));
+  }
+
+  static String _pinKey(String contextKey) =>
+      'kube.certPin.${Uri.encodeComponent(contextKey)}';
+
+  /// Sidik jari sertifikat API server yang disematkan untuk [ctx]: berkas
+  /// kubeconfig + konteks ([KubeContext.key]) + server. Sematan yang dibuat
+  /// untuk server lain tidak berlaku (null).
+  String? certificatePin(KubeContext ctx) {
+    final raw = _read(_pinKey(ctx.key));
+    if (raw is! String) return null;
+    try {
+      final j = jsonDecode(raw);
+      if (j is! Map) return null;
+      final pin = j['sha256'];
+      if (j['server'] != kubeServerIdentity(ctx.cluster.server) ||
+          pin is! String ||
+          !isSha256Fingerprint(pin)) {
+        return null;
+      }
+      return pin;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Percayai sertifikat bersidik jari [fingerprint] untuk server [ctx] saat
+  /// ini. Hanya sidik jari yang disimpan, tidak pernah sertifikatnya.
+  ///
+  /// Sematan lain untuk server yang sama tidak pernah ditimpa diam-diam:
+  /// [StateError] dilempar, dan pengguna harus menghapusnya lebih dulu
+  /// ([removeCertificatePin]). Melempar juga bila tidak tersimpan.
+  Future<void> pinCertificate(KubeContext ctx, String fingerprint) {
+    if (!isSha256Fingerprint(fingerprint)) {
+      throw ArgumentError.value(fingerprint, 'fingerprint');
+    }
+    final old = certificatePin(ctx);
+    if (old == fingerprint) return Future.value();
+    if (old != null) {
+      throw StateError(
+        'Cluster ini sudah menyematkan sertifikat lain. Hapus sematannya di '
+        'Pengaturan cluster lebih dulu.',
+      );
+    }
+    final key = _pinKey(ctx.key);
+    final value = jsonEncode({
+      'server': kubeServerIdentity(ctx.cluster.server),
+      'sha256': fingerprint,
+    });
+    return _write(key, () => _prefs.setString(key, value));
+  }
+
+  /// Hapus sematan sertifikat [ctx] (juga sisa sematan untuk server lama).
+  /// Melempar bila tidak tersimpan.
+  Future<void> removeCertificatePin(KubeContext ctx) {
+    final key = _pinKey(ctx.key);
+    if (_read(key) == null) return Future.value();
+    return _write(key, () => _prefs.remove(key));
   }
 
   /// Melempar bila tidak tersimpan (lihat [_write]).

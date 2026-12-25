@@ -609,6 +609,7 @@ class ClusterSession extends ChangeNotifier {
             cluster: context.cluster,
             dial: dial,
             credential: cred,
+            pinnedCertificate: settings.certificatePin,
           ),
           credentials: credentials,
         );

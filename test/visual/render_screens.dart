@@ -38,6 +38,7 @@ import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/overview.dart' show kOverviewNodeScan;
 import 'package:nexus_term/src/kube/port_forwarder.dart';
 import 'package:nexus_term/src/kube/protection.dart';
+import 'package:nexus_term/src/kube/x509_check.dart' show sha256Fingerprint;
 import 'package:nexus_term/src/models/ssh_credentials.dart';
 import 'package:nexus_term/src/models/ssh_host.dart';
 import 'package:nexus_term/src/ssh/ssh_connector.dart';
@@ -2776,6 +2777,108 @@ void main() {
     await shoot(tester, 'kube-stale-dialog-$theme');
     await closeCluster(tester, api);
   });
+
+  // Sertifikat API server berlaku > 825 hari: panel gagal, dialog sematan,
+  // dan sematan di pengaturan cluster.
+  for (final (size, w, h) in [('', 1280.0, 800.0), (' 800x520', 800.0, 520.0)]) {
+    scene('kube sertifikat 825 hari$size', (tester, theme) async {
+      final tag = size.isEmpty ? '' : '-min';
+      final ctx = KubeContext(
+        sourcePath: '/Users/demo/.kube/config',
+        name: 'kubeadm-lab',
+        cluster: KubeCluster(
+          name: 'kubeadm-lab',
+          server: Uri.parse('https://api.kubeadm.example.com:6443'),
+        ),
+        user: const KubeUser(name: 'u', token: 'contoh'),
+      );
+      final fp = sha256Fingerprint(utf8.encode('sertifikat contoh'));
+      final start = DateTime(2025, 3, 14);
+      final refusal = KubeCertificateRefusal(
+        'Sertifikat API server berlaku 3650 hari, sedangkan macOS menolak '
+        'sertifikat server yang berlaku lebih dari 825 hari.',
+        hint: 'Selain masa berlakunya, sertifikat ini sah: ditandatangani CA '
+            'di kubeconfig dan cocok untuk nama api.kubeadm.example.com. Anda '
+            'bisa mempercayainya untuk cluster ini saja, atau meminta admin '
+            'cluster menerbitkan ulang sertifikat API server dengan masa '
+            'berlaku paling lama 825 hari.',
+        host: 'api.kubeadm.example.com',
+        subject: '/CN=kube-apiserver',
+        start: start,
+        end: start.add(const Duration(days: 3650)),
+        fingerprint: fp,
+      );
+      final session = ClusterSession(
+        ctx,
+        ClusterSettings(contextKey: ctx.key),
+        openSsh: (_, _) => throw StateError('tanpa SSH'),
+        environment: () async => const {},
+        dialer: (_, _) => (host, port) async => throw refusal,
+      );
+      await pumpApp(tester,
+          theme: theme,
+          width: w,
+          height: h,
+          settle: false,
+          tabs: [InitialWorkspaceTab(ClusterTab(session))]);
+      await pumpUntil(tester, () => session.failure != null, reason: 'gagal');
+      await settleBriefly(tester);
+      await shoot(tester, 'kube-cert-failed$tag-$theme');
+
+      await tester.tap(find.byKey(const Key('kube.reviewCertificate')));
+      await settleBriefly(tester);
+      await shoot(tester, 'kube-cert-pin$tag-$theme');
+      await tester.tap(find.text('Batal'));
+      await settleBriefly(tester);
+
+      // Sidik jari berganti setelah disematkan.
+      final other = sha256Fingerprint(utf8.encode('sertifikat lama'));
+      final changed = decideServerCertificate(
+        der: utf8.encode('sertifikat contoh'),
+        subject: refusal.subject,
+        start: refusal.start,
+        end: refusal.end,
+        anchors: const [],
+        host: refusal.host,
+        macOS: true,
+        pinned: other,
+      );
+      final mismatch = (changed as CertificateRefused).reason!;
+      // Pohon lama dilepas dulu: workspace baru, tab baru.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+      final s2 = ClusterSession(
+        ctx,
+        ClusterSettings(contextKey: ctx.key),
+        openSsh: (_, _) => throw StateError('tanpa SSH'),
+        environment: () async => const {},
+        dialer: (_, _) => (host, port) async => throw mismatch,
+      );
+      await pumpApp(tester,
+          theme: theme,
+          width: w,
+          height: h,
+          settle: false,
+          prefs: {
+            'kube.certPin.${Uri.encodeComponent(ctx.key)}': jsonEncode({
+              'server': kubeServerIdentity(ctx.cluster.server),
+              'sha256': other,
+            }),
+          },
+          tabs: [InitialWorkspaceTab(ClusterTab(s2))]);
+      await pumpUntil(tester, () => s2.failure != null, reason: 'berganti');
+      await settleBriefly(tester);
+      await shoot(tester, 'kube-cert-changed$tag-$theme');
+
+      await tester.tap(find.text('Pengaturan cluster').last);
+      await settleBriefly(tester);
+      await tester.ensureVisible(
+          find.byKey(const Key('cluster-settings.removePin')));
+      await settleBriefly(tester);
+      await shoot(tester, 'kube-cert-settings$tag-$theme');
+      // Tab (dan sesinya) dibuang oleh workspace saat pohonnya dilepas.
+    });
+  }
 
   scene('kube server berubah', (tester, theme) async {
     const entry = '{"protection":"careful","protectionConfirmed":true,'

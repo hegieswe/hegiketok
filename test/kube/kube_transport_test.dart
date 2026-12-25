@@ -10,6 +10,7 @@ import 'package:nexus_term/src/kube/kube_errors.dart';
 import 'package:nexus_term/src/kube/kube_transport.dart';
 import 'package:nexus_term/src/kube/kubeconfig.dart';
 import 'package:nexus_term/src/kube/socket_bridge.dart';
+import 'package:nexus_term/src/kube/x509_check.dart';
 
 /// Sertifikat uji sekali pakai, dibuat dengan openssl ke folder sementara.
 class _Pki {
@@ -88,7 +89,13 @@ Future<HttpServer> _longServer(_Pki pki, int days) async {
       ..useCertificateChain('$d/long.crt')
       ..usePrivateKey('$d/server.key'),
   );
-  server.listen((r) => r.response.close(), onError: (_) {});
+  server.listen(
+    (r) => r.response
+      ..headers.contentType = ContentType.json
+      ..write(jsonEncode({'path': r.uri.path}))
+      ..close(),
+    onError: (_) {},
+  );
   return server;
 }
 
@@ -457,7 +464,108 @@ void main() {
       expect(f.message, contains('825 hari'));
       expect(f.hint, contains('menerbitkan ulang'));
       expect(f.full, isNot(contains('insecure')));
+      // Rantai ke CA kubeconfig dan nama sah: boleh disematkan.
+      expect(f.certificate?.pinnable, isTrue);
+      expect(f.certificate?.host, 'api.lab.test');
+      expect(f.certificate?.subject, contains('api.lab.test'));
     }, skip: Platform.isMacOS ? false : 'hanya berlaku di macOS');
+
+    group('sematan sidik jari (jabat tangan sungguhan)', skip: Platform.isMacOS
+        ? false
+        : 'hanya berlaku di macOS', () {
+      late HttpServer long;
+      late String pin;
+      setUpAll(() async {
+        long = await _longServer(pki, 900);
+        pin = sha256Fingerprint(
+          certificatesFrom(File('${pki.dir.path}/long.crt').readAsBytesSync())
+              .single,
+        );
+      });
+      tearDownAll(() => long.close(force: true));
+
+      KubeTransport pinned(
+        String? fp, {
+        String server = 'https://api.lab.test',
+        String? caData,
+        String? tlsServerName,
+      }) {
+        final t = KubeTransport(
+          cluster: KubeCluster(
+            name: 'lab',
+            server: Uri.parse(server),
+            caData: caData ?? pki.caB64,
+            tlsServerName: tlsServerName,
+          ),
+          dial: _redirect(long.port, []),
+          pinnedCertificate: fp,
+        );
+        transports.add(t);
+        return t;
+      }
+
+      Future<Object?> failure(KubeTransport t) async {
+        try {
+          await _get(t, '/');
+        } catch (e) {
+          return e;
+        }
+        return null;
+      }
+
+      test('sidik jari cocok → tersambung', () async {
+        final body = await _get(pinned(pin), '/version');
+        expect(body['path'], '/version');
+      });
+
+      test('sidik jari berbeda → ditolak, kedua sidik jari disebut', () async {
+        const other =
+            '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:'
+            '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+        final e = await failure(pinned(other));
+        expect(e, isA<KubeCertificateRefusal>());
+        final r = e as KubeCertificateRefusal;
+        expect(r.pinnable, isFalse);
+        expect(r.message, allOf(contains(other), contains(pin)));
+      });
+
+      test('sematan cocok tetapi nama tidak cocok → tetap ditolak', () async {
+        // Server 127.0.0.1 tanpa tls-server-name: sertifikat hanya untuk
+        // api.lab.test.
+        final e = await failure(
+          pinned(pin, server: 'https://127.0.0.1:${long.port}'),
+        );
+        expect(e, isNotNull);
+        expect(e, isNot(isA<KubeCertificateRefusal>()));
+      });
+
+      test('sematan cocok tetapi CA kubeconfig lain → tetap ditolak', () async {
+        final d = await Directory.systemTemp.createTemp('kube_ca2_');
+        addTearDown(() => d.delete(recursive: true));
+        _openssl(d.path, [
+          'req', '-x509', '-newkey', 'ec', '-pkeyopt', //
+          'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2',
+          '-subj', '/CN=HegiKetok Test CA', // nama sama, kunci lain
+          '-keyout', 'ca.key', '-out', 'ca.crt',
+        ]);
+        final otherCa = base64.encode(File('${d.path}/ca.crt').readAsBytesSync());
+        final e = await failure(pinned(pin, caData: otherCa));
+        expect(e, isNotNull);
+        expect(e, isNot(isA<KubeCertificateRefusal>()));
+      });
+
+      test('tls-server-name dipakai untuk nama yang diperiksa', () async {
+        final body = await _get(
+          pinned(
+            pin,
+            server: 'https://127.0.0.1:${long.port}',
+            tlsServerName: 'api.lab.test',
+          ),
+          '/x',
+        );
+        expect(body['path'], '/x');
+      });
+    });
 
     test('insecureSkipTlsVerify → sukses walau nama & CA tak cocok', () async {
       final cluster = KubeCluster(

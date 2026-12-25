@@ -11,6 +11,7 @@ import '../../models/ssh_host.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/form_fields.dart';
 import '../../theme/ui.dart';
+import 'certificate_pin_dialog.dart' show fingerprintLines;
 
 /// Penjelasan satu baris tiap tingkat perlindungan (spec 7.2).
 String protectionExplanation(ProtectionLevel l) => switch (l) {
@@ -107,6 +108,12 @@ class _ClusterSettingsDialogState
   /// Server saat pengaturan terakhir ditinjau, bila kini berbeda.
   String? _oldServer;
 
+  /// Sidik jari sertifikat API server yang disematkan untuk server ini.
+  String? _pin;
+  bool _pinRemoved = false;
+  bool _removingPin = false;
+  String? _pinError;
+
   @override
   void initState() {
     super.initState();
@@ -118,6 +125,35 @@ class _ClusterSettingsDialogState
       _oldServer = kubeServerLabel(Uri.tryParse(s.server!) ?? Uri());
     }
     _apiVia.text = s.apiServerViaBastion ?? '';
+    _pin = s.certificatePin;
+  }
+
+  /// Hapus sematan sekarang juga (bukan saat Simpan): sambungan berikutnya
+  /// menolak sertifikat itu lagi sampai dipercayai ulang lewat dialognya.
+  Future<void> _removePin() async {
+    setState(() {
+      _removingPin = true;
+      _pinError = null;
+    });
+    try {
+      await ref
+          .read(clusterSettingsProvider.notifier)
+          .removeCertificatePin(widget.ctx);
+      if (mounted) {
+        setState(() {
+          _pin = null;
+          _pinRemoved = true;
+          _removingPin = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _removingPin = false;
+          _pinError = 'Sematan gagal dihapus: $e';
+        });
+      }
+    }
   }
 
   @override
@@ -222,6 +258,12 @@ class _ClusterSettingsDialogState
                             'menyimpan. Kosongkan bila tidak berlaku untuk '
                             'server baru.',
                           ),
+                      ],
+                      if (_pin != null || _pinRemoved) ...[
+                        const SizedBox(height: 24),
+                        const SectionLabel('Sertifikat API server'),
+                        const SizedBox(height: 10),
+                        _pinSection(),
                       ],
                       const SizedBox(height: 24),
                       const SectionLabel('Berkas kubeconfig'),
@@ -423,6 +465,76 @@ class _ClusterSettingsDialogState
               style: TextStyle(color: AppTheme.textMuted, fontSize: 11.5),
             ),
           ),
+      ],
+    );
+  }
+
+  Widget _pinSection() {
+    final pin = _pin;
+    if (pin == null) {
+      return Text(
+        'Sematan dihapus. Sertifikat yang berlaku lebih dari 825 hari ditolak '
+        'lagi sampai Anda mempercayainya kembali.',
+        key: const Key('cluster-settings.pinRemoved'),
+        style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Dipercayai walau berlaku lebih dari 825 hari. Sertifikat dengan '
+          'sidik jari lain ditolak; hapus sematan ini dulu bila server memakai '
+          'sertifikat baru.',
+          style: TextStyle(color: AppTheme.textMuted, fontSize: 12),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+          decoration: BoxDecoration(
+            color: AppTheme.surfaceInput,
+            borderRadius: BorderRadius.circular(AppTheme.rSm),
+            border: Border.all(color: AppTheme.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(Icons.verified_user_outlined,
+                        size: 15, color: AppTheme.textFaint),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: SelectableText(
+                      'SHA-256\n${fingerprintLines(pin)}',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 11,
+                        fontFamily: 'Menlo',
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  key: const Key('cluster-settings.removePin'),
+                  onPressed: _removingPin || _saving ? null : _removePin,
+                  style:
+                      TextButton.styleFrom(foregroundColor: AppTheme.danger),
+                  child: const Text('Hapus sematan'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_pinError != null) FieldWarning(_pinError!),
       ],
     );
   }
