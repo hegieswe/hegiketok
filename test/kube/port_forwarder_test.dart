@@ -324,10 +324,25 @@ void main() {
     return (c, ch);
   }
 
-  Future<void> refuses(int port) => expectLater(
-    Socket.connect('127.0.0.1', port),
-    throwsA(isA<SocketException>()),
-  );
+  /// Port [port] menolak koneksi. `_halt` menandai berhenti seketika, tetapi
+  /// `ServerSocket.close()` selesai belakangan: di bawah beban, koneksi
+  /// pertama masih bisa diterima kernel dari antrean (tidak pernah dilayani),
+  /// jadi dicoba lagi sampai ditolak.
+  Future<void> refuses(int port) async {
+    final sw = Stopwatch()..start();
+    while (true) {
+      try {
+        final s = await Socket.connect('127.0.0.1', port);
+        s.destroy();
+      } on SocketException {
+        return;
+      }
+      if (sw.elapsed > const Duration(seconds: 5)) {
+        fail('port $port masih menerima koneksi');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
 
   Matcher refused(Object message) =>
       throwsA(isA<ForwardRefused>().having((e) => e.reason, 'alasan', message));
