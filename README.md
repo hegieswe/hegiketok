@@ -47,9 +47,12 @@ takes the opposite approach:
   for copy, paste, select all, search, and clear.
 - **Snippets**: saved commands you can run in the active session.
 - **Guarded terminal output**: SSH sessions, local shells, and tmux panes
-  filter escape sequences that could freeze the terminal or exhaust memory,
-  and pause a fast source until the screen catches up. Normal output, colors,
-  UTF-8, and full-screen programs are unaffected.
+  filter escape sequences that could freeze the terminal or exhaust memory.
+  SSH sessions and local shells also pause a fast source until the screen
+  catches up. tmux panes share one connection, so a single pane cannot be
+  paused; when a pane is more than 16 MB behind, the whole control-mode stream
+  waits until it is drawn. Normal output, colors, UTF-8, and full-screen
+  programs are unaffected.
 - **Closing a local tab ends its shell**: HegiKetok sends `SIGHUP`, and
   `SIGKILL` if the shell is still running a second later. Quitting the app
   does the same for every local shell. As in Terminal.app, only the shell is
@@ -80,7 +83,12 @@ takes the opposite approach:
 - **Terrapin-safe cipher choice**: the fast `chacha20-poly1305` cipher, and
   encrypt-then-MAC modes, are only offered when the server supports strict key
   exchange. Other servers get AES-GCM first. This applies to every hop,
-  including bastions.
+  including bastions. Without strict key exchange, HegiKetok never falls back
+  to those modes, following OpenSSH's Terrapin guidance: a server that offers
+  nothing else is refused with a message that suggests OpenSSH 9.6 or later,
+  or enabling AES-GCM on the server. A server that waits for the client to
+  start the key exchange costs 3 seconds on the first connection; HegiKetok
+  remembers it until the app quits.
 - **Host key verification** on first use, with a manageable known-hosts list.
 - **Local port forwarding.**
 - **Import from `~/.ssh/config`.**
@@ -413,12 +421,19 @@ shell or a kubectl terminal are not logged.
   itself: the certificate must be signed directly by a CA in your kubeconfig
   (intermediates that are not in the kubeconfig are not supported), match the
   server name in its subjectAltName, be within its validity dates, and allow
-  `serverAuth`. Without a CA in the kubeconfig it cannot be pinned. A shorter
+  `serverAuth` (or any extended key usage). Without a CA in the kubeconfig it cannot be pinned. A shorter
   certificate from the cluster administrator is still the better fix.
-- **A pinned certificate is the only one accepted** for that cluster. Any other
-  certificate is refused with both fingerprints, even a valid one from the same
-  CA, until you remove the pin in the cluster settings (*Hapus sematan*). A
-  routine certificate renewal therefore needs that step. The pin is checked
+- **A pinned certificate is the only one HegiKetok accepts** for that cluster.
+  Any other certificate is refused with both fingerprints, even a valid one
+  from the same CA, until you remove the pin in the cluster settings (*Hapus
+  sematan*). A routine certificate renewal therefore needs that step. If the
+  new certificate is not valid for the cluster either, the message says not to
+  remove the pin. The pin covers HegiKetok's own connections only: `kubectl`
+  knows nothing about it and checks the server against the CA in your
+  kubeconfig. So when HegiKetok sees a certificate that differs from the pin,
+  it locks the kubectl terminals and the shells that run through kubectl in
+  that cluster tab, and stops the port forwards that run through kubectl;
+  open a new kubectl terminal once the tab has reconnected. The pin is checked
   right after the TLS handshake, so a substitute certificate from the same CA
   still receives your client certificate during the handshake, if you log in
   with one; no request or token is sent.
@@ -536,8 +551,13 @@ credentials for a local test container only. The tests do not start that
 server themselves. The SSH key test runs only when the private key
 `~/.ssh/hegiketok_test_ed25519` exists, and then needs its public key in the
 server's `authorized_keys`. The cipher test through a bastion is skipped
-unless the server allows TCP forwarding, and needs Docker Desktop on macOS
-(it reaches the host through `host.docker.internal`).
+unless the server allows TCP forwarding and can reach the host through
+`host.docker.internal` (Docker Desktop provides it; the test checks first).
+
+`test/pty_reader_thread_test.dart` is a slow regression probe for the local
+terminal's PTY reader threads (macOS only). It is tagged `probe` and skipped
+by default; run it with
+`flutter test --run-skipped -t probe test/pty_reader_thread_test.dart`.
 
 ### Kubernetes lab
 

@@ -375,7 +375,8 @@ dengan gelombang perbaikan 25 Des 2026.
 | Aksi destruktif: hapus, drain, scale ke 0, rollback. Lainnya (edit, restart, scale, cordon/uncordon, suspend/lanjutkan, jalankan Job, container debug) aksi pengubah | Mengikuti §7.2; rollback mengganti template yang sedang berjalan |
 | Setiap aksi dikirim sebagai dry-run server dulu, termasuk hapus dan eviction. Untuk DELETE dan eviction, `dryRun` juga ditulis di body `DeleteOptions` | k3s v1.31.5 mengabaikan `?dryRun=All` pada DELETE yang ber-body dan benar-benar menghapus (ditemukan di lab) |
 | Prasyarat objek: edit dan hapus memakai `resourceVersion` (hapus juga `uid`). Scale (sejak 25 Des 2026) memakai JSON patch ke subresource `scale`: `test /metadata/uid`, `test` jumlah replika yang dilihat, lalu `add /spec/replicas`; dari 0 yang diuji `/spec` kosong, karena Scale tidak menulis `replicas` bernilai 0. Rollback (sejak 25 Des 2026) memakai JSON patch `test` atas uid, anotasi `deployment.kubernetes.io/revision`, dan `spec.template` yang dilihat, lalu `replace /spec/template`. Restart, cordon/uncordon, suspend/lanjutkan, container debug, dan eviction memakai `metadata.uid`. "Jalankan sekarang" membaca ulang CronJob tepat sebelum permintaan nyata dan menolak bila uid atau `generation`-nya berubah | Edit dan hapus bergantung pada seluruh isi yang dilihat pengguna. Scale dan rollback hanya bergantung pada nilai yang dilihat (replika; revisi dan template), sedangkan status objeknya berubah terus selama rollout, jadi `resourceVersion` akan sering menolak tanpa alasan. Sisanya aditif atau idempoten. uid tetap menolak objek pengganti bernama sama |
-| Penolakan karena objek berubah tidak dinilai dari teks galat server, tetapi dari GET ulang: untuk edit dan hapus yang dibandingkan uid dan `resourceVersion`, untuk scale uid dan jumlah replika (`scaleStale`), untuk rollback uid, revisi, dan template pod (`rollbackStale`). Status dan `resourceVersion` tidak ikut dibandingkan untuk scale dan rollback | Di lab, `test` yang gagal dijawab 422 berpesan umum, dan uid lain dijawab 422 "field is immutable", bukan 409 |
+| Penolakan karena objek berubah tidak dinilai dari teks galat server, tetapi dari GET ulang: untuk edit dan hapus yang dibandingkan uid dan `resourceVersion`, untuk scale uid dan jumlah replika (`scaleStale`), untuk rollback uid, revisi, dan template pod (`rollbackStale`). Status dan `resourceVersion` tidak ikut dibandingkan untuk scale dan rollback | Di lab, `test` yang gagal dijawab 422 berpesan umum, juga bila uid-nya lain, karena scale dan rollback menguji `/metadata/uid`. Pada merge patch (restart dan aksi lain) uid lain dijawab 422 "field is immutable"; keduanya bukan 409. Pita di dialog scale dan rollback menyebut sebab yang ditemukan GET ulang: diganti objek baru, replika atau revisi dan template lain, atau netral "berubah di server sejak dilihat" |
+| Body JSON permintaan pengubah dan dry-run (sejak 25 Des 2026) ditulis seperti `encoding/json` Go: `&`, `<`, `>`, U+2028, dan U+2029 di dalam string menjadi `\u0026`, `\u003c`, `\u003e`, `\u2028`, dan `\u2029` (`goJsonEncode`) | Server membandingkan nilai `test` primitif byte per byte dengan dokumen yang ditulis ulang oleh Go. Tanpa ini, rollback dengan template berisi `&` (mis. `sh -c "a && b"`) selalu ditolak 422; dibuktikan di lab k3s. `metadata.generation` tidak dipakai sebagai gantinya, karena ia juga naik saat anotasi berubah (dicek di lab) |
 | Permintaan pengubah tidak pernah diulang otomatis setelah body mungkin terkirim, juga setelah jawaban 5xx apa pun (termasuk 520 dan 524 dari proxy), kecuali 501, 505, dan 503 yang memberi petunjuk coba lagi. Hasilnya dilaporkan "tidak bisa dipastikan", objeknya dibaca ulang, dan catatan aksi menyimpannya sebagai tidak pasti | Mengulang hapus atau scale bisa menggandakan efek |
 | Catatan aksi gagal ditulis → aksi tidak dijalankan. Bila hasilnya yang gagal dicatat setelah perubahan nyata, hasil itu tetap ditampilkan, dengan peringatan bahwa catatannya tidak lengkap | §7.2 butir 7 berlaku untuk setiap aksi |
 | Catatan aksi memuat kategori galat saja (kode HTTP, jenis, nama field), tidak pernah pesan server atau webhook. Pesan utuhnya hanya tampil di dialog | Pesan server bisa memantulkan nilai yang dikirim, mis. isi Secret |
@@ -460,7 +461,7 @@ Yang masih ingin diperbaiki ada di §12.
     dan ECDSA P-256, P-384, atau P-521, dengan SHA-256, SHA-384, atau SHA-512.
     SHA-1, RSA-PSS, dan Ed25519 ditolak.
   - Nama host hanya dicocokkan dengan subjectAltName, tanpa cadangan ke CN, dan
-    EKU harus memuat serverAuth.
+    EKU harus memuat serverAuth atau anyExtendedKeyUsage.
   - Sematan disimpan per berkas kubeconfig, konteks, dan server. Konteks yang
     pindah server tidak membawa sematannya.
 - Sematan juga membatasi: selama ada sematan, setiap sertifikat lain untuk
@@ -468,7 +469,19 @@ Yang masih ingin diperbaiki ada di §12.
   kedua sidik jari ditampilkan. Sertifikat baru yang benar baru diterima
   setelah sematannya dihapus dengan sengaja di Pengaturan cluster, lalu
   disematkan lagi bila perlu. Pergantian sertifikat yang wajar karena itu
-  selalu butuh langkah tangan.
+  selalu butuh langkah tangan. Bila sertifikat baru itu juga tidak sah untuk
+  cluster ini (tidak ditandatangani CA di kubeconfig, nama lain, dan
+  seterusnya), pesannya meminta sematan tidak dihapus dan menyarankan bertanya
+  ke admin cluster.
+- Sematan hanya berlaku untuk sambungan HegiKetok sendiri. kubectl (terminal
+  kubectl, shell dan port-forward cadangan lewat kubectl) tidak mengenal
+  sematan dan memeriksa server hanya dengan CA di kubeconfig. Karena itu,
+  begitu sambungan HegiKetok menolak sertifikat yang berbeda dari sematan,
+  konteks kubectl tab itu gugur: terminal kubectl dan shell lewat kubectl
+  dikunci, port-forward lewat kubectl dihentikan, dan konteks baru ditolak
+  sampai tab tersambung lagi. Terminal kubectl yang sudah terkunci tetap
+  terkunci; buka yang baru sesudah tersambung. Program yang sudah berjalan di
+  dalam terminal itu tidak dihentikan.
 - Pemeriksaan sematan berjalan setelah jabat tangan TLS, karena `dart:io` tidak
   memberi kait yang lebih awal untuk sertifikat yang diterima platform.
   Sertifikat pengganti dari CA yang sama karena itu masih sempat menerima
@@ -537,11 +550,15 @@ Yang masih ingin diperbaiki ada di §12.
 - Subresource Scale tidak menulis `spec.replicas` bernilai 0 (omitempty, dicek
   di k3s v1.31.5). Dari 0 yang diuji karena itu `spec` Scale yang kosong, dan
   `replicas` ditulis dengan `add`, bukan `replace`.
-- Rollback menguji seluruh template pod sebagai JSON. Bila sesuatu di antara
-  GET dan PATCH menyusun ulang template secara berbeda, rollback ditolak dan
-  tampil sebagai galat biasa, karena GET ulangnya tampak sama. Lewat jalur
-  JSON app sendiri ini tidak terjadi. Deployment tanpa anotasi revisi tidak bisa
-  di-rollback.
+- Rollback menguji seluruh template pod sebagai JSON. Server membandingkan
+  string dan angka byte per byte dengan dokumen yang ditulis Go, jadi body app
+  ditulis dengan escape yang sama (`&` menjadi `\u0026`, dan seterusnya); tes
+  lab memakai template berisi `&&`. Bila sesuatu di antara GET dan PATCH
+  menyusun ulang template secara berbeda, rollback ditolak dengan pita netral
+  "berubah di server sejak dilihat", karena GET ulangnya tampak sama. Server
+  Go di bawah 1.22 menulis `\b` dan `\f` sebagai `\u0008` dan `\u000c`;
+  template berisi karakter itu lalu ditolak, tidak pernah salah diterapkan.
+  Deployment tanpa anotasi revisi tidak bisa di-rollback.
 - Permintaan pengubah tidak pernah diulang otomatis. Bila sambungan putus
   setelah permintaan terkirim, atau server atau proxy menjawab 5xx (selain
   501, 505, dan 503 dengan petunjuk coba lagi), hasilnya dilaporkan "tidak bisa dipastikan" dan
@@ -759,11 +776,23 @@ semuanya lewat `connectSsh`.
   biasa.
 - Server tanpa strict kex yang hanya mengizinkan AES-CTR dengan MAC `*-etm`,
   atau hanya chacha20 (tanpa GCM dan tanpa MAC biasa), tidak bisa disambungi
-  lagi. Konfigurasi
-  seperti itu hampir selalu OpenSSH 9.6 ke atas, yang sudah punya strict kex.
-- Server yang tidak mengirim KEXINIT dalam 3 detik setelah banner, misalnya
-  yang menunggu KEXINIT klien lebih dulu, mendapat daftar aman tanpa chacha20.
-  Sambungannya tetap jalan, hanya lebih lambat.
+  lagi. App tidak pernah mundur ke chacha20 atau EtM tanpa strict kex, sesuai
+  panduan Terrapin OpenSSH. Pesannya: "Server dan HegiKetok tidak punya
+  algoritma enkripsi yang sama-sama dianggap aman", dengan petunjuk bahwa
+  server tanpa strict key exchange, dan saran memperbarui server ke OpenSSH
+  9.6 atau yang lebih baru, atau mengaktifkan `aes128-gcm@openssh.com` atau
+  `aes256-gcm@openssh.com`. Konfigurasi seperti itu hampir selalu OpenSSH 9.6
+  ke atas, yang sudah punya strict kex.
+- Server yang tidak mengirim KEXINIT dalam 3 detik sejak sambungan TCP
+  terbuka (hitungannya mulai saat banner klien terkirim), misalnya yang
+  menunggu KEXINIT klien lebih dulu, mendapat daftar aman tanpa chacha20.
+  Sambungannya tetap jalan, hanya lebih lambat. App mengingat host:port itu
+  sampai app ditutup, jadi hop dan sambungan ulang berikutnya tidak menunggu
+  lagi.
+- Baris sebelum banner server (pra-banner) dibatasi seperti di `dartssh2`:
+  paling panjang 10 KB per baris dan paling banyak 1.024 baris. Baris itu
+  tidak diputar ulang ke `SSHClient`; yang diputar hanya banner dan
+  sesudahnya.
 - Tanpa strict kex, AES-GCM di `dartssh2` sekitar 1,6 MB/dtk, juga untuk SFTP
   dan port-forward.
 
@@ -774,7 +803,8 @@ semuanya lewat `connectSsh`.
   lokal biasa, dan panel tmux control mode. Akibatnya yang terlihat sama di
   semua terminal: permintaan mengubah ukuran jendela (`CSI 8;…t`) dibuang,
   pengulangan karakter paling banyak 512, angka parameter paling besar 9999,
-  warna palet di atas 255 dibuang, dan OSC paling panjang 128 KB. Menggambar
+  nomor warna palet di atas 255 diturunkan ke 255, dan OSC paling panjang
+  128 KB. Menggambar
   per potong menambah biaya gambar sekitar 13–14% di benchmark.
 - Terminal SSH dan lokal dijeda di sumbernya bila lebih dari 512 K karakter
   belum tergambar, dan dilanjutkan di bawah 128 K. PTY lokal benar-benar
@@ -782,18 +812,28 @@ semuanya lewat `connectSsh`.
 - Panel tmux control mode tidak punya jeda sumber: satu aliran SSH membawa
   semua panel dan balasan perintah, jadi menjedanya untuk satu panel akan
   menahan semuanya. Keluaran yang lebih deras daripada laju gambar menumpuk di
-  memori. Calon perbaikan di §12: `refresh-client -f pause-after` (tmux 3.2 ke
-  atas).
+  memori, paling banyak 16 MB per panel: di atas itu seluruh aliran control
+  mode berhenti dibaca sampai tumpukannya turun di bawah 4 MB, jadi panel lain
+  ikut tertahan sebentar. Calon perbaikan di §12: `refresh-client -f
+  pause-after` (tmux 3.2 ke atas).
 - Sisa di flutter_pty 0.4.2: utas pembaca C hanya keluar saat `read` gagal.
   App memberi izin baca selama 1 detik setelah prosesnya keluar. Program latar
   yang mengabaikan SIGHUP dan masih menulis ke PTY lebih lama dari itu bisa
   menahan satu utas pembaca sampai app ditutup. Di macOS ini tidak bisa
   dimunculkan dalam tes. flutter_pty juga tidak pernah menutup fd master
   PTY-nya, jadi setiap terminal lokal atau terminal kubectl yang pernah dibuka
-  memegang satu descriptor sampai app ditutup. Perbaikan penuhnya di paket (§12).
-- Shell yang keluar tepat saat antrean dijeda bisa kehilangan ekor keluaran
-  yang belum dibaca, karena flutter_pty menutup alirannya begitu kode keluar
-  datang. Dalam percobaan tidak pernah teramati.
+  memegang satu descriptor sampai app ditutup. fd slave PTY juga tetap terbuka
+  di proses app. Di Linux akibatnya `read` pada master tidak pernah gagal
+  setelah anaknya keluar, jadi setiap tab lokal yang ditutup menahan satu
+  utas dan dua descriptor sampai app ditutup (sama seperti sebelum cabang
+  ini). Perbaikan penuhnya di paket (§12).
+- Proses anak PTY yang keluar bisa kehilangan beberapa KB terakhir
+  keluarannya, karena flutter_pty menutup alirannya begitu kode keluar datang,
+  sedangkan dengan `ackRead` pembacanya selalu sedikit di belakang (lebih jauh
+  lagi selagi antrean dijeda). Contohnya `exec perintah` atau skrip yang
+  dijalankan langsung sebagai anak PTY. Shell interaktif baru keluar setelah
+  `exit`, jadi dampaknya kecil. Perbaikannya di paket: port tetap terbuka
+  sampai `read` mencapai EOF.
 - Menutup tab terminal lokal (sejak 25 Des 2026) mengirim SIGHUP ke shell,
   menunggu paling lama 1 detik, lalu SIGKILL bila shell masih hidup. Sinyalnya
   hanya ke pid shell, bukan ke grup prosesnya, seperti Terminal.app. Program
@@ -839,24 +879,24 @@ Semuanya selesai di tahap 3.
 
 ### Keputusan pemilik (25 Des 2026)
 
-Keenam pertanyaan yang ditunggu sudah dijawab pemilik pada 25 Des 2026 dan
-diterapkan di cabang `keputusan-pemilik`. Batas yang tersisa ada di §11.
+Keenam pertanyaan yang ditunggu sudah dijawab pemilik dan diterapkan pada
+25 Des 2026. Batas yang tersisa ada di §11.
 
 | Pertanyaan | Keputusan | Yang dibangun | Berkas |
 | --- | --- | --- | --- |
 | Aksi pengubah di Hati-hati butuh dua tekan: persetujuan, lalu "terapkan" setelah hasil dry-run tampil. Cukup satu dialog untuk aksi pengubah yang tidak destruktif? | Tetap dua tekan | Tidak ada perubahan kode; hanya dokumentasi (§8, "Keputusan tahap 3") | `kube/action_runner.dart`, `features/kube/action_dialog.dart` |
-| Scale dan rollback ditolak selama status objeknya terus berubah. Ganti ke prasyarat uid plus pemeriksaan nilai yang dilihat? | Ya: uid ditambah replika untuk scale, revisi untuk rollback | Scale: JSON patch ke subresource `scale` dengan `test` uid dan replika yang dilihat (dari 0: `spec` kosong), lalu `add /spec/replicas`. Rollback: `test` uid, anotasi revisi, dan template pod yang dilihat, lalu `replace /spec/template`. `scaleStale` dan `rollbackStale` memastikan penolakan 422 lewat GET ulang, tanpa membandingkan status atau `resourceVersion`. Dialog scale dan rollback menampilkan pita "berubah sejak dilihat" atau "diganti objek baru". Dibuktikan di lab k3s | `kube/workload_actions.dart`, `features/kube/scale_dialog.dart`, `features/kube/rollback_dialog.dart` |
-| Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk; chacha20 sekitar sepuluh kali lebih cepat, tetapi rentan Terrapin tanpa strict key exchange | chacha20 lebih dulu hanya bila server mendukung strict kex; selain itu AES-GCM | `readKexPrelude` membaca banner dan KEXINIT server di soket yang sama, lalu memutarnya ulang apa adanya ke `SSHClient`, yang dibuat dengan daftar algoritma sesuai hasilnya. Tanpa strict kex: tanpa chacha20 dan tanpa MAC `*-etm`. Tanpa KEXINIT dalam 3 detik: daftar aman. Berlaku di setiap hop, termasuk bastion. Paket `dartssh2` tidak diubah | `ssh/kex_policy.dart`, `ssh/ssh_connector.dart` |
-| Sertifikat API server di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | Boleh, dengan konfirmasi; disimpan per cluster dan ditolak lagi bila sertifikatnya berganti | Tombol "Tinjau sertifikat…" di panel gagal membuka dialog "Percayai sertifikat API server?" dengan subjek, masa berlaku, dan SHA-256. Hanya sidik jari yang disimpan (kunci berkas kubeconfig, konteks, dan server). Di bawah sematan, rantai ke CA kubeconfig, tanda tangan, nama host, masa berlaku, dan EKU diperiksa app sendiri (`x509_check.dart`). Setiap sertifikat lain ditolak dengan kedua sidik jari sampai sematan dihapus di Pengaturan cluster, juga sertifikat sah dari CA yang sama | `kube/kube_transport.dart`, `kube/x509_check.dart`, `kube/cluster_settings.dart`, `features/kube/certificate_pin_dialog.dart`, `features/kube/cluster_settings_dialog.dart` |
-| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Terminal SSH dan terminal lokal biasa belum disaring | Pasang saringan yang sama di terminal SSH dan lokal | Terminal SSH (stdout dan stderr), terminal lokal biasa, dan panel tmux control mode memakai `TerminalOutputQueue` (saringan dan gambar per potong). Sumber SSH dan PTY lokal dijeda di atas 512 K karakter yang belum tergambar; PTY lokal lewat `ackRead`. Jalur cepat untuk CSI biasa. Pesan status app tampil sesudah ekor keluaran | `session/terminal_output_filter.dart`, `session/terminal_output_queue.dart`, `features/ssh/ssh_terminal_session.dart`, `features/terminal/local_terminal_session.dart`, `ssh/tmux_control_client.dart` |
+| Scale dan rollback ditolak selama status objeknya terus berubah. Ganti ke prasyarat uid plus pemeriksaan nilai yang dilihat? | Ya: uid ditambah replika untuk scale, revisi untuk rollback | Scale: JSON patch ke subresource `scale` dengan `test` uid dan replika yang dilihat (dari 0: `spec` kosong), lalu `add /spec/replicas`. Rollback: `test` uid, anotasi revisi, dan template pod yang dilihat, lalu `replace /spec/template`. `scaleStale` dan `rollbackStale` memastikan penolakan 422 lewat GET ulang, tanpa membandingkan status atau `resourceVersion`. Dialog scale dan rollback menampilkan pita "diganti objek baru", pita untuk nilai yang berubah, atau pita netral "berubah di server sejak dilihat". Body ditulis dengan escape `encoding/json` Go. Dibuktikan di lab k3s, termasuk template berisi `&&` | `kube/workload_actions.dart`, `features/kube/scale_dialog.dart`, `features/kube/rollback_dialog.dart` |
+| Urutan cipher SSH: AES-GCM di `dartssh2` sekitar 1,6 MB/dtk; chacha20 sekitar sepuluh kali lebih cepat, tetapi rentan Terrapin tanpa strict key exchange | chacha20 lebih dulu hanya bila server mendukung strict kex; selain itu AES-GCM | `readKexPrelude` membaca banner dan KEXINIT server di soket yang sama, lalu memutarnya ulang apa adanya ke `SSHClient`, yang dibuat dengan daftar algoritma sesuai hasilnya. Tanpa strict kex: tanpa chacha20 dan tanpa MAC `*-etm`, juga bila server tidak menawarkan yang lain; ini mengikuti panduan Terrapin OpenSSH, dan pesannya menyarankan OpenSSH 9.6 ke atas atau AES-GCM. Tanpa KEXINIT dalam 3 detik: daftar aman, dan host:port itu diingat sampai app ditutup. Berlaku di setiap hop, termasuk bastion. Paket `dartssh2` tidak diubah | `ssh/kex_policy.dart`, `ssh/ssh_connector.dart` |
+| Sertifikat API server di atas 825 hari: izinkan pengguna menyematkan sidik jari sertifikat? | Boleh, dengan konfirmasi; disimpan per cluster dan ditolak lagi bila sertifikatnya berganti | Tombol "Tinjau sertifikat…" di panel gagal membuka dialog "Percayai sertifikat API server?" dengan subjek, masa berlaku, dan SHA-256. Hanya sidik jari yang disimpan (kunci berkas kubeconfig, konteks, dan server). Di bawah sematan, rantai ke CA kubeconfig, tanda tangan, nama host, masa berlaku, dan EKU diperiksa app sendiri (`x509_check.dart`). Setiap sertifikat lain ditolak di sambungan HegiKetok dengan kedua sidik jari sampai sematan dihapus di Pengaturan cluster, juga sertifikat sah dari CA yang sama. kubectl tidak mengenal sematan, jadi penolakan itu juga menggugurkan konteks kubectl tab tersebut (terminal kubectl dan shell lewat kubectl dikunci, port-forward lewat kubectl dihentikan) | `kube/kubectl_context.dart`, `kube/kubectl_fallback.dart`, `kube/kube_transport.dart`, `kube/x509_check.dart`, `kube/cluster_settings.dart`, `features/kube/certificate_pin_dialog.dart`, `features/kube/cluster_settings_dialog.dart` |
+| Paket `xterm` 4.0.0 bisa membeku atau merusak layarnya sendiri karena urutan escape tertentu. Terminal SSH dan terminal lokal biasa belum disaring | Pasang saringan yang sama di terminal SSH dan lokal | Terminal SSH (stdout dan stderr), terminal lokal biasa, dan panel tmux control mode memakai `TerminalOutputQueue` (saringan dan gambar per potong). Sumber SSH dan PTY lokal dijeda di atas 512 K karakter yang belum tergambar; PTY lokal lewat `ackRead`. Panel tmux dibatasi 16 MB per panel; di atasnya seluruh aliran control mode berhenti dibaca sebentar. Jalur cepat untuk CSI biasa. Pesan status app tampil sesudah ekor keluaran | `session/terminal_output_filter.dart`, `session/terminal_output_queue.dart`, `features/ssh/ssh_terminal_session.dart`, `features/terminal/local_terminal_session.dart`, `ssh/tmux_control_client.dart` |
 | Menutup tab terminal lokal biasa meninggalkan shell-nya, karena shell interaktif mengabaikan SIGTERM | SIGHUP, lalu SIGKILL bila masih hidup setelah tenggang, seperti Terminal.app | `close()`: SIGHUP ke pid shell, tunggu 1 detik, lalu SIGKILL. `closeAll()` menutup semua shell lokal saat app keluar, sejajar dengan penutupan Kubernetes. Program yang mengabaikan SIGHUP tetap hidup, seperti di Terminal.app | `features/terminal/local_terminal_session.dart`, `features/workspace/workspace_screen.dart` |
 
 ### Terminal dan SSH (dari keputusan 25 Des 2026)
 
 | Titipan | Berkas |
 | --- | --- |
-| Panel tmux control mode belum punya jeda sumber (§11). Calon perbaikan: flow control tmux sendiri, `refresh-client -f pause-after` (tmux 3.2 ke atas), supaya satu panel yang deras bisa dijeda tanpa menahan panel lain dan balasan perintah | `ssh/tmux_control_client.dart` |
-| Utas pembaca flutter_pty bisa tertahan oleh program latar yang terus menulis setelah 1 detik drain, dan fd master PTY tidak pernah ditutup (§11). Perbaikan penuh di paket: keluar dari `read_loop` bila `Dart_PostCObject_DL` gagal, dan tutup fd ptm saat PTY selesai | `flutter_pty`, `session/terminal_output_queue.dart` |
+| Panel tmux control mode belum punya jeda sumber per panel; yang ada hanya batas 16 MB yang menahan seluruh aliran (§11). Calon perbaikan: flow control tmux sendiri, `refresh-client -f pause-after` (tmux 3.2 ke atas), supaya satu panel yang deras bisa dijeda tanpa menahan panel lain dan balasan perintah | `ssh/tmux_control_client.dart` |
+| Utas pembaca flutter_pty bisa tertahan oleh program latar yang terus menulis setelah 1 detik drain, dan fd master PTY tidak pernah ditutup (§11). Perbaikan penuh di paket: keluar dari `read_loop` bila `Dart_PostCObject_DL` gagal, dan tutup fd ptm saat PTY selesai. Paket juga harus menutup fd slave (pts) di proses app, dan membiarkan port terbuka sampai `read` mencapai EOF supaya ekor keluaran tidak hilang | `flutter_pty`, `session/terminal_output_queue.dart` |
 | Bila pemilik ingin program latar depan yang mengabaikan SIGHUP ikut berhenti saat tab ditutup: SIGKILL ke grup latar depan tty (`tcgetpgrp` pada fd master). flutter_pty belum mengekspos fd itu | `features/terminal/local_terminal_session.dart` |
 | Tes cipher SSH membaca teks debug dan field privat `dartssh2`, karena pustakanya tidak punya API publik untuk cipher yang terpilih. Periksa tesnya saat `dartssh2` dinaikkan | `test/ssh_kex_policy_test.dart`, `test/ssh_kex_policy_integration_test.dart` (dari akar repo) |
 
@@ -926,6 +966,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | Jumlah di atas tabel tetap jumlah semua objek walau disaring | `features/kube/cluster_view.dart` |
 | Saringan teks mencocokkan ulang semua baris di setiap pembaruan; belum diukur di daftar besar | `features/kube/resource_table.dart` |
 | Hanya server yang terakhir ditinjau yang diingat per konteks | `kube/cluster_settings.dart` |
+| Sematan untuk konteks yang pindah server, atau untuk berkas kubeconfig atau konteks yang berganti nama, tidak pernah dibersihkan, dan bagian sematannya tersembunyi bila server tersimpan berbeda. Tidak berbahaya: server dicocokkan saat dibaca, isinya bukan rahasia, dan sematan berikutnya menimpanya | `kube/cluster_settings.dart`, `features/kube/cluster_settings_dialog.dart` |
 
 ### Log
 
@@ -984,7 +1025,7 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 
 | Yang belum | Catatan |
 | --- | --- |
-| App sungguhan dengan `flutter_pty` | Rantai terminal kubectl dan shell lewat kubectl diuji di `flutter test` dengan pustaka PTY yang sama. Periksa di app: buka terminal kubectl, lalu ⌘Q selagi terbuka, dan ⌘J (macOS memakainya untuk "Jump to Selection"). Juga: tutup tab terminal lokal dan ⌘Q selagi shell lokal terbuka; `closeAll` diuji langsung, tetapi pemanggilannya dari `onExitRequested` belum |
+| App sungguhan dengan `flutter_pty` | Rantai terminal kubectl dan shell lewat kubectl diuji di `flutter test` dengan pustaka PTY yang sama. Periksa di app: buka terminal kubectl, lalu ⌘Q selagi terbuka, dan ⌘J (macOS memakainya untuk "Jump to Selection"). Juga: tutup tab terminal lokal dan ⌘Q selagi shell lokal terbuka. `closeAll` dan `closeForQuit` (yang dipanggil `onExitRequested`) diuji di `flutter test`; `onExitRequested` sendiri hanya di app |
 | Linux | `env -u`, keluar app saat jendela ditutup, dan pemeriksaan port lokal. Periksa sebelum merilis versi Linux |
 | Windows | Terminal kubectl dan cadangan kubectl bergantung pada shell Unix, `/usr/bin/env`, dan `ps` |
 | Shell | fish di macOS, fish 3, bash 4.3, 5.0, dan 5.1. Sudah diuji: zsh 5.9, bash 3.2, 4.2, 4.4, 5.2, 5.3, dan fish 4 (di container) |
@@ -999,4 +1040,4 @@ Yang dicoret selesai di gelombang perbaikan 25 Des 2026.
 | Sematan sertifikat di app sungguhan | Jabat tangan TLS sungguhan diuji di `flutter test` dengan sertifikat openssl sementara; belum dengan cluster yang sertifikatnya di atas 825 hari |
 | Aksi tahap 3 dari layar sungguhan | Tes lab menjalankan `ActionRunner`, `DrainRun`, dan alur container debug dengan dialog tiruan. Tombol aksi yang tampil diperiksa terhadap RBAC yang menolak ("Butuh izin") hanya dengan server tiruan |
 | ~~Tes yang kadang gagal saat laptop sibuk~~ | ~~`kube_channel_test` ("ping kanal diam"), `port_forwarder_test`, `kubectl_fallback_test` (port-forward): lolos bila dijalankan sendiri~~ Diperbaiki 25 Des 2026: jeda ping lebih longgar, satu tes per jenis workload, dan tenggat lebih panjang |
-| `port_forwarder_test` "pod yang disetujui diganti" | Gagal sekali lagi pada 25 Des 2026 di suite penuh saat load sekitar 6 (listener ditutup berlomba dengan koneksi baru); lolos sendiri 3 kali. Belum diselidiki |
+| ~~`port_forwarder_test` "pod yang disetujui diganti"~~ | ~~Gagal sekali di suite penuh saat load sekitar 6~~ Diperbaiki 25 Des 2026: `_server.close()` selesai belakangan, jadi koneksi masih bisa masuk antrean kernel sesaat setelah forward berhenti (tidak pernah dilayani). Tesnya kini mengulang pemeriksaan sampai koneksi ditolak, paling lama 5 detik |

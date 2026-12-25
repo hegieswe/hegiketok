@@ -119,7 +119,7 @@ sebagai pod yang dievakuasi.
 | `lab_ui_integration_test.dart` | Tab cluster: ringkasan, tabel, detail, akun terbatas |
 | `lab_interactive_test.dart` | Log, shell, port-forward, dan terminal kubectl (zsh dan kubectl sungguhan), langsung dan lewat bastion; tombol yang nonaktif untuk akun terbatas |
 | `lab_kubectl_fallback_test.dart` | Shell dan port-forward lewat kubectl sungguhan. Server yang menolak WebSocket ditirukan di sisi app |
-| `lab_actions_test.dart` | Aksi tahap 3 lewat jalur yang sama dengan tombolnya (izin, catatan aksi, dry-run, permintaan nyata): edit YAML termasuk Secret, restart, scale, rollback, hapus, cordon dan drain, CronJob, container debug, dan terakhir hapus namespace uji itu sendiri. Langsung dan lewat bastion; akun terbatas ditolak; catatan aksi tidak memuat nilai Secret. Jalankan sendiri. Lihat [Tes aksi](#tes-aksi-tahap-3) |
+| `lab_actions_test.dart` | Aksi tahap 3 lewat jalur yang sama dengan tombolnya (izin, catatan aksi, dry-run, permintaan nyata): edit YAML termasuk Secret, restart, scale, rollback (juga template pod berisi `&&`, yang ditulis Go sebagai `\u0026`), hapus, cordon dan drain, CronJob, container debug, dan terakhir hapus namespace uji itu sendiri. Langsung dan lewat bastion; akun terbatas ditolak; catatan aksi tidak memuat nilai Secret. Jalankan sendiri. Lihat [Tes aksi](#tes-aksi-tahap-3) |
 
 Satu berkas saja, atau satu kelompok tes:
 
